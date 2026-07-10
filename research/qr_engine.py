@@ -13,6 +13,7 @@ from qr_data import (CONFIG, atr, fetch_klines, fetch_funding, fetch_oi, attach_
 from qr_strategies import STRATEGIES
 import qr_core
 import qr_stats
+import qr_dataqa
 from qr_core import split_entry_params as _split_entry_params
 
 
@@ -96,7 +97,9 @@ def evaluate(df, fn, params, atr_arr, cfg, fund_lookup, exitp=None, return_rets=
 
 
 HARD_REJECT = {"FULL_SAMPLE_FIT", "INSUFFICIENT_OOS_TRADES", "NEGATIVE_OOS_TOTAL"}
-N_UNIV = 11 * 5
+def _n_univ():
+    return max(1, len(CONFIG.get("symbols", [])) * len(CONFIG.get("intervals", [])))
+N_UNIV = _n_univ()
 
 
 def rankable(r):
@@ -145,10 +148,11 @@ def walkforward(df, name, spec, cfg, fund_lookup):
         note = "walk-forward OOS"
     oos["ci_excludes_zero"] = bool(qr_stats.bootstrap_ci(oos_rets)["ev_ci_excludes_zero"])
 
+    _rob_df, _rob_atr = (tr, atr_tr) if not full_sample_fit else (df, atr_full)
     pos, tot = 0, 0
     for p in combos:
-        m = evaluate(df, fn, p, atr_full, cfg, fund_lookup, best_x)
-        if m["n"] >= cfg["min_trades_oos"]:
+        m = evaluate(_rob_df, fn, p, _rob_atr, cfg, fund_lookup, best_x)
+        if m["n"] >= cfg["min_trades_train"]:
             tot += 1
             pos += int(m["ev"] > 0)
     robust = (pos / tot) if tot else 0.0
@@ -420,8 +424,21 @@ def run_live(cfg):
     todo = [(s, i) for (s, i) in combos if store.get((s, i)) is not None]
     t0_compute = time.time()
     _prev2, _durs2 = t0_compute, []
+    _qa_skip, _qa_warn = 0, 0
     for j, (symbol, interval) in enumerate(todo, 1):
         kl, ft, fr, oi = store[(symbol, interval)]
+        _kqa = qr_dataqa.check_klines(kl, interval)
+        if _kqa["severity"] == "FAIL":
+            print(f"\n  [DATA_DEGRADED] {symbol} {interval} K 線 QA={_kqa['code']}:{_kqa.get('detail', '')} → 跳過回測")
+            _qa_skip += 1; continue
+        if _kqa["severity"] == "WARN":
+            _qa_warn += 1
+        if ft is not None and len(ft) > 0 and cfg["use_funding"]:
+            _fdf = pd.DataFrame({"fundingTime": ft, "fundingRate": fr})
+            _fqa = qr_dataqa.check_funding(_fdf)
+            if _fqa["severity"] == "FAIL":
+                print(f"\n  [DATA_DEGRADED] {symbol} funding QA={_fqa['code']} → 跳過回測")
+                _qa_skip += 1; continue
         df = attach_funding_oi(kl, ft, fr, oi)
         fund_lookup = make_fund_lookup(ft, fr) if cfg["use_funding"] else None
         cfg_sym = dict(cfg, slippage=slip_table[symbol]) if symbol in slip_table else cfg
@@ -450,21 +467,30 @@ def run_live(cfg):
         all_rows += rows
         _t2 = time.time(); _durs2.append(_t2 - _prev2); _prev2 = _t2
 
+    if _qa_skip:
+        print(f"\n⚠ DD-5 品質閘:剔除 {_qa_skip} 組 FAIL 快取(不以壞資料回測);WARN {_qa_warn} 組(繼續但已計數)。")
+
     if all_rows:
         all_rows.sort(key=lambda r: r["oos"]["total"], reverse=True)
         out_csv = os.path.join(cfg["out_dir"], "results.csv")
         _res_df = pd.DataFrame([{
             "rank": i, "symbol": r["symbol"], "interval": r["interval"], "strategy": r["strategy"],
             "family": r["family"], "exit_mode": r.get("exit", {}).get("exit_mode", "fixed"), "params": fmt_params(r["params"]),
-            "oos_total_pct": round(r["oos"]["total"] * 100, 2),
-            "oos_n": r["oos"]["n"], "oos_winrate": round(r["oos"]["wr"], 4),
-            "oos_ev_pct": round(r["oos"]["ev"] * 100, 4), "oos_tstat": round(r["oos"]["tstat"], 3),
-            "oos_payoff": round(r["oos"]["payoff"], 3) if math.isfinite(r["oos"]["payoff"]) else None,
-            "oos_maxdd_pct": round(r["oos"]["maxdd"] * 100, 2),
-            "oos_sharpe": round(r["oos"]["sharpe"], 3),
-            "oos_sortino": (round(r["oos"]["sortino"], 3) if math.isfinite(r["oos"]["sortino"]) else None),
-            "oos_calmar": (round(r["oos"]["calmar"], 3) if math.isfinite(r["oos"]["calmar"]) else None),
-            "oos_ev_lcb_pct": round(r["oos"].get("ev_lcb", 0.0) * 100, 4),
+            **({"oos_total_pct": round(r["oos"]["total"] * 100, 2),
+                "oos_n": r["oos"]["n"], "oos_winrate": round(r["oos"]["wr"], 4),
+                "oos_ev_pct": round(r["oos"]["ev"] * 100, 4), "oos_tstat": round(r["oos"]["tstat"], 3),
+                "oos_payoff": round(r["oos"]["payoff"], 3) if math.isfinite(r["oos"]["payoff"]) else None,
+                "oos_maxdd_pct": round(r["oos"]["maxdd"] * 100, 2),
+                "oos_sharpe": round(r["oos"]["sharpe"], 3),
+                "oos_sortino": (round(r["oos"]["sortino"], 3) if math.isfinite(r["oos"]["sortino"]) else None),
+                "oos_calmar": (round(r["oos"]["calmar"], 3) if math.isfinite(r["oos"]["calmar"]) else None),
+                "oos_ev_lcb_pct": round(r["oos"].get("ev_lcb", 0.0) * 100, 4),
+               } if r.get("validation_status") != "INVALID" else {
+                "oos_total_pct": None, "oos_n": None, "oos_winrate": None,
+                "oos_ev_pct": None, "oos_tstat": None, "oos_payoff": None,
+                "oos_maxdd_pct": None, "oos_sharpe": None, "oos_sortino": None,
+                "oos_calmar": None, "oos_ev_lcb_pct": None,
+               }),
             "slippage_bps": round(r.get("slippage_used", cfg["slippage"]) * 1e4, 2),
             "robust_pct": round(r["robust"] * 100, 1),
             "pick_plateau_frac": (round(r["pick_plateau"]["frac_pos_neighbors"], 3) if r.get("pick_plateau") else None),

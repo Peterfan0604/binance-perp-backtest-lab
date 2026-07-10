@@ -52,9 +52,24 @@ def check_klines(df, interval, now_ms=None):
         return dict(res, code="NON_MONOTONIC", severity="FAIL", n_dup=n_dup)
     if n_dup > 0:
         return dict(res, code="DUP_TIMESTAMPS", severity="FAIL", n_dup=n_dup)
-    bad_ohlc = int(((h < l) | (h < o) | (h < c) | (l > o) | (l > c) | (o <= 0) | (c <= 0)).sum())
+    bad_ohlc = int(((h < l) | (h < o) | (h < c) | (l > o) | (l > c)
+                     | (o <= 0) | (c <= 0) | (h <= 0) | (l <= 0)).sum())
     if bad_ohlc > 0:
         return dict(res, code="OHLC_INVALID", severity="FAIL", n_ohlc_violations=bad_ohlc)
+    n_anomaly = 0
+    if len(c) >= 60:
+        _cc = c.values.astype(float)
+        _ret = np.abs(np.diff(_cc) / np.maximum(_cc[:-1], 1e-12))
+        _rng = (h.values.astype(float) - l.values.astype(float))[1:]
+        from qr_data import atr as _atr_fn
+        _a14 = _atr_fn(df, 14).values[1:]
+        _mad = pd.Series(_ret).rolling(60, min_periods=30).median().values
+        _bad_ret = np.where((_mad > 0) & (_ret > 20 * _mad))[0]
+        _bad_rng = np.where((_a14 > 0) & np.isfinite(_a14) & (_rng > 10 * _a14))[0]
+        n_anomaly = len(set(_bad_ret.tolist() + _bad_rng.tolist()))
+    res["n_price_anomaly"] = n_anomaly
+    if n_anomaly > 0:
+        return dict(res, code="PRICE_ANOMALY", severity="WARN", n_price_anomaly=n_anomaly)
     step = _IV.get(interval)
     n_gaps = 0; missing_bars = 0
     if step:
