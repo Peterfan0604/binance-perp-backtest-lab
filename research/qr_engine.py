@@ -370,8 +370,31 @@ def _fetch_parallel(cfg, combos, workers):
     return store, ok
 
 
+def _load_slippage_table(cfg):
+    path = os.path.join(cfg["out_dir"], "tca_cost_table.json")
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            tab = json.load(f)
+        base = float(cfg["slippage"])
+        out = {}
+        for sym, row in (tab.get("symbols") or {}).items():
+            v = row.get("slippage")
+            if v is not None:
+                out[sym] = max(base, float(v))
+        if out:
+            print(f">>> DD-10 per-symbol 滑點表生效:{len(out)} symbols(tca_cost_table.json;"
+                  f"未列 symbol 用全域 {base:g};覆蓋僅向保守方向)。")
+        return out
+    except Exception as e:
+        print(f">>> [警告] tca_cost_table.json 讀取失敗({e})→ 全部退回全域 slippage {cfg['slippage']:g}。")
+        return {}
+
+
 def run_live(cfg):
     os.makedirs(cfg["out_dir"], exist_ok=True)
+    slip_table = _load_slippage_table(cfg)
     combos = [(s, i) for s in cfg["symbols"] for i in cfg["intervals"]]
 
     print("\n" + "=" * 66)
@@ -396,22 +419,25 @@ def run_live(cfg):
         kl, ft, fr, oi = store[(symbol, interval)]
         df = attach_funding_oi(kl, ft, fr, oi)
         fund_lookup = make_fund_lookup(ft, fr) if cfg["use_funding"] else None
+        cfg_sym = dict(cfg, slippage=slip_table[symbol]) if symbol in slip_table else cfg
+        _slip_note = (f" | slip={slip_table[symbol]*1e4:.1f}bps(實測)" if symbol in slip_table else "")
         fcov = float(np.isfinite(df["funding"]).mean()) if "funding" in df else 0.0
         print("\n" + _progress("回測", j, len(todo), t0_compute, _durs2))
         print(f"###### {symbol} {interval} — K線 {len(df)} 根 | 資金費覆蓋 {fcov*100:.0f}% | "
-              f"OI覆蓋 {float(df['oi'].notna().mean())*100:.0f}% ######")
+              f"OI覆蓋 {float(df['oi'].notna().mean())*100:.0f}%{_slip_note} ######")
         bh = (df['close'].iloc[-1] / df['close'].iloc[0] - 1) * 100
         print(f"  買進持有(Buy&Hold)期間報酬:{bh:+.1f}%")
 
         rows = []
         for name, spec in STRATEGIES.items():
             try:
-                res = walkforward(df, name, spec, cfg, fund_lookup)
+                res = walkforward(df, name, spec, cfg_sym, fund_lookup)
             except Exception as e:
                 print(f"    {name} 失敗:{type(e).__name__} {e}")
                 res = None
             if res:
                 res["symbol"], res["interval"] = symbol, interval
+                res["slippage_used"] = cfg_sym["slippage"]
                 rows.append(res)
         rows.sort(key=lambda r: (r["oos"]["n"] >= cfg["min_trades_oos"], r["oos"]["total"]),
                   reverse=True)
@@ -434,6 +460,7 @@ def run_live(cfg):
             "oos_sortino": (round(r["oos"]["sortino"], 3) if math.isfinite(r["oos"]["sortino"]) else None),
             "oos_calmar": (round(r["oos"]["calmar"], 3) if math.isfinite(r["oos"]["calmar"]) else None),
             "oos_ev_lcb_pct": round(r["oos"].get("ev_lcb", 0.0) * 100, 4),
+            "slippage_bps": round(r.get("slippage_used", cfg["slippage"]) * 1e4, 2),
             "robust_pct": round(r["robust"] * 100, 1),
             "pick_plateau_frac": (round(r["pick_plateau"]["frac_pos_neighbors"], 3) if r.get("pick_plateau") else None),
             "pick_lone_peak_z": (round(r["pick_plateau"]["lone_peak_z"], 3) if r.get("pick_plateau") else None),
