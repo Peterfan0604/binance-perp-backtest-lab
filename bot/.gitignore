@@ -16,3 +16,5 @@ backups/
 *.bak-*
 *.iter*bak
 
+paper_trade/guards.json
+
