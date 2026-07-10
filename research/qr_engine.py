@@ -1,0 +1,477 @@
+# -*- coding: utf-8 -*-
+import json
+import math
+import os
+import sys
+import time
+from itertools import product
+
+import numpy as np
+import pandas as pd
+
+from qr_data import (CONFIG, atr, fetch_klines, fetch_funding, fetch_oi, attach_funding_oi)
+from qr_strategies import STRATEGIES
+import qr_core
+import qr_stats
+from qr_core import split_entry_params as _split_entry_params
+
+
+def make_fund_lookup(times_ms, rates):
+    if times_ms is None or len(times_ms) == 0:
+        return None
+    ft = np.asarray(times_ms, dtype="int64")
+    fr = np.asarray(rates, dtype=float)
+    order = np.argsort(ft)
+    ft, fr = ft[order], fr[order]
+    csum = np.concatenate([[0.0], np.cumsum(fr)])
+
+    def lookup(t0, t1):
+        a = np.searchsorted(ft, t0, side="right")
+        b = np.searchsorted(ft, t1, side="right")
+        return float(csum[b] - csum[a])
+    return lookup
+
+
+def run_backtest(df, long_sig, short_sig, atr_arr, atr_mult, rr, cfg, fund_lookup, exitp=None):
+    base = exitp or {"exit_mode": "fixed", "be_trigger": 0.0, "trail_k": 0.0}
+    full = {"atr_mult": atr_mult, "rr": rr,
+            "exit_mode": base["exit_mode"], "be_trigger": base["be_trigger"], "trail_k": base["trail_k"]}
+    return qr_core.backtest(df, long_sig, short_sig, atr_arr, full, cfg, fund_lookup)
+
+
+def max_drawdown(rets):
+    r = np.asarray(rets, dtype=float)
+    if len(r) == 0:
+        return 0.0
+    eq = np.concatenate([[0.0], np.cumsum(r)])
+    peak = np.maximum.accumulate(eq)
+    return float((peak - eq).max())
+
+
+def metrics(rets, lcb_z=1.0):
+    r = np.asarray(rets, dtype=float)
+    n = len(r)
+    if n == 0:
+        return dict(n=0, wr=0, avg_w=0, avg_l=0, payoff=0, ev=0, total=0,
+                    tstat=0, maxdd=0, pf=0, sharpe=0, sortino=0, calmar=0, sd=0.0, ev_lcb=0.0,
+                    trade_sharpe=0, sum_trade_return_frac=0)
+    wins = r[r > 0]
+    losses = r[r <= 0]
+    ev = float(r.mean())
+    sd = float(r.std(ddof=1)) if n > 1 else 0.0
+    maxdd = max_drawdown(r)
+    avg_w = float(wins.mean()) if len(wins) else 0.0
+    avg_l = float(losses.mean()) if len(losses) else 0.0
+    lsum = float(losses.sum())
+    if len(wins) and len(losses) and avg_l != 0:
+        payoff = avg_w / abs(avg_l)
+    else:
+        payoff = float("inf") if len(losses) == 0 else 0.0
+    total = float(r.sum())
+    downside = r[r < 0]
+    dsd = float(downside.std(ddof=1)) if len(downside) > 1 else 0.0
+    se = (sd / math.sqrt(n)) if n > 0 else 0.0
+    sharpe = (ev / sd) if sd > 0 else 0.0
+    return dict(
+        n=n, wr=len(wins) / n, avg_w=avg_w, avg_l=avg_l, payoff=payoff, ev=ev,
+        total=total,
+        tstat=(ev / se) if se > 0 else 0.0,
+        maxdd=maxdd,
+        pf=(float(wins.sum()) / abs(lsum)) if lsum != 0 else float("inf"),
+        sharpe=sharpe,
+        trade_sharpe=sharpe,
+        sortino=(ev / dsd) if dsd > 0 else (float("inf") if ev > 0 else 0.0),
+        calmar=(total / maxdd) if maxdd > 0 else (float("inf") if total > 0 else 0.0),
+        sd=sd, ev_lcb=float(ev - float(lcb_z) * se),
+        sum_trade_return_frac=total,
+    )
+
+
+def evaluate(df, fn, params, atr_arr, cfg, fund_lookup, exitp=None, return_rets=False):
+    long_sig, short_sig = fn(df, **_split_entry_params(fn, params))
+    rets = run_backtest(df, long_sig, short_sig, atr_arr,
+                        params["atr_mult"], params["rr"], cfg, fund_lookup, exitp)
+    m = metrics(rets, cfg.get("lcb_z", 1.0))
+    return (m, rets) if return_rets else m
+
+
+HARD_REJECT = {"FULL_SAMPLE_FIT", "INSUFFICIENT_OOS_TRADES", "NEGATIVE_OOS_TOTAL"}
+N_UNIV = 11 * 5
+
+
+def rankable(r):
+    return not (set(r.get("rejection_reasons", [])) & HARD_REJECT)
+
+
+def walkforward(df, name, spec, cfg, fund_lookup):
+    fn = spec["fn"]
+    grid = spec["grid"]
+    combos = [dict(zip(grid.keys(), v)) for v in product(*grid.values())]
+    if cfg.get("optimize_exit", False):
+        exit_cands = qr_core.exit_candidates(cfg)
+    else:
+        exit_cands = [qr_core.default_exit(spec["family"], cfg.get("exit_trail", False),
+                                           cfg.get("trail_be", 1.0), cfg.get("trail_k", 3.0))]
+    atr_full = atr(df, 14).values
+    split = int(len(df) * cfg["train_frac"])
+    tr, te = df.iloc[:split].reset_index(drop=True), df.iloc[split:].reset_index(drop=True)
+    atr_tr, atr_te = atr_full[:split], atr_full[split:]
+
+    sel_key = "ev_lcb" if cfg.get("conservative_select", False) else "ev"
+    best_p, best_x, best_m, best_xi = None, None, None, None
+    train_grid = []
+    for xi, ex in enumerate(exit_cands):
+        row = []
+        for p in combos:
+            m = evaluate(tr, fn, p, atr_tr, cfg, fund_lookup, ex)
+            row.append(m)
+            if m["n"] >= cfg["min_trades_train"] and (best_m is None or m[sel_key] > best_m[sel_key]):
+                best_p, best_x, best_m, best_xi = p, ex, m, xi
+        train_grid.append(row)
+    full_sample_fit = False
+    if best_p is None:
+        full_sample_fit = True
+        for ex in exit_cands:
+            for p in combos:
+                m = evaluate(df, fn, p, atr_full, cfg, fund_lookup, ex)
+                if best_m is None or m[sel_key] > best_m[sel_key]:
+                    best_p, best_x, best_m = p, ex, m
+        if best_p is None:
+            return None
+        oos, oos_rets = evaluate(df, fn, best_p, atr_full, cfg, fund_lookup, best_x, return_rets=True)
+        note = "樣本不足(全段擬合,慎)"
+    else:
+        oos, oos_rets = evaluate(te, fn, best_p, atr_te, cfg, fund_lookup, best_x, return_rets=True)
+        note = "walk-forward OOS"
+    oos["ci_excludes_zero"] = bool(qr_stats.bootstrap_ci(oos_rets)["ev_ci_excludes_zero"])
+
+    pos, tot = 0, 0
+    for p in combos:
+        m = evaluate(df, fn, p, atr_full, cfg, fund_lookup, best_x)
+        if m["n"] >= cfg["min_trades_oos"]:
+            tot += 1
+            pos += int(m["ev"] > 0)
+    robust = (pos / tot) if tot else 0.0
+    n_trials = len(combos) * len(exit_cands)
+    t_thr = math.sqrt(2 * math.log(n_trials)) if n_trials > 1 else 0.0
+    mt_pass = bool(oos["tstat"] > t_thr)
+    t_thr_univ = math.sqrt(2 * math.log(n_trials * N_UNIV)) if n_trials * N_UNIV > 1 else 0.0
+    mt_pass_universe = bool(oos["tstat"] > t_thr_univ)
+    validation_status = "INVALID" if full_sample_fit else "VALID"
+    reasons = []
+    if full_sample_fit:
+        reasons.append("FULL_SAMPLE_FIT")
+    if oos["n"] < cfg["min_trades_oos"]:
+        reasons.append("INSUFFICIENT_OOS_TRADES")
+    if oos["total"] <= 0:
+        reasons.append("NEGATIVE_OOS_TOTAL")
+    if not mt_pass:
+        reasons.append("MT_FAIL")
+    pick_plateau = None
+    try:
+        if (not full_sample_fit) and best_xi is not None and best_p in combos:
+            train_evs = [mm["ev"] for mm in train_grid[best_xi]]
+            pick_plateau = qr_stats.neighborhood_robustness(combos, train_evs, combos.index(best_p))
+    except Exception:
+        pick_plateau = None
+    plateau_ok = (bool(pick_plateau["frac_pos_neighbors"] >= 0.5) if pick_plateau else None)
+    return dict(strategy=name, family=spec["family"], params=best_p, exit=best_x,
+                train=best_m, oos=oos, robust=robust, n_combos=len(combos),
+                n_trials=n_trials, mt_t_threshold=round(t_thr, 2),
+                mt_pass=mt_pass, mt_t_universe=round(t_thr_univ, 2), mt_pass_universe=mt_pass_universe,
+                plateau_ok=plateau_ok, oos_ci_excludes_zero=oos.get("ci_excludes_zero"),
+                validation_status=validation_status,
+                rejection_reasons=reasons, pick_plateau=pick_plateau, note=note)
+
+
+def fmt_params(p):
+    return " ".join(f"{k}={v}" for k, v in p.items())
+
+
+def _dw(s):
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in str(s))
+
+
+def _lj(s, n):
+    return str(s) + " " * max(0, n - _dw(s))
+
+
+def _rj(s, n):
+    return " " * max(0, n - _dw(s)) + str(s)
+
+
+_COLS = [("策略", 15, _lj), ("家族", 10, _lj), ("OOS筆", 7, _rj), ("勝率", 8, _rj),
+         ("投報率", 10, _rj), ("每筆EV", 10, _rj), ("t值", 7, _rj), ("盈虧比", 8, _rj), ("穩健%", 8, _rj)]
+_LINEW = 2 + sum(w for _, w, _ in _COLS)
+
+
+def print_block(title, rows, min_oos):
+    print("\n" + "=" * _LINEW)
+    print(title)
+    print("=" * _LINEW)
+    print(_lj("", 2) + "".join(fn(h, w) for h, w, fn in _COLS))
+    print("-" * _LINEW)
+    for r in rows:
+        o = r["oos"]
+        flag = "* " if (o["total"] > 0 and o["n"] >= min_oos and r.get("validation_status") != "INVALID") else "  "
+        payoff = o["payoff"] if math.isfinite(o["payoff"]) else 9.99
+        cells = [str(r["strategy"]), str(r["family"]), o["n"], f"{o['wr']*100:.1f}%",
+                 f"{o['total']*100:+.1f}%", f"{o['ev']*100:+.3f}%", f"{o['tstat']:.2f}",
+                 f"{payoff:.2f}", f"{r['robust']*100:.0f}%"]
+        print(_lj(flag, 2) + "".join(fn(c, w) for c, (_, w, fn) in zip(cells, _COLS)))
+
+
+def _jsonable(r):
+    def clean(m):
+        return {k: (None if (isinstance(v, float) and not math.isfinite(v)) else v) for k, v in m.items()}
+    return dict(symbol=r["symbol"], interval=r["interval"], strategy=r["strategy"],
+                family=r["family"], params=r["params"], exit=r.get("exit", {}), robust=r["robust"],
+                validation_status=r.get("validation_status"), rejection_reasons=r.get("rejection_reasons", []),
+                pick_plateau=r.get("pick_plateau"),
+                note=r["note"], train=clean(r["train"]), oos=clean(r["oos"]))
+
+
+def _pause_between_phases(cfg):
+    if cfg.get("no_pause"):
+        print(">>> --no-pause:略過暫停,直接進入回測運算。")
+        return
+    if not sys.stdin or not sys.stdin.isatty():
+        print(">>> (非互動環境:略過暫停,直接進入回測運算。)")
+        return
+    try:
+        input(">>> 資料已抓完;階段 2 為離線運算,可【開回 live bot】。按 Enter 開始回測(Ctrl-C 取消)...")
+    except (EOFError, KeyboardInterrupt):
+        print("\n>>> (略過暫停,繼續回測運算。)")
+
+
+def _fmt_dur(sec):
+    sec = int(max(0, sec))
+    h, r = divmod(sec, 3600)
+    m, s = divmod(r, 60)
+    if h:
+        return f"{h}h{m:02d}m"
+    if m:
+        return f"{m}m{s:02d}s"
+    return f"{s}s"
+
+
+def _median(xs):
+    s = sorted(xs)
+    n = len(s)
+    if not n:
+        return 0.0
+    return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2.0
+
+
+def _progress(tag, done, total, t0, durs=None):
+    frac = (done / total) if total else 1.0
+    el = time.time() - t0
+    w = 22
+    fill = min(w, int(round(w * frac)))
+    bar = "#" * fill + "-" * (w - fill)
+    remaining = total - done
+    if remaining <= 0:
+        eta = "0s"
+    elif durs and len(durs) >= 4:
+        eta = _fmt_dur(_median(durs[-12:]) * remaining)
+    else:
+        eta = "—"
+    return f"[{tag}] {bar} {done}/{total} {frac * 100:4.1f}% | 已花 {_fmt_dur(el)} | 估剩 {eta}"
+
+
+def _fetch_serial(cfg, combos):
+    store, ok = {}, 0
+    _tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+    t0_fetch = time.time()
+    _prev, _durs = t0_fetch, []
+    for k, (symbol, interval) in enumerate(combos, 1):
+        try:
+            kl = fetch_klines(symbol, interval, cfg["lookback_days"], cfg["cache_dir"])
+        except Exception as e:
+            print(f"\n  [跳過] {symbol} {interval} K線抓取失敗:{e}")
+            continue
+        ft, fr = (fetch_funding(symbol, cfg["lookback_days"], cfg["cache_dir"])
+                  if cfg["use_funding"] else (None, None))
+        oi = fetch_oi(symbol, interval, cfg["lookback_days"], cfg["cache_dir"])
+        store[(symbol, interval)] = (kl, ft, fr, oi)
+        ok += 1
+        _t = time.time(); _durs.append(_t - _prev); _prev = _t
+        _line = _progress("抓資料", k, len(combos), t0_fetch, _durs) + f" | {symbol} {interval}"
+        if _tty:
+            sys.stdout.write("\r" + _line + " " * 4)
+            sys.stdout.flush()
+        elif k % 20 == 0 or k == len(combos):
+            print(_line)
+    if _tty:
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+    return store, ok
+
+
+def _fetch_parallel(cfg, combos, workers):
+    import threading as _th
+    import concurrent.futures as _cf
+    import qr_data as _qd
+    _qd.set_rate_gate(cfg.get("fetch_rate_per_sec", 20.0), cfg.get("fetch_burst", 40.0))
+    _tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+    store, ok = {}, 0
+    total = len(combos)
+    t0 = time.time()
+    lock = _th.Lock()
+    st = {"done": 0, "prev": t0, "durs": []}
+    try:
+        syms = list(dict.fromkeys(s for s, _ in combos))
+        if cfg["use_funding"]:
+            fund_map = {}
+            with _cf.ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = {ex.submit(fetch_funding, s, cfg["lookback_days"], cfg["cache_dir"]): s for s in syms}
+                for fut in _cf.as_completed(futs):
+                    s = futs[fut]
+                    try:
+                        fund_map[s] = fut.result()
+                    except Exception:
+                        fund_map[s] = (None, None)
+        else:
+            fund_map = {s: (None, None) for s in syms}
+
+        def _work(sym, itv):
+            kl = fetch_klines(sym, itv, cfg["lookback_days"], cfg["cache_dir"])
+            oi = fetch_oi(sym, itv, cfg["lookback_days"], cfg["cache_dir"])
+            ft, fr = fund_map.get(sym, (None, None))
+            return (kl, ft, fr, oi)
+
+        with _cf.ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(_work, s, i): (s, i) for (s, i) in combos}
+            for fut in _cf.as_completed(futs):
+                key = futs[fut]
+                try:
+                    val = fut.result()
+                except Exception as e:
+                    print(f"\n  [跳過] {key[0]} {key[1]} K線抓取失敗:{e}")
+                    val = None
+                with lock:
+                    if val is not None:
+                        store[key] = val
+                        ok += 1
+                    st["done"] += 1
+                    _t = time.time(); st["durs"].append(_t - st["prev"]); st["prev"] = _t
+                    _line = _progress("抓資料(平行%d)" % workers, st["done"], total, t0, st["durs"]) + f" | {key[0]} {key[1]}"
+                    if _tty:
+                        sys.stdout.write("\r" + _line + " " * 4)
+                        sys.stdout.flush()
+                    elif st["done"] % 20 == 0 or st["done"] == total:
+                        print(_line)
+        if _tty:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+    finally:
+        _qd.set_rate_gate(None, None)
+    return store, ok
+
+
+def run_live(cfg):
+    os.makedirs(cfg["out_dir"], exist_ok=True)
+    combos = [(s, i) for s in cfg["symbols"] for i in cfg["intervals"]]
+
+    print("\n" + "=" * 66)
+    print(f"階段 1/2:抓取資料 — {len(combos)} 組(symbol×interval);唯一需連網的階段")
+    print("=" * 66)
+    if int(cfg.get("fetch_workers", 1) or 1) > 1:
+        store, ok = _fetch_parallel(cfg, combos, int(cfg["fetch_workers"]))
+    else:
+        store, ok = _fetch_serial(cfg, combos)
+    print(f"階段 1/2 完成:{ok}/{len(combos)} 組資料就緒(已存快取)。")
+
+    _pause_between_phases(cfg)
+
+    print("\n" + "=" * 66)
+    print("階段 2/2:回測運算(離線,不需網路)")
+    print("=" * 66)
+    all_rows = []
+    todo = [(s, i) for (s, i) in combos if store.get((s, i)) is not None]
+    t0_compute = time.time()
+    _prev2, _durs2 = t0_compute, []
+    for j, (symbol, interval) in enumerate(todo, 1):
+        kl, ft, fr, oi = store[(symbol, interval)]
+        df = attach_funding_oi(kl, ft, fr, oi)
+        fund_lookup = make_fund_lookup(ft, fr) if cfg["use_funding"] else None
+        fcov = float(np.isfinite(df["funding"]).mean()) if "funding" in df else 0.0
+        print("\n" + _progress("回測", j, len(todo), t0_compute, _durs2))
+        print(f"###### {symbol} {interval} — K線 {len(df)} 根 | 資金費覆蓋 {fcov*100:.0f}% | "
+              f"OI覆蓋 {float(df['oi'].notna().mean())*100:.0f}% ######")
+        bh = (df['close'].iloc[-1] / df['close'].iloc[0] - 1) * 100
+        print(f"  買進持有(Buy&Hold)期間報酬:{bh:+.1f}%")
+
+        rows = []
+        for name, spec in STRATEGIES.items():
+            try:
+                res = walkforward(df, name, spec, cfg, fund_lookup)
+            except Exception as e:
+                print(f"    {name} 失敗:{type(e).__name__} {e}")
+                res = None
+            if res:
+                res["symbol"], res["interval"] = symbol, interval
+                rows.append(res)
+        rows.sort(key=lambda r: (r["oos"]["n"] >= cfg["min_trades_oos"], r["oos"]["total"]),
+                  reverse=True)
+        print_block(f"{symbol} {interval} — 策略排行(依投報率/OOS累積報酬)", rows, cfg["min_trades_oos"])
+        all_rows += rows
+        _t2 = time.time(); _durs2.append(_t2 - _prev2); _prev2 = _t2
+
+    if all_rows:
+        all_rows.sort(key=lambda r: r["oos"]["total"], reverse=True)
+        out_csv = os.path.join(cfg["out_dir"], "results.csv")
+        _res_df = pd.DataFrame([{
+            "rank": i, "symbol": r["symbol"], "interval": r["interval"], "strategy": r["strategy"],
+            "family": r["family"], "exit_mode": r.get("exit", {}).get("exit_mode", "fixed"), "params": fmt_params(r["params"]),
+            "oos_total_pct": round(r["oos"]["total"] * 100, 2),
+            "oos_n": r["oos"]["n"], "oos_winrate": round(r["oos"]["wr"], 4),
+            "oos_ev_pct": round(r["oos"]["ev"] * 100, 4), "oos_tstat": round(r["oos"]["tstat"], 3),
+            "oos_payoff": round(r["oos"]["payoff"], 3) if math.isfinite(r["oos"]["payoff"]) else None,
+            "oos_maxdd_pct": round(r["oos"]["maxdd"] * 100, 2),
+            "oos_sharpe": round(r["oos"]["sharpe"], 3),
+            "oos_sortino": (round(r["oos"]["sortino"], 3) if math.isfinite(r["oos"]["sortino"]) else None),
+            "oos_calmar": (round(r["oos"]["calmar"], 3) if math.isfinite(r["oos"]["calmar"]) else None),
+            "oos_ev_lcb_pct": round(r["oos"].get("ev_lcb", 0.0) * 100, 4),
+            "robust_pct": round(r["robust"] * 100, 1),
+            "pick_plateau_frac": (round(r["pick_plateau"]["frac_pos_neighbors"], 3) if r.get("pick_plateau") else None),
+            "pick_lone_peak_z": (round(r["pick_plateau"]["lone_peak_z"], 3) if r.get("pick_plateau") else None),
+            "n_trials": r.get("n_trials"), "mt_pass": r.get("mt_pass"),
+            "mt_pass_universe": r.get("mt_pass_universe"), "mt_t_universe": r.get("mt_t_universe"),
+            "oos_ci_excludes_zero": r.get("oos_ci_excludes_zero"), "plateau_ok": r.get("plateau_ok"),
+            "validation_status": r.get("validation_status"),
+            "rejection_reasons": "|".join(r.get("rejection_reasons", [])),
+            "note": r["note"],
+        } for i, r in enumerate(all_rows, 1)])
+        _tmp_csv = out_csv + ".tmp.%d" % os.getpid()
+        _res_df.to_csv(_tmp_csv, index=False)
+        os.replace(_tmp_csv, out_csv)
+        _out_json = os.path.join(cfg["out_dir"], "results.json")
+        _tmp_json = _out_json + ".tmp.%d" % os.getpid()
+        with open(_tmp_json, "w", encoding="utf-8") as f:
+            json.dump([_jsonable(r) for r in all_rows], f, ensure_ascii=False, indent=2)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(_tmp_json, _out_json)
+
+        ranked = [r for r in all_rows if rankable(r)]
+        ranked.sort(key=lambda r: r["oos"]["total"], reverse=True)
+        top10 = ranked[:10]
+        print("\n" + "#" * 90)
+        print("最終結論 — 前十投報率(OOS 累積報酬)最高")
+        print("#" * 90)
+        if top10:
+            print(f"樣本外正報酬且樣本足的策略共 {len(ranked)} 個。投報率最高的前 {len(top10)} 名:")
+            for i, r in enumerate(top10, 1):
+                o = r["oos"]
+                print(f"  {i:>2}. {r['symbol']} {r['interval']} | {r['strategy']}({r['family']}) {fmt_params(r['params'])}")
+                print(f"      投報率(累積){o['total']*100:+.1f}%  OOS {o['n']}筆 勝率{o['wr']*100:.1f}% "
+                      f"每筆EV{o['ev']*100:+.3f}% t={o['tstat']:.2f} 穩健{r['robust']*100:.0f}% MDD{o['maxdd']*100:.1f}%")
+            print("\n⚠️ 投報率高 ≠ 可靠:仍要看 t值>2、穩健%高、MDD 可承受。上線前務必小資金實盤 + 嚴守風控。")
+        else:
+            print("在『樣本外正報酬且樣本足』門檻下,沒有任何策略過關。")
+            print("→ 這些標的/週期在測試期,本策略庫都沒有可靠 edge。")
+            print("   建議:換標的、換週期、或延長資料再跑。這結論有價值——它阻止你拿沒edge的東西去燒錢。")
+        print(f"\n結果已存:{cfg['out_dir']}/results.csv 與 results.json(已依投報率排序)")
+    else:
+        print("\n沒有任何結果(可能全部標的抓取失敗或樣本不足)。")

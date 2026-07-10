@@ -1,0 +1,411 @@
+# -*- coding: utf-8 -*-
+import os
+import time
+import threading
+import uuid
+import numpy as np
+import pandas as pd
+
+CONFIG = dict(
+    symbols=["BTCUSDT","ETHUSDT","NVDAUSDT","AMDUSDT","INTCUSDT","QCOMUSDT","AVGOUSDT","TSMUSDT","MUUSDT","SNDKUSDT","ASMLUSDT","LRCXUSDT","KLACUSDT","AMATUSDT","SMCIUSDT","ALABUSDT","COHRUSDT","CRDOUSDT","AAOIUSDT","CIENUSDT","GLWUSDT","STXXUSDT","WDCUSDT","LITEUSDT","AXTIUSDT","ARMUSDT","DRAMUSDT","KORUUSDT","SOXLUSDT","MSFTUSDT","GOOGLUSDT","AMZNUSDT","ORCLUSDT","DELLUSDT","HPEUSDT","IBMUSDT","CRWVUSDT","NBISUSDT","IRENUSDT","CRMUSDT","NOWUSDT","CRWDUSDT","ADBEUSDT","PAYPUSDT","HOODUSDT","COINUSDT","CRCLUSDT","MSTRUSDT","BMNRUSDT","JPMUSDT","BXUSDT","BRKBUSDT","VUSDT","ASTSUSDT","RKLBUSDT","SPCXUSDT","ONDSUSDT","TSLAUSDT","RIVNUSDT","CSCOUSDT","NOKUSDT","SONYUSDT","ZMUSDT","NFLXUSDT","METAUSDT","AAPLUSDT","BABAUSDT","PLTRUSDT","FLNCUSDT","QQQUSDT","TQQQUSDT","SQQQUSDT","SPYUSDT","XLEUSDT","EWTUSDT","XAUUSDT","XAGUSDT","XPTUSDT","XPDUSDT","COPPERUSDT","CLUSDT","BZUSDT","NATGASUSDT"],
+    intervals=["15m","1h","1d"],
+    lookback_days=720,
+    taker_fee=0.0005,
+    slippage=0.0002,
+    use_funding=True,
+    maker_fee=0.0002,
+    fill_model="taker",
+    mr_funding_veto_thr=0.0005,
+    funding_fallback=0.0000,
+    max_hold_bars=48,
+    exit_trail=True,
+    trail_be=1.0,
+    trail_k=3.0,
+    optimize_exit=True,
+    train_frac=0.6,
+    min_trades_train=25,
+    min_trades_oos=20,
+    monitor_btc_beta=True,
+    conservative_select=True,
+    lcb_z=1.0,
+    cache_dir="data_cache",
+    fetch_workers=6,
+    fetch_rate_per_sec=20.0,
+    fetch_burst=40.0,
+    cache_fresh_hours=36,
+    out_dir="research_out",
+)
+
+BINANCE_FAPI = "https://fapi.binance.com"
+INTERVAL_MS = {
+    "1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000,
+    "1h": 3_600_000, "2h": 7_200_000, "4h": 14_400_000, "6h": 21_600_000,
+    "8h": 28_800_000, "12h": 43_200_000, "1d": 86_400_000,
+}
+OI_PERIOD = {"5m": "5m", "15m": "15m", "30m": "30m", "1h": "1h", "2h": "2h", "4h": "4h", "1d": "1d"}
+
+
+class _RateGate:
+    def __init__(self, rate, burst, clock=None):
+        self.rate = float(rate)
+        self.cap = float(burst)
+        self.tokens = float(burst)
+        self.ts = None
+        self.clock = clock or time.time
+        self.lock = threading.Lock()
+
+    def _try(self, now, weight):
+        if self.ts is None:
+            self.ts = now
+        self.tokens = min(self.cap, self.tokens + (now - self.ts) * self.rate)
+        self.ts = now
+        if self.tokens >= weight:
+            self.tokens -= weight
+            return True, 0.0
+        deficit = weight - self.tokens
+        return False, (deficit / self.rate if self.rate > 0 else 0.05)
+
+    def acquire(self, weight):
+        weight = float(weight)
+        while True:
+            with self.lock:
+                granted, wait = self._try(self.clock(), weight)
+            if granted:
+                return
+            time.sleep(min(wait, 1.0))
+
+
+_RATEGATE = None
+_RATEGATE_INSTALL_LOCK = threading.Lock()
+
+
+def set_rate_gate(rate, burst):
+    global _RATEGATE
+    with _RATEGATE_INSTALL_LOCK:
+        _RATEGATE = _RateGate(rate, burst) if (rate and float(rate) > 0) else None
+
+
+def _req_weight(url, params):
+    if url.endswith("/klines"):
+        lim = int((params or {}).get("limit", 500) or 500)
+        return 10 if lim >= 1000 else 5 if lim >= 500 else 2 if lim >= 100 else 1
+    return 1
+
+
+def _get(url, params, retries=5, pause=1.2):
+    import requests
+    _g = _RATEGATE
+    if _g is not None:
+        _g.acquire(_req_weight(url, params))
+    last = None
+    for a in range(retries):
+        try:
+            r = requests.get(url, params=params, timeout=20)
+            if r.status_code == 200:
+                return r.json()
+            if r.status_code in (418, 429, 500, 502, 503):
+                time.sleep(pause * (a + 1) * 2)
+                last = f"HTTP{r.status_code}"
+                continue
+            r.raise_for_status()
+        except Exception as e:
+            last = type(e).__name__
+            time.sleep(pause * (a + 1))
+    raise RuntimeError(f"請求失敗 {url} ({last})")
+
+
+def _atomic_to_csv(df, path):
+    tmp = "%s.tmp.%d.%s" % (path, os.getpid(), uuid.uuid4().hex)
+    try:
+        df.to_csv(tmp, index=False)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+_KL_COLS = ["open_time", "open", "high", "low", "close", "volume", "close_time"]
+
+
+def _rows_to_kl_df(rows):
+    df = pd.DataFrame(rows, columns=["open_time", "open", "high", "low", "close", "volume",
+                                     "close_time", "qv", "n", "tb", "tq", "ig"])
+    return _coerce_kl(df)
+
+
+def _coerce_kl(df):
+    df = df[_KL_COLS].copy()
+    for c in ("open", "high", "low", "close", "volume"):
+        df[c] = df[c].astype(float)
+    df["open_time"] = df["open_time"].astype("int64")
+    df["close_time"] = df["close_time"].astype("int64")
+    return df
+
+
+def _gap_fetch_start(old_df, cold_start, ts_col, min_rows=50):
+    try:
+        if old_df is not None and len(old_df) > min_rows and ts_col in getattr(old_df, "columns", []):
+            return int(old_df[ts_col].iloc[-1])
+    except Exception:
+        pass
+    return cold_start
+
+
+def _merge_kl_window(old_df, new_rows, now, days):
+    parts = []
+    if old_df is not None and len(old_df):
+        parts.append(_coerce_kl(old_df))
+    if new_rows:
+        parts.append(_rows_to_kl_df(new_rows))
+    if not parts:
+        return None
+    df = pd.concat(parts, ignore_index=True)
+    df = df.drop_duplicates("open_time", keep="last").sort_values("open_time").reset_index(drop=True)
+    cutoff = now - days * 86_400_000
+    df = df[df["open_time"] >= cutoff].reset_index(drop=True)
+    return df
+
+
+def fetch_klines(symbol, interval, days, cache_dir):
+    os.makedirs(cache_dir, exist_ok=True)
+    path = os.path.join(cache_dir, f"kl_{symbol}_{interval}_{days}d.csv")
+    step = INTERVAL_MS[interval]
+    now = int(time.time() * 1000)
+    old = None
+    if os.path.exists(path):
+        try:
+            old = pd.read_csv(path)
+            fresh_ms = max(step * 3, int(CONFIG.get("cache_fresh_hours", 12) * 3_600_000))
+            if len(old) >= 2 and (now - int(old["open_time"].iloc[-1])) < fresh_ms:
+                return old
+        except Exception:
+            old = None
+    cold_start = now - days * 86_400_000
+    start = _gap_fetch_start(old, cold_start, "open_time", min_rows=2)
+    rows, cur = [], start
+    url = f"{BINANCE_FAPI}/fapi/v1/klines"
+    while cur < now:
+        d = _get(url, {"symbol": symbol, "interval": interval, "startTime": cur, "limit": 1500})
+        if not d:
+            break
+        rows += d
+        cur = d[-1][0] + step
+        if len(d) < 1500:
+            break
+        time.sleep(0.12)
+    incremental = start != cold_start
+    df = _merge_kl_window(old if incremental else None, rows, now, days)
+    if df is None or not len(df):
+        raise RuntimeError(f"{symbol} {interval} 抓不到 K 線")
+    _atomic_to_csv(df, path)
+    return df
+
+
+_FUND_COLS = ["fundingTime", "fundingRate"]
+
+
+def _coerce_fund(df):
+    df = df[_FUND_COLS].copy()
+    df["fundingTime"] = df["fundingTime"].astype("int64")
+    df["fundingRate"] = df["fundingRate"].astype(float)
+    return df
+
+
+def _merge_fund_window(old_df, new_rows, now, days):
+    parts = []
+    if old_df is not None and len(old_df):
+        parts.append(_coerce_fund(old_df))
+    if new_rows:
+        parts.append(_coerce_fund(pd.DataFrame(new_rows)))
+    if not parts:
+        return None
+    df = pd.concat(parts, ignore_index=True)
+    df = df.drop_duplicates("fundingTime", keep="last").sort_values("fundingTime").reset_index(drop=True)
+    cutoff = now - days * 86_400_000
+    df = df[df["fundingTime"] >= cutoff].reset_index(drop=True)
+    return df
+
+
+def fetch_funding(symbol, days, cache_dir):
+    os.makedirs(cache_dir, exist_ok=True)
+    path = os.path.join(cache_dir, f"fund_{symbol}_{days}d.csv")
+    now = int(time.time() * 1000)
+    old = None
+    if os.path.exists(path):
+        try:
+            old = pd.read_csv(path)
+            fund_fresh_ms = max(8 * 3600 * 1000 * 2, int(CONFIG.get("cache_fresh_hours", 12) * 3_600_000))
+            if len(old) > 5 and (now - int(old["fundingTime"].iloc[-1])) < fund_fresh_ms:
+                return old["fundingTime"].values.astype("int64"), old["fundingRate"].values.astype(float)
+        except Exception:
+            old = None
+    cold_start = now - days * 86_400_000
+    start = _gap_fetch_start(old, cold_start, "fundingTime", min_rows=5)
+    url = f"{BINANCE_FAPI}/fapi/v1/fundingRate"
+    rows, cur = [], start
+    for _ in range(400):
+        d = _get(url, {"symbol": symbol, "startTime": cur, "limit": 1000})
+        if not d:
+            break
+        rows += d
+        cur = d[-1]["fundingTime"] + 1
+        if len(d) < 1000:
+            break
+        time.sleep(0.12)
+    incremental = start != cold_start
+    f = _merge_fund_window(old if incremental else None, rows, now, days)
+    if f is None or not len(f):
+        return np.array([], dtype="int64"), np.array([], dtype=float)
+    _atomic_to_csv(f[_FUND_COLS], path)
+    return f["fundingTime"].values, f["fundingRate"].values
+
+
+_OI_COLS = ["open_time", "oi"]
+
+
+def _oi_rows_to_df(rows):
+    o = pd.DataFrame(rows)
+    o["open_time"] = o["timestamp"].astype("int64")
+    o["oi"] = o["sumOpenInterest"].astype(float)
+    return o[_OI_COLS].copy()
+
+
+def _coerce_oi(df):
+    df = df[_OI_COLS].copy()
+    df["open_time"] = df["open_time"].astype("int64")
+    df["oi"] = df["oi"].astype(float)
+    return df
+
+
+def _merge_oi_window(old_df, new_df, now, days):
+    parts = []
+    if old_df is not None and len(old_df):
+        parts.append(_coerce_oi(old_df))
+    if new_df is not None and len(new_df):
+        parts.append(_coerce_oi(new_df))
+    if not parts:
+        return None
+    df = pd.concat(parts, ignore_index=True)
+    df = df.drop_duplicates("open_time", keep="last").sort_values("open_time").reset_index(drop=True)
+    cutoff = now - min(days, 30) * 86_400_000
+    df = df[df["open_time"] >= cutoff].reset_index(drop=True)
+    return df
+
+
+def fetch_oi(symbol, interval, days, cache_dir):
+    period = OI_PERIOD.get(interval)
+    if period is None:
+        return None
+    os.makedirs(cache_dir, exist_ok=True)
+    path = os.path.join(cache_dir, f"oi_{symbol}_{period}.csv")
+    now = int(time.time() * 1000)
+    step = INTERVAL_MS.get(interval, 3_600_000)
+    old = None
+    if os.path.exists(path):
+        try:
+            old = pd.read_csv(path)
+            oi_fresh_ms = max(step * 3, int(CONFIG.get("cache_fresh_hours", 12) * 3_600_000))
+            if len(old) >= 2 and (now - int(old["open_time"].iloc[-1])) < oi_fresh_ms:
+                return old
+        except Exception:
+            old = None
+    cold_start = now - min(days, 30) * 86_400_000
+    start = _gap_fetch_start(old, cold_start, "open_time", min_rows=2)
+    url = f"{BINANCE_FAPI}/futures/data/openInterestHist"
+    rows, cur = [], start
+    for _ in range(60):
+        try:
+            d = _get(url, {"symbol": symbol, "period": period, "startTime": cur, "limit": 500})
+        except Exception:
+            break
+        if not d:
+            break
+        rows += d
+        cur = d[-1]["timestamp"] + 1
+        if len(d) < 500:
+            break
+        time.sleep(0.12)
+    incremental = start != cold_start
+    new_df = _oi_rows_to_df(rows) if rows else None
+    o = _merge_oi_window(old if incremental else None, new_df, now, days)
+    if o is None or not len(o):
+        return None
+    _atomic_to_csv(o, path)
+    return o
+
+
+def attach_funding_oi(df, fund_times, fund_rates, oi_df):
+    df = df.copy()
+    if fund_times is not None and len(fund_times):
+        fs = pd.DataFrame({"open_time": fund_times, "funding": fund_rates}).sort_values("open_time")
+        df = pd.merge_asof(df.sort_values("open_time"), fs, on="open_time", direction="backward")
+    else:
+        df["funding"] = np.nan
+    if oi_df is not None and len(oi_df):
+        df = pd.merge_asof(df.sort_values("open_time"), oi_df.sort_values("open_time"),
+                           on="open_time", direction="backward")
+    else:
+        df["oi"] = np.nan
+    return df.reset_index(drop=True)
+
+
+def rsi(s, n=14):
+    d = s.diff()
+    up = d.clip(lower=0)
+    dn = -d.clip(upper=0)
+    rs = up.ewm(alpha=1 / n, adjust=False).mean() / dn.ewm(alpha=1 / n, adjust=False).mean()
+    return 100 - 100 / (1 + rs)
+
+
+def ema(s, n):
+    return s.ewm(span=n, adjust=False).mean()
+
+
+def sma(s, n):
+    return s.rolling(n, min_periods=max(2, n // 2)).mean()
+
+
+def atr(df, n=14):
+    h, l, c = df["high"], df["low"], df["close"]
+    pc = c.shift(1)
+    tr = pd.concat([(h - l), (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
+    return tr.ewm(alpha=1 / n, adjust=False).mean()
+
+
+def roc(s, n):
+    return s / s.shift(n) - 1.0
+
+
+def supertrend_dir(df, n, mult):
+    a = atr(df, n)
+    hl2 = (df["high"] + df["low"]) / 2
+    upper = (hl2 + mult * a).values
+    lower = (hl2 - mult * a).values
+    c = df["close"].values
+    fu = np.full(len(df), np.nan)
+    fl = np.full(len(df), np.nan)
+    dirn = np.ones(len(df))
+    for i in range(len(df)):
+        if i == 0 or np.isnan(upper[i]) or np.isnan(lower[i]):
+            fu[i], fl[i], dirn[i] = upper[i], lower[i], 1
+            continue
+        fu[i] = upper[i] if (upper[i] < fu[i - 1] or c[i - 1] > fu[i - 1]) else fu[i - 1]
+        fl[i] = lower[i] if (lower[i] > fl[i - 1] or c[i - 1] < fl[i - 1]) else fl[i - 1]
+        if c[i] > fu[i - 1]:
+            dirn[i] = 1
+        elif c[i] < fl[i - 1]:
+            dirn[i] = -1
+        else:
+            dirn[i] = dirn[i - 1]
+    return pd.Series(dirn, index=df.index)
+
+
+def cross_up(a, b):
+    return (a > b) & (a.shift(1) <= b.shift(1))
+
+
+def cross_dn(a, b):
+    return (a < b) & (a.shift(1) >= b.shift(1))

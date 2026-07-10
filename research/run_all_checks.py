@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+import sys, os, glob, subprocess, re, time
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PY = sys.executable
+
+
+def _run(args, timeout=1200):
+    t0 = time.time()
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    try:
+        p = subprocess.run([PY] + args, cwd=HERE, capture_output=True,
+                           encoding="utf-8", errors="replace", env=env,
+                           timeout=timeout)
+        return p.returncode, p.stdout or "", p.stderr or "", time.time() - t0
+    except subprocess.TimeoutExpired:
+        return 124, "", "TIMEOUT after %ss" % timeout, time.time() - t0
+
+
+def _sentinel(out, pat):
+    m = re.search(pat, out)
+    return m.group(0).strip() if m else ""
+
+
+def main():
+    quiet = "--quiet" in sys.argv
+    steps = []
+
+    mods = sorted(glob.glob(os.path.join(HERE, "*.py")))
+    rc, out, err, dt = _run(["-m", "py_compile"] + mods)
+    steps.append(("Gate1 py_compile", rc == 0, "%d modules" % len(mods), dt))
+
+    rc, out, err, dt = _run(["research.py", "--selftest"])
+    steps.append(("Gate2 research --selftest", rc == 0,
+                  _sentinel(out, r"(\d+)/(\d+)\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["test_ci1.py"])
+    steps.append(("Gate3 test_ci1", rc == 0,
+                  _sentinel(out, r"CI-1 結果:\d+/\d+") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["test_dataqa_failclosed.py"])
+    steps.append(("Gate4 dataqa_failclosed", rc == 0,
+                  _sentinel(out, r"failclosed:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["test_collect_appendsafe.py"])
+    steps.append(("Gate5 collect_appendsafe", rc == 0,
+                  _sentinel(out, r"appendsafe:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["monitor_freshness.py", "--selftest"])
+    steps.append(("Gate6 freshness_selftest", rc == 0,
+                  _sentinel(out, r"selftest:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["champion_parity_lint.py"])
+    steps.append(("Gate7 champion_lint", rc == 0,
+                  _sentinel(out, r"HARD=\d+ WARN=\d+") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["champion_parity_lint.py", "--selftest"])
+    steps.append(("Gate8 champion_lint_selftest", rc == 0,
+                  _sentinel(out, r"selftest:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["monitor_ci2_guard.py", "--selftest"])
+    steps.append(("Gate9 ci2_completeness_selftest", rc == 0,
+                  _sentinel(out, r"selftest:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["proxy_backtest.py", "--selftest"])
+    steps.append(("Gate10 proxy_selftest", rc == 0,
+                  _sentinel(out, r"=>\s*\d+/\d+") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["guard_lint.py"])
+    steps.append(("Gate11 console_guard_scan", rc == 0,
+                  _sentinel(out, r"HARD=\d+") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["guard_lint.py", "--selftest"])
+    steps.append(("Gate12 console_guard_selftest", rc == 0,
+                  _sentinel(out, r"selftest:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["atomic_write_lint.py"])
+    steps.append(("Gate13 atomic_write_scan", rc == 0,
+                  _sentinel(out, r"HARD=\d+ WARN=\d+") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["atomic_write_lint.py", "--selftest"])
+    steps.append(("Gate14 atomic_write_selftest", rc == 0,
+                  _sentinel(out, r"selftest:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["test_corr_c1.py"])
+    steps.append(("Gate15 corr_c1", rc == 0,
+                  _sentinel(out, r"corr_c1:\s*\d+/\d+\s*\u901a\u904e") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["qr_data_config_lint.py"])
+    steps.append(("Gate16 qr_data_cfg_scan", rc == 0,
+                  _sentinel(out, r"HARD=\d+ WARN=\d+") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["qr_data_config_lint.py", "--selftest"])
+    steps.append(("Gate17 qr_data_cfg_selftest", rc == 0,
+                  _sentinel(out, r"selftest:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["champion_promotion_gate.py", "--selftest"])
+    steps.append(("Gate18 promotion_gate_selftest", rc == 0,
+                  _sentinel(out, r"selftest:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["test_gapfetch_parity.py"])
+    steps.append(("Gate19 gapfetch_parity", rc == 0,
+                  _sentinel(out, r"gapfetch_parity:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["test_fetch_parallel.py"])
+    steps.append(("Gate20 fetch_parallel", rc == 0,
+                  _sentinel(out, r"fetch_parallel:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["verify_integrity.py"])
+    steps.append(("Anchor verify_integrity", rc == 0,
+                  _sentinel(out, r"(PASS|FAIL)") or ("rc=%d" % rc), dt))
+
+    allok = all(s[1] for s in steps)
+    if not quiet:
+        print("=" * 66)
+        print(" run_all_checks — 排程/重啟前回歸守門(離線/唯讀/不下單)")
+        print("=" * 66)
+        for name, ok, detail, dt in steps:
+            print("  [%s] %-30s %-14s (%.1fs)" %
+                  ("PASS" if ok else "FAIL", name, detail, dt))
+        print("-" * 66)
+    print("  結論:", "ALL GREEN [OK]" if allok else "FAILED [X] (見上,勿視為已驗)")
+    return 0 if allok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
