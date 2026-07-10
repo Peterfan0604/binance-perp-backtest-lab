@@ -1,0 +1,1600 @@
+# -*- coding: utf-8 -*-
+import argparse
+import configparser
+import hashlib
+import hmac
+import json
+import math
+import os
+import sys
+import time
+import types
+import urllib.parse
+import urllib.request
+import urllib.error
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+
+import numpy as np
+import pandas as pd
+
+RESEARCH_DIR = r"C:\Users\peter\Documents\Claude\Projects\Financial Analysis\binanceTradeGUI\backtst"
+if RESEARCH_DIR not in sys.path:
+    sys.path.insert(0, RESEARCH_DIR)
+from qr_data import atr, INTERVAL_MS, _get, fetch_funding, attach_funding_oi
+from qr_strategies import STRATEGIES
+import qr_core
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import pnl_reconcile
+import pt_guards
+import pt_userstream
+import pt_wsklines
+import pt_rategate
+CONFIG_INI = os.path.join(ROOT, "config.ini")
+LOG_DIR = os.path.join(ROOT, "logs")
+FAPI = "https://fapi.binance.com"
+TAKER, SLIP = 0.0005, 0.0002
+PAPER_EQUITY = 10000.0
+LEVERAGE = 20
+MAX_OPEN = 20
+FORCE_HEDGE = True
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _rs(val, step, mode=ROUND_DOWN):
+    return Decimal(str(val)).quantize(Decimal(str(step)).normalize(), rounding=mode).normalize()
+
+
+def _fmt(d):
+    return format(Decimal(str(d)).normalize(), "f")
+
+
+def load_creds():
+    key = os.environ.get("BINANCE_API_KEY", "")
+    secret = os.environ.get("BINANCE_API_SECRET", "")
+    webhook = os.environ.get("DISCORD_WEBHOOK", "")
+    if os.path.exists(CONFIG_INI):
+        cp = configparser.ConfigParser()
+        try:
+            cp.read(CONFIG_INI, encoding="utf-8")
+            if cp.has_section("binance"):
+                key = key or cp.get("binance", "api_key", fallback="")
+                secret = secret or cp.get("binance", "api_secret", fallback="")
+            if cp.has_section("discord"):
+                webhook = webhook or cp.get("discord", "webhook", fallback="")
+        except Exception:
+            pass
+    return key, secret, webhook
+
+
+def discord_push(webhook, content):
+    if not webhook:
+        print("[discord] (no webhook, skip):", content)
+        return
+    try:
+        data = json.dumps({"content": content}).encode("utf-8")
+        req = urllib.request.Request(webhook, data=data, headers={
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (live_trader bot)"})
+        urllib.request.urlopen(req, timeout=10).read()
+    except Exception as e:
+        print(f"[discord] push failed: {type(e).__name__} {e}")
+
+
+class RateLimitedError(RuntimeError):
+    pass
+
+
+class Binance:
+    def __init__(self, key, secret):
+        self.key, self.secret = key, secret
+        self.time_offset_ms = 0
+        self.gate = pt_rategate.RateGate()
+        self.rl_cfg = dict(pt_rategate.RL_DEFAULTS)
+        self.emit = None
+
+    def _rl_emit(self, obj):
+        try:
+            if self.emit:
+                self.emit(obj)
+        except Exception:
+            pass
+
+    def _sign(self, params):
+        params["timestamp"] = int(time.time() * 1000 + self.time_offset_ms)
+        params["recvWindow"] = 5000
+        qs = urllib.parse.urlencode(params)
+        sig = hmac.new(self.secret.encode(), qs.encode(), hashlib.sha256).hexdigest()
+        return qs + "&signature=" + sig
+
+    def _req(self, method, path, params, signed=True, api_key=False):
+        url = FAPI + path
+        is_write = (method != "GET")
+        attempt = 0
+        while True:
+            allowed, wait_rem = self.gate.precheck()
+            if not allowed:
+                self._rl_emit({"type": "rate_gate_banned_skip", "method": method, "path": path,
+                               "remaining_s": round(wait_rem, 1)})
+                raise RateLimitedError(
+                    f"rate-gate cooldown active ({wait_rem:.0f}s left) -> {method} {path} not sent")
+            body = self._sign(dict(params)) if signed else urllib.parse.urlencode(params)
+            if method == "GET":
+                req = urllib.request.Request(url + "?" + body, method="GET")
+            else:
+                req = urllib.request.Request(url, data=body.encode(), method=method)
+            if signed or api_key:
+                req.add_header("X-MBX-APIKEY", self.key)
+            if method != "GET":
+                req.add_header("Content-Type", "application/x-www-form-urlencoded")
+            try:
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    self.gate.note_headers(r.headers)
+                    data = json.loads(r.read().decode())
+                if not is_write and pt_rategate.throttle_needed(r.headers, self.rl_cfg):
+                    self._rl_emit({"type": "rate_gate_throttle", "used_weight": self.gate.last_used_weight})
+                    time.sleep(min(float(self.rl_cfg.get("rate_limit_backoff_s", 8.0)), 8.0))
+                return data
+            except urllib.error.HTTPError as e:
+                try:
+                    detail = e.read().decode()
+                except Exception:
+                    detail = ""
+                status = pt_rategate.parse_http_status(f"HTTP {e.code}") or e.code
+                headers = getattr(e, "headers", None)
+                self.gate.note_headers(headers)
+                action, wait_s, cooldown_s = pt_rategate.decide_error_action(
+                    status, is_write, attempt, headers, self.rl_cfg)
+                if action == "COOLDOWN":
+                    rem = self.gate.set_cooldown(cooldown_s)
+                    self._rl_emit({"type": "rate_gate_cooldown", "method": method, "path": path,
+                                   "code": e.code, "cooldown_s": round(rem, 1),
+                                   "retry_after": pt_rategate.parse_retry_after(headers)})
+                    raise RateLimitedError(
+                        f"HTTP {e.code} {method} {path} -> banned, cooldown {rem:.0f}s") from None
+                if action == "RETRY":
+                    self._rl_emit({"type": "rate_gate_retry", "method": method, "path": path,
+                                   "code": e.code, "attempt": attempt + 1, "sleep_s": round(wait_s, 1),
+                                   "retry_after": pt_rategate.parse_retry_after(headers)})
+                    time.sleep(max(0.0, wait_s))
+                    attempt += 1
+                    continue
+                raise RuntimeError(f"HTTP {e.code} {method} {path} -> {detail}") from None
+
+    def mark_price(self, symbol):
+        try:
+            d = self._req("GET", "/fapi/v1/premiumIndex", {"symbol": symbol}, signed=False)
+            return float(d.get("markPrice", 0) or 0) or None
+        except Exception:
+            return None
+
+    def mark_prices(self):
+        d = self._req("GET", "/fapi/v1/premiumIndex", {}, signed=False)
+        rows = d if isinstance(d, list) else [d]
+        out = {}
+        for r in rows:
+            if not isinstance(r, dict) or not r.get("symbol"):
+                continue
+            try:
+                mp = float(r.get("markPrice", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if mp > 0:
+                out[r["symbol"]] = mp
+        return out
+
+    def server_time(self):
+        d = self._req("GET", "/fapi/v1/time", {}, signed=False)
+        return int(d.get("serverTime", 0))
+
+    def query_order(self, symbol, orig_client_id):
+        try:
+            return self._req("GET", "/fapi/v1/order",
+                             {"symbol": symbol, "origClientOrderId": orig_client_id})
+        except Exception as e:
+            if "-2013" in str(e):
+                return None
+            raise
+
+    def set_leverage(self, symbol, lev):
+        return self._req("POST", "/fapi/v1/leverage", {"symbol": symbol, "leverage": int(lev)})
+
+    def max_leverage(self, symbol):
+        d = self._req("GET", "/fapi/v1/leverageBracket", {"symbol": symbol})
+        if isinstance(d, list):
+            d = d[0]
+        return max(int(b["initialLeverage"]) for b in d["brackets"])
+
+    def hedge_mode(self):
+        d = self._req("GET", "/fapi/v1/positionSide/dual", {})
+        v = d.get("dualSidePosition") if isinstance(d, dict) else None
+        if isinstance(v, str):
+            return v.strip().lower() == "true"
+        return bool(v)
+
+    def place_market(self, symbol, side, qty, position_side=None, client_id=None):
+        p = {"symbol": symbol, "side": side, "type": "MARKET", "quantity": qty}
+        if client_id:
+            p["newClientOrderId"] = client_id
+        if position_side:
+            p["positionSide"] = position_side
+        else:
+            p["reduceOnly"] = "false"
+        return self._req("POST", "/fapi/v1/order", p)
+
+    def place_algo(self, **kw):
+        kw.setdefault("algoType", "CONDITIONAL")
+        return self._req("POST", "/fapi/v1/algoOrder", kw)
+
+    def place_stop(self, symbol, exit_side, trigger_price, position_side=None, qty=None, client_id=None):
+        p = dict(symbol=symbol, side=exit_side, type="STOP_MARKET", triggerPrice=trigger_price)
+        if client_id:
+            p["clientAlgoId"] = client_id
+        if position_side:
+            p["positionSide"] = position_side; p["quantity"] = qty
+        else:
+            p["closePosition"] = "true"
+        return self.place_algo(**p)
+
+    def place_tp(self, symbol, exit_side, tp_price, position_side=None, qty=None, client_id=None):
+        p = {"symbol": symbol, "side": exit_side, "type": "LIMIT",
+             "quantity": qty, "price": tp_price, "timeInForce": "GTC"}
+        if client_id:
+            p["newClientOrderId"] = client_id
+        if position_side:
+            p["positionSide"] = position_side
+        else:
+            p["reduceOnly"] = "true"
+        return self._req("POST", "/fapi/v1/order", p)
+
+    def close_market(self, symbol, exit_side, qty, position_side=None, client_id=None):
+        p = {"symbol": symbol, "side": exit_side, "type": "MARKET", "quantity": qty}
+        if client_id:
+            p["newClientOrderId"] = client_id
+        if position_side:
+            p["positionSide"] = position_side
+        else:
+            p["reduceOnly"] = "true"
+        return self._req("POST", "/fapi/v1/order", p)
+
+    def cancel_all(self, symbol):
+        return self._req("DELETE", "/fapi/v1/allOpenOrders", {"symbol": symbol})
+
+    def open_orders(self, symbol):
+        d = self._req("GET", "/fapi/v1/openOrders", {"symbol": symbol})
+        return d if isinstance(d, list) else []
+
+    def cancel_order(self, symbol, orig_client_id):
+        return self._req("DELETE", "/fapi/v1/order",
+                         {"symbol": symbol, "origClientOrderId": orig_client_id})
+
+    def open_algos(self, symbol, strict=False):
+        if strict:
+            d = self._req("GET", "/fapi/v1/openAlgoOrders", {"symbol": symbol})
+            return d if isinstance(d, list) else d.get("orders", [])
+        try:
+            d = self._req("GET", "/fapi/v1/openAlgoOrders", {"symbol": symbol})
+            return d if isinstance(d, list) else d.get("orders", [])
+        except Exception:
+            return []
+
+    def cancel_algo(self, algo_id):
+        return self._req("DELETE", "/fapi/v1/algoOrder", {"algoId": algo_id})
+
+    def cancel_algos(self, symbol, position_side=None):
+        for a in self.open_algos(symbol):
+            if not isinstance(a, dict) or not a.get("algoId"):
+                continue
+            if position_side and (a.get("positionSide") or "").upper() not in (position_side, "BOTH"):
+                continue
+            try:
+                self.cancel_algo(a["algoId"])
+            except Exception:
+                pass
+
+    def position(self, symbol, position_side=None):
+        d = self._req("GET", "/fapi/v2/positionRisk", {"symbol": symbol})
+        rows = d if isinstance(d, list) else [d]
+        if position_side:
+            for r in rows:
+                if isinstance(r, dict) and (r.get("positionSide") or "").upper() == position_side:
+                    return float(r.get("positionAmt", 0) or 0), float(r.get("entryPrice", 0) or 0)
+        row = rows[0] if rows and isinstance(rows[0], dict) else {}
+        return float(row.get("positionAmt", 0) or 0), float(row.get("entryPrice", 0) or 0)
+
+    def usdt_balance(self):
+        for b in self._req("GET", "/fapi/v2/balance", {}):
+            if b.get("asset") == "USDT":
+                return float(b.get("availableBalance", b.get("balance", 0)) or 0)
+        return 0.0
+
+    def account_equity(self):
+        d = self._req("GET", "/fapi/v2/account", {})
+        return float(d.get("totalMarginBalance", d.get("totalWalletBalance", 0)) or 0)
+
+    def funding_sum(self, symbol, start_ms, end_ms):
+        try:
+            rows = self._req("GET", "/fapi/v1/fundingRate",
+                             {"symbol": symbol, "startTime": int(start_ms),
+                              "endTime": int(end_ms), "limit": 1000}, signed=False)
+            return sum(float(r.get("fundingRate", 0) or 0) for r in rows)
+        except Exception:
+            return 0.0
+
+    def realized_breakdown(self, symbol, start_ms, end_ms):
+        try:
+            rows = self._req("GET", "/fapi/v1/income",
+                             {"symbol": symbol, "startTime": int(start_ms),
+                              "endTime": int(end_ms), "limit": 1000})
+            if not isinstance(rows, list) or not rows:
+                return None
+            rp = cm = fd = 0.0
+            for r in rows:
+                t = r.get("incomeType"); v = float(r.get("income", 0) or 0)
+                if t == "REALIZED_PNL": rp += v
+                elif t == "COMMISSION": cm += v
+                elif t == "FUNDING_FEE": fd += v
+            return dict(realized_pnl=rp, commission=cm, funding=fd, total=rp + cm + fd)
+        except Exception:
+            return None
+
+    def user_trades(self, symbol, start_ms, end_ms):
+        try:
+            rows = self._req("GET", "/fapi/v1/userTrades",
+                             {"symbol": symbol, "startTime": int(start_ms),
+                              "endTime": int(end_ms), "limit": 1000})
+            return rows if isinstance(rows, list) else None
+        except Exception:
+            return None
+
+    def realized_by_side(self, symbol, position_side, start_ms, end_ms):
+        rows = self.user_trades(symbol, start_ms, end_ms)
+        if rows is None:
+            return None
+        return pnl_reconcile.aggregate_realized_by_side(rows, position_side)
+
+
+def order_sides(direction):
+    return ("BUY", "SELL") if direction == 1 else ("SELL", "BUY")
+
+
+class StaleOrderError(RuntimeError):
+    pass
+
+
+ENTRY_DEADLINE_S, STOP_DEADLINE_S, TP_DEADLINE_S, TRAIL_DEADLINE_S, CLOSE_DEADLINE_S = 12, 25, 10, 8, 30
+
+
+def _is_transient(err):
+    t = str(err)
+    return any(x in t for x in ("-1003", "Too many requests", "HTTP 429", "HTTP 418",
+               "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504",
+               "timed out", "Timeout", "URLError", "Connection"))
+
+
+def _retry(fn, what, emit, deadline_s, base=1.5, cap=8.0):
+    start = time.time()
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except StaleOrderError:
+            raise
+        except Exception as e:
+            if not _is_transient(e):
+                raise
+            waited = time.time() - start
+            if waited >= deadline_s:
+                emit({"type": "api_giveup", "what": what, "waited_s": round(waited, 1), "err": str(e)[:160]})
+                raise StaleOrderError(f"{what}: API blocked {waited:.0f}s >= {deadline_s}s -> give up")
+            attempt += 1
+            sleep = min(cap, base * (2 ** (attempt - 1)))
+            emit({"type": "api_retry", "what": what, "attempt": attempt, "sleep_s": round(sleep, 1), "err": str(e)[:120]})
+            time.sleep(sleep)
+
+
+def _stop_cid(guards, sid, bar_t, salt):
+    if not (guards and guards.get("idempotent_orders") and bar_t is not None):
+        return None
+    return pt_guards.make_client_id(sid, bar_t, "sl", salt=salt)
+
+
+def _cancel_bot_orders(bx, symbol, guards, emit=None):
+    own_only, _warn = pt_guards.own_orders_mode(guards or {})
+    if not own_only:
+        return bx.cancel_all(symbol)
+    cids = pt_guards.own_open_orders(bx.open_orders(symbol))
+    n = 0
+    for cid in cids:
+        try:
+            bx.cancel_order(symbol, cid)
+            n += 1
+        except Exception as e:
+            if pt_guards.is_benign_cancel_err(e):
+                continue
+            raise
+    if emit:
+        emit({"type": "cancel_own_orders", "symbol": symbol, "found": len(cids), "cancelled": n})
+    return {"cancelled": n}
+
+
+def _cancel_bot_algos(bx, symbol, guards, position_side=None, emit=None, own_ids=None):
+    own_only, _warn = pt_guards.own_orders_mode(guards or {})
+    if not own_only:
+        return bx.cancel_algos(symbol, position_side)
+    algos = bx.open_algos(symbol, strict=True)
+    ids = list(pt_guards.own_algo_orders(algos, position_side))
+    if own_ids:
+        adopted = set(own_ids)
+        for a in algos:
+            if not isinstance(a, dict) or a.get("algoId") not in adopted:
+                continue
+            if position_side and (a.get("positionSide") or "").upper() not in (position_side, "BOTH"):
+                continue
+            if a["algoId"] not in ids:
+                ids.append(a["algoId"])
+    done = []
+    for aid in ids:
+        try:
+            bx.cancel_algo(aid)
+            done.append(aid)
+        except Exception as e:
+            if pt_guards.is_benign_cancel_err(e):
+                done.append(aid)
+                continue
+            raise
+    if emit:
+        emit({"type": "cancel_own_algos", "symbol": symbol, "position_side": position_side,
+              "cancelled": len(done), "adopted": len(own_ids or [])})
+    return done
+
+
+def _adopt_legacy_algos(bx, st, guards, mode, emit, rec, filt=None):
+    own_only, _w = pt_guards.own_orders_mode(guards or {})
+    if not (mode == "real" and own_only and bx):
+        return
+    if rec is None:
+        emit({"type": "adopt_skipped", "reason": "startup_reconcile_off"})
+        print("  [adopt] startup_reconcile=OFF → 無法確認 symbol 乾淨,不認領舊停損"
+              "(舊版 trail 停損將撤不掉→可能疊單;建議開啟 startup_reconcile)")
+        return
+    dirty = pt_guards.reconcile_dirty_symbols(rec)
+    for sid, pos in st.get("pos", {}).items():
+        if not isinstance(pos, dict):
+            continue
+        sym, ps = pos.get("symbol"), pos.get("ps")
+        if not sym:
+            continue
+        if sym in dirty:
+            emit({"type": "adopt_skipped", "lane": sid, "symbol": sym, "reason": "symbol_not_clean"})
+            print(f"  [adopt] {sym} 對帳不乾淨 → 不認領其無標記條件單(保護可能存在的手動單)")
+            continue
+        try:
+            algos = bx.open_algos(sym, strict=True)
+        except Exception as e:
+            emit({"type": "adopt_err", "lane": sid, "symbol": sym, "err": str(e)[:120]})
+            continue
+        tick = (filt or {}).get(sym, (0.0, 0.0, 0.0, 0.0))[2]
+        ids, why = pt_guards.adopt_legacy_stop(algos, ps, pos.get("sl"), pos.get("qty"), tick)
+        if not ids:
+            if why != "no_unlabeled_algo":
+                emit({"type": "adopt_skipped", "lane": sid, "symbol": sym, "reason": why})
+                print(f"  [adopt] {sid} {sym}/{ps} 有無標記條件單但不符({why})→ 不認領"
+                      f"(可能是你手動掛的;bot 舊停損將撤不掉→若 trail 觸發會疊單,請人工確認)")
+            continue
+        pos["algo_ids"] = sorted(set(list(pos.get("algo_ids") or []) + ids))
+        emit({"type": "adopt_legacy_algos", "lane": sid, "symbol": sym,
+              "position_side": ps, "algo_ids": pos["algo_ids"], "sl": pos.get("sl")})
+        print(f"  [adopt] {sid} {sym}/{ps} 認領 1 張無標記舊停損(trigger≈sl={pos.get('sl')}) → {ids}")
+
+
+def _trail_2021_action(bx, symbol, guards, direction, new_sl, emit, sid):
+    mp = bx.mark_price(symbol)
+    act = pt_guards.trail_replace_decision(direction, new_sl, mp, guards.get("trail_2021_policy", "keep_old"))
+    if act != "PROCEED":
+        emit({"type": "trail_2021", "lane": sid, "symbol": symbol, "action": act,
+              "new_sl": new_sl, "mark_price": mp})
+    return act
+
+
+def _probe_order(bx, symbol, cid):
+    o = bx.query_order(symbol, cid)
+    return o if (isinstance(o, dict) and o.get("status") in ("NEW", "PARTIALLY_FILLED", "FILLED")) else None
+
+
+def _retry_idem(fn, what, emit, deadline_s, probe, base=1.5, cap=8.0):
+    start = time.time()
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except StaleOrderError:
+            raise
+        except Exception as e:
+            cls = pt_guards.classify_order_error(e)
+            if cls == "HARD":
+                raise
+            if cls == "AMBIGUOUS" and probe is not None:
+                try:
+                    found = probe()
+                except Exception as pe:
+                    found = None
+                    emit({"type": "idem_probe_err", "what": what, "err": str(pe)[:120]})
+                if found:
+                    emit({"type": "idem_confirmed", "what": what, "note": "ambiguous send confirmed on exchange -> no resend"})
+                    return found
+            waited = time.time() - start
+            if waited >= deadline_s:
+                emit({"type": "api_giveup", "what": what, "waited_s": round(waited, 1), "err": str(e)[:160]})
+                raise StaleOrderError(f"{what}: API blocked {waited:.0f}s >= {deadline_s}s -> give up")
+            attempt += 1
+            sleep = min(cap, base * (2 ** (attempt - 1)))
+            emit({"type": "api_retry", "what": what, "attempt": attempt, "sleep_s": round(sleep, 1), "err": str(e)[:120]})
+            time.sleep(sleep)
+
+
+def open_with_bracket(bx, symbol, direction, qty, sl, tp, step, tick, position_side, webhook, emit, sid,
+                      guards=None, bar_t=None):
+    entry_side, exit_side = order_sides(direction)
+    q_str = _fmt(_rs(qty, step, ROUND_DOWN))
+    sl_str = _fmt(_rs(sl, tick, ROUND_HALF_UP))
+    idem = bool(guards and guards.get("idempotent_orders") and bar_t is not None)
+    cid_en = pt_guards.make_client_id(sid, bar_t, "en") if idem else None
+    cid_sl = pt_guards.make_client_id(sid, bar_t, "sl") if idem else None
+    cid_tp = pt_guards.make_client_id(sid, bar_t, "tp") if idem else None
+    cid_cl = pt_guards.make_client_id(sid, bar_t, "cl") if idem else None
+    probe_en = (lambda: _probe_order(bx, symbol, cid_en)) if idem else None
+    probe_sl = (lambda: any((a.get("clientAlgoId") == cid_sl) for a in bx.open_algos(symbol))) if idem else None
+    try:
+        if idem:
+            _retry_idem(lambda: bx.place_market(symbol, entry_side, q_str, position_side, client_id=cid_en),
+                        "entry", emit, ENTRY_DEADLINE_S, probe_en)
+        else:
+            _retry(lambda: bx.place_market(symbol, entry_side, q_str, position_side),
+                   "entry", emit, ENTRY_DEADLINE_S)
+    except StaleOrderError:
+        if idem:
+            try:
+                if probe_en():
+                    emit({"type": "idem_late_fill", "lane": sid, "symbol": symbol})
+                else:
+                    raise
+            except StaleOrderError:
+                raise
+            except Exception:
+                raise StaleOrderError("entry probe failed after deadline")
+        else:
+            raise
+    try:
+        if idem:
+            _retry_idem(lambda: bx.place_stop(symbol, exit_side, sl_str, position_side, q_str, client_id=cid_sl),
+                        "stop", emit, STOP_DEADLINE_S, probe_sl)
+        else:
+            _retry(lambda: bx.place_stop(symbol, exit_side, sl_str, position_side, q_str),
+                   "stop", emit, STOP_DEADLINE_S)
+    except Exception as e:
+        try:
+            if idem:
+                _retry_idem(lambda: bx.close_market(symbol, exit_side, q_str, position_side, client_id=cid_cl),
+                            "emergency_close", emit, CLOSE_DEADLINE_S, (lambda: _probe_order(bx, symbol, cid_cl)))
+            else:
+                _retry(lambda: bx.close_market(symbol, exit_side, q_str, position_side),
+                       "emergency_close", emit, CLOSE_DEADLINE_S)
+        except Exception:
+            pass
+        try:
+            _retry(lambda: _cancel_bot_orders(bx, symbol, guards, emit), "cancel_all", emit, TRAIL_DEADLINE_S)
+        except Exception:
+            pass
+        emit({"type": "naked_abort", "lane": sid, "symbol": symbol, "err": str(e)})
+        discord_push(webhook, f"⚠️ {symbol} 停損下單失敗→已緊急平倉避免裸倉:{e}")
+        raise RuntimeError(f"stop failed, position closed: {e}")
+    if tp is not None:
+        try:
+            if idem:
+                _retry_idem(lambda: bx.place_tp(symbol, exit_side, _fmt(_rs(tp, tick, ROUND_HALF_UP)), position_side, q_str, client_id=cid_tp),
+                            "tp", emit, TP_DEADLINE_S, (lambda: _probe_order(bx, symbol, cid_tp)))
+            else:
+                _retry(lambda: bx.place_tp(symbol, exit_side, _fmt(_rs(tp, tick, ROUND_HALF_UP)), position_side, q_str),
+                       "tp", emit, TP_DEADLINE_S)
+        except Exception as e:
+            discord_push(webhook, f"⚠️ {symbol} 停利下單失敗(停損已就位,可手動補):{e}")
+
+
+_PUBLIC_GATE = pt_rategate.RateGate()
+_PUBLIC_RL_CFG = dict(pt_rategate.RL_DEFAULTS)
+_PUBLIC_EMIT = None
+
+
+def _public_get(url, params):
+    qs = urllib.parse.urlencode(params)
+    full = url + ("?" + qs if qs else "")
+    attempt = 0
+    while True:
+        allowed, wait_rem = _PUBLIC_GATE.precheck()
+        if not allowed:
+            if _PUBLIC_EMIT:
+                _PUBLIC_EMIT({"type": "rate_gate_banned_skip", "method": "GET", "path": url,
+                              "remaining_s": round(wait_rem, 1)})
+            raise RateLimitedError(f"rate-gate cooldown active ({wait_rem:.0f}s left) -> GET {url} not sent")
+        try:
+            req = urllib.request.Request(full, method="GET")
+            with urllib.request.urlopen(req, timeout=15) as r:
+                _PUBLIC_GATE.note_headers(r.headers)
+                data = json.loads(r.read().decode())
+            if pt_rategate.throttle_needed(r.headers, _PUBLIC_RL_CFG):
+                if _PUBLIC_EMIT:
+                    _PUBLIC_EMIT({"type": "rate_gate_throttle", "used_weight": _PUBLIC_GATE.last_used_weight})
+                time.sleep(min(float(_PUBLIC_RL_CFG.get("rate_limit_backoff_s", 8.0)), 8.0))
+            return data
+        except urllib.error.HTTPError as e:
+            headers = getattr(e, "headers", None)
+            _PUBLIC_GATE.note_headers(headers)
+            status = pt_rategate.parse_http_status(f"HTTP {e.code}") or e.code
+            action, wait_s, cooldown_s = pt_rategate.decide_error_action(
+                status, False, attempt, headers, _PUBLIC_RL_CFG)
+            if action == "COOLDOWN":
+                rem = _PUBLIC_GATE.set_cooldown(cooldown_s)
+                if _PUBLIC_EMIT:
+                    _PUBLIC_EMIT({"type": "rate_gate_cooldown", "method": "GET", "path": url,
+                                  "code": e.code, "cooldown_s": round(rem, 1),
+                                  "retry_after": pt_rategate.parse_retry_after(headers)})
+                raise RateLimitedError(f"HTTP {e.code} GET {url} -> banned, cooldown {rem:.0f}s") from None
+            if action == "RETRY":
+                if _PUBLIC_EMIT:
+                    _PUBLIC_EMIT({"type": "rate_gate_retry", "method": "GET", "path": url,
+                                  "code": e.code, "attempt": attempt + 1, "sleep_s": round(wait_s, 1)})
+                time.sleep(max(0.0, wait_s))
+                attempt += 1
+                continue
+            try:
+                detail = e.read().decode()
+            except Exception:
+                detail = ""
+            raise RuntimeError(f"HTTP {e.code} GET {url} -> {detail}") from None
+
+
+def fetch_klines(symbol, interval, limit=400):
+    d = _public_get(f"{FAPI}/fapi/v1/klines", {"symbol": symbol, "interval": interval, "limit": limit})
+    df = pd.DataFrame(d, columns=["open_time", "open", "high", "low", "close", "volume",
+                                  "close_time", "qv", "n", "tb", "tq", "ig"])
+    df = df[["open_time", "open", "high", "low", "close", "volume", "close_time"]].copy()
+    for c in ["open", "high", "low", "close", "volume"]:
+        df[c] = df[c].astype(float)
+    df["open_time"] = df["open_time"].astype("int64")
+    df["close_time"] = df["close_time"].astype("int64")
+    return df
+
+
+FUNDING_STRATS = {"funding_trend", "funding_fade"}
+
+
+def attach_funding(df, symbol):
+    try:
+        ft, fr = fetch_funding(symbol, 30, os.path.join(ROOT, "data_cache"))
+        return attach_funding_oi(df, ft, fr, None)
+    except Exception:
+        out = df.copy()
+        out["funding"] = np.nan
+        return out
+
+
+def signal_for(spec, df):
+    return qr_core.signal_latest(spec, df)
+
+
+def stop_tp(direction, entry, atr_v, atr_mult, rr):
+    if direction == 1:
+        return entry - atr_mult * atr_v, entry + rr * atr_mult * atr_v
+    return entry + atr_mult * atr_v, entry - rr * atr_mult * atr_v
+
+
+def size_qty(equity, entry, sl, risk_pct, step, min_qty, min_notional, leverage):
+    return qr_core.size_qty(equity, entry, sl, risk_pct, step, min_qty, min_notional, leverage)
+
+
+def symbol_filters():
+    out = {}
+    try:
+        info = _public_get(f"{FAPI}/fapi/v1/exchangeInfo", {})
+        for s in info.get("symbols", []):
+            step = min_qty = tick = 0.0
+            min_notional = 0.0
+            for f in s.get("filters", []):
+                ft = f.get("filterType")
+                if ft == "LOT_SIZE":
+                    step = float(f["stepSize"]); min_qty = float(f["minQty"])
+                elif ft == "PRICE_FILTER":
+                    tick = float(f["tickSize"])
+                elif ft in ("MIN_NOTIONAL", "NOTIONAL"):
+                    min_notional = float(f.get("notional", f.get("minNotional", 0)) or 0)
+            out[s["symbol"]] = (step, min_qty, tick, min_notional)
+    except Exception as e:
+        print(f"[filters] fetch failed: {e}")
+    return out
+
+
+def round_tick(x, tick):
+    return round(round(x / tick) * tick, 8) if tick > 0 else round(x, 6)
+
+
+def load_state(path):
+    if os.path.exists(path):
+        try:
+            return json.load(open(path, encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def save_state(path, st):
+    os.makedirs(LOG_DIR, exist_ok=True)
+    json.dump(st, open(path + ".tmp", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    os.replace(path + ".tmp", path)
+
+
+def _md5_file(path):
+    try:
+        return hashlib.md5(open(path, "rb").read()).hexdigest()
+    except Exception:
+        return None
+
+
+def _load_config_and_lanes(specs):
+    guards, guard_warns = pt_guards.load_guards(os.path.join(HERE, "guards.json"))
+    if pt_guards.us_holiday_calendar_stale(datetime.now(timezone.utc), guards):
+        _hs = (f"us_holiday_no_new=ON 但 {datetime.now(timezone.utc).year} 不在硬編假日表 "
+               f"{sorted(pt_guards.US_HOLIDAY_YEARS)} → 假日守門已失效(fail-open),請更新 pt_guards.US_MARKET_HOLIDAYS")
+        print(f"  [guards] {_hs}")
+        guard_warns = list(guard_warns) + [f"us_holiday: {_hs}"]
+
+    if guards.get("extra_lanes"):
+        _ex_specs, _ex_warns = pt_guards.load_extra_lane_specs(
+            os.path.join(HERE, "extra_lanes.json"), assert_spec_keys=qr_core.assert_spec_keys)
+        for _w in _ex_warns:
+            print(f"  [extra_lanes] {_w}")
+            guard_warns = list(guard_warns) + [f"extra_lanes: {_w}"]
+        _existing_ids = {s.get("id") for s in specs}
+        _added = []
+        for _s in _ex_specs:
+            if _s.get("id") in _existing_ids:
+                continue
+            specs = list(specs) + [_s]
+            _added.append(_s.get("id"))
+        if _added:
+            print(f"  [extra_lanes] loaded {len(_added)} extra lane(s): {', '.join(_added)}")
+
+    weekend_lane_ids = set()
+    if guards.get("weekend_crypto_lanes"):
+        _wknd_specs, _wknd_warns = pt_guards.load_weekend_lane_specs(
+            os.path.join(HERE, "weekend_lanes.json"), assert_spec_keys=qr_core.assert_spec_keys)
+        for _w in _wknd_warns:
+            print(f"  [weekend_lanes] {_w}")
+            guard_warns = list(guard_warns) + [f"weekend_lanes: {_w}"]
+        _existing_ids = {s.get("id") for s in specs}
+        _added = []
+        for _s in _wknd_specs:
+            if _s.get("id") in _existing_ids:
+                continue
+            specs = list(specs) + [_s]
+            weekend_lane_ids.add(_s.get("id"))
+            _added.append(_s.get("id"))
+        if _added:
+            print(f"  [weekend_lanes] loaded {len(_added)} weekend-only lane(s): {', '.join(_added)}")
+    return specs, guards, guard_warns, weekend_lane_ids
+
+
+def _init_equity_baseline(bx, st, mode, emit, webhook):
+    if mode == "real":
+        try:
+            cur_eq = bx.account_equity()
+            st["start_equity"] = cur_eq
+            st["equity"] = cur_eq
+        except RateLimitedError as e:
+            wait_s = bx.gate.remaining_ban_s()
+            print(f"  [rate-gate] 開機時 IP 正被限流冷卻({wait_s:.0f}s)→ 等待後重讀權益,不崩:{e}")
+            emit({"type": "rate_gate_startup_wait", "remaining_s": round(wait_s, 1)})
+            discord_push(webhook, f"⏳ 開機遇 Binance 限流冷卻({wait_s:.0f}s)→ 等待中,不下單")
+            if wait_s > 0:
+                time.sleep(min(wait_s + 1.0, 3600.0))
+            try:
+                cur_eq = bx.account_equity()
+                st["start_equity"] = cur_eq
+                st["equity"] = cur_eq
+            except Exception as e2:
+                emit({"type": "rate_gate_startup_degraded", "err": str(e2)[:160]})
+                print(f"  [rate-gate] 冷卻後仍讀不到權益 → 沿用既有 state 續跑(不 re-baseline):{str(e2)[:120]}")
+                st.setdefault("start_equity", PAPER_EQUITY)
+                st.setdefault("equity", st["start_equity"])
+    else:
+        st.setdefault("start_equity", PAPER_EQUITY)
+        st.setdefault("equity", st["start_equity"])
+    st.setdefault("pos", {})
+    st.setdefault("stats", {})
+
+
+def _startup_clock_check(bx, guards, mode, emit, webhook):
+    if not (mode == "real" and guards.get("clock_check")):
+        return
+    try:
+        off = bx.server_time() - int(time.time() * 1000)
+        verdict = pt_guards.clock_decision(off)
+        emit({"type": "clock_check", "offset_ms": off, "verdict": verdict})
+        if verdict != "OK":
+            discord_push(webhook, f"⏰ 本機時鐘與交易所偏移 {off:+d}ms({verdict})— 簽章可能 -1021;"
+                                  + ("已自動校正簽章時戳" if guards.get("clock_autofix") else "建議校時或開 clock_autofix"))
+        if guards.get("clock_autofix"):
+            bx.time_offset_ms = off
+    except Exception as e:
+        emit({"type": "clock_check_err", "err": str(e)[:160]})
+
+
+def _startup_reconcile(bx, st, specs, guards, mode, emit, webhook):
+    if not (mode == "real" and guards.get("startup_reconcile")):
+        return None
+    try:
+        rows = bx._req("GET", "/fapi/v2/positionRisk", {})
+        live_rows = [r for r in rows if isinstance(r, dict) and abs(float(r.get("positionAmt", 0) or 0)) > 0]
+        algo_map = {sym: bx.open_algos(sym) for sym in {s["symbol"] for s in specs}}
+        rec = pt_guards.reconcile_positions(st.get("pos", {}), live_rows, algo_map)
+        emit({"type": "startup_reconcile", **rec})
+        if not rec["clean"]:
+            msg = []
+            if rec["untracked_positions"]:
+                msg.append("交易所有倉但 state 未追蹤:" + ", ".join(
+                    f"{u['symbol']}/{u['positionSide']} qty={u['qty']}" for u in rec["untracked_positions"]))
+            if rec["qty_mismatch"]:
+                msg.append("數量不符:" + ", ".join(
+                    f"{m['symbol']}/{m['positionSide']} state={m['state_qty']} exch={m['exchange_qty']}" for m in rec["qty_mismatch"]))
+            if rec["orphan_algos"]:
+                msg.append("無倉卻掛條件單:" + ", ".join(
+                    f"{o['symbol']}#{o['algoId']}" for o in rec["orphan_algos"]))
+            discord_push(webhook, "🧾 啟動對帳(P0-4):" + ";".join(msg) + " — 未追蹤倉位請人工處理(bot 不自動接管/平倉)")
+            if guards.get("reconcile_cancel_orphan_algos"):
+                for o in rec["orphan_algos"]:
+                    try:
+                        bx.cancel_algo(o["algoId"])
+                        emit({"type": "orphan_algo_cancelled", **o})
+                    except Exception as e:
+                        emit({"type": "orphan_algo_cancel_err", **o, "err": str(e)[:120]})
+        else:
+            print("  [reconcile] clean (exchange == state)")
+        return rec
+    except Exception as e:
+        emit({"type": "startup_reconcile_err", "err": str(e)[:160]})
+        discord_push(webhook, f"🧾 啟動對帳失敗(alert-only):{str(e)[:120]}")
+        return None
+
+
+def _detect_hedge_mode(bx, mode, emit):
+    hedge = bool(FORCE_HEDGE) if FORCE_HEDGE is not None else False
+    if mode != "real":
+        return hedge
+    if FORCE_HEDGE is not None:
+        print(f"  hedge_mode = {hedge} (forced via FORCE_HEDGE)")
+        return hedge
+    try:
+        hedge = bx.hedge_mode()
+        print(f"  hedge_mode = {hedge} (auto-detected)")
+    except Exception as e:
+        emit({"type": "hedge_warn", "err": str(e)})
+        print(f"  [hedge] 偵測失敗 -> {e};用預設 {hedge}。帳戶是雙向就把 FORCE_HEDGE 設成 True")
+    return hedge
+
+
+def _setup_leverage(bx, specs, mode, emit):
+    lev_map = {}
+    if mode != "real":
+        return lev_map
+    for sym in {s["symbol"] for s in specs}:
+        use, src = LEVERAGE, "FALLBACK — bracket fetch failed!"
+        try:
+            use = bx.max_leverage(sym); src = "exchange max"
+        except Exception as e:
+            emit({"type": "lev_bracket_warn", "symbol": sym, "err": str(e)})
+            print(f"  [lev] {sym} max_leverage FAILED -> {type(e).__name__}: {str(e)[:160]}")
+        try:
+            bx.set_leverage(sym, use)
+        except Exception as e:
+            emit({"type": "lev_warn", "symbol": sym, "err": str(e)})
+            print(f"  [lev] {sym} set_leverage({use}) FAILED -> {str(e)[:160]}")
+        lev_map[sym] = use
+        print(f"  leverage {sym} = {use}x ({src})")
+    return lev_map
+
+
+def _start_userstream(bx, guards, mode, emit, webhook):
+    ustream = None
+    if mode == "real" and guards.get("userstream"):
+        try:
+            ustream = pt_userstream.UserStream(bx, emit)
+            ustream.start()
+            print("  [userstream] connected (event-assisted close detection; polling fallback stays)")
+        except Exception as e:
+            ustream = None
+            emit({"type": "userstream_unavailable", "err": str(e)[:160]})
+            discord_push(webhook, f"📡 userstream 不可用(降級純輪詢,行為同旗標 OFF):{str(e)[:120]}")
+    return ustream
+
+
+def _start_wsklines(specs, guards, emit, webhook):
+    wsk = None
+    if guards.get("kline_source") == "ws":
+        try:
+            _ws_pairs = sorted({(s["symbol"], s["timeframe"]) for s in specs})
+            wsk = pt_wsklines.WSKlineManager(_ws_pairs, fetch_klines, emit=emit, maxlen=400)
+            wsk.start()
+            print(f"  [wsk] websocket K 線來源啟用({len(_ws_pairs)} 組)— REST fallback 保留")
+            emit({"type": "wsk_enabled", "pairs": len(_ws_pairs)})
+            discord_push(webhook, f"📶 WS K 線來源啟用({len(_ws_pairs)} 組;REST 為 fallback)")
+        except Exception as e:
+            wsk = None
+            emit({"type": "wsk_unavailable", "err": str(e)[:160]})
+            print(f"  [wsk] 啟用失敗 → 退回 REST K 線(行為同 kline_source=rest):{str(e)[:160]}")
+            discord_push(webhook, f"📶 WS K 線不可用(降級 REST,行為同 rest):{str(e)[:120]}")
+    return wsk
+
+
+def _make_klines_for(wsk, emit):
+    def klines_for(sym, tf, limit=400):
+        if wsk is not None:
+            try:
+                wdf = wsk.get_klines_df(sym, tf, limit)
+                if wdf is not None and len(wdf) >= 2:
+                    return wdf
+            except Exception as e:
+                emit({"type": "wsk_get_err", "symbol": sym, "interval": tf, "err": str(e)[:120]})
+        return fetch_klines(sym, tf, limit)
+    return klines_for
+
+
+def _cleanup_stale_state(ctx):
+    st, lanes, mode, bx = ctx.st, ctx.lanes, ctx.mode, ctx.bx
+    filt, emit, webhook, guards = ctx.filt, ctx.emit, ctx.webhook, ctx.guards
+    for key in list(st.get("pos", {}).keys()):
+        base = key[:-8] if key.endswith("_lastbar") else key
+        if base in lanes:
+            continue
+        v = st["pos"].pop(key)
+        if not isinstance(v, dict):
+            print(f"  [cleanup] dropped stale marker {key}")
+            continue
+        sym0, ps0 = v.get("symbol"), v.get("ps")
+        if mode == "real" and bx and sym0:
+            try:
+                amt, _ = bx.position(sym0, ps0)
+                if abs(amt) > 0:
+                    ex = "SELL" if v.get("dir") == 1 else "BUY"
+                    stp = filt.get(sym0, (0.001, 0, 0, 0))[0] or 0.001
+                    try:
+                        _cancel_bot_orders(bx, sym0, guards, emit)
+                        _cancel_bot_algos(bx, sym0, guards, ps0, emit, v.get("algo_ids"))
+                    except Exception:
+                        pass
+                    _retry(lambda: bx.close_market(sym0, ex, _fmt(_rs(abs(amt), stp, ROUND_DOWN)), ps0),
+                           "orphan_close", emit, CLOSE_DEADLINE_S)
+                    discord_push(webhook, f"🧹 清理舊組合殘留持倉:{sym0} {ps0} 已市價平倉")
+                    print(f"  [cleanup] closed orphan position {key} ({sym0} {ps0})")
+                else:
+                    print(f"  [cleanup] dropped stale entry {key} (exchange flat)")
+            except Exception as e:
+                print(f"  [cleanup] {key} check failed -> {str(e)[:120]}")
+        else:
+            print(f"  [cleanup] dropped stale entry {key}")
+
+
+def _bootstrap(specs, mode, webhook, key, secret, portfolio_path):
+    state_path = os.path.join(LOG_DIR, f"live_{mode}_state.json")
+    log_path = os.path.join(LOG_DIR, f"live_{mode}_log.jsonl")
+    hb_path = os.path.join(LOG_DIR, f"live_{mode}_heartbeat.json")
+    st = load_state(state_path)
+
+    specs, guards, guard_warns, weekend_lane_ids = _load_config_and_lanes(specs)
+
+    filt = symbol_filters()
+    bx = Binance(key, secret) if mode == "real" else None
+
+    if filt:
+        bad = [s for s in specs if s["symbol"] not in filt]
+        for s in bad:
+            m = f"跳過 {s['id']}: {s['symbol']} 不在 Binance USDⓈ-M 永續清單,無法交易,已剔除"
+            print(m); discord_push(webhook, m)
+        specs = [s for s in specs if s["symbol"] in filt]
+
+    def emit(obj):
+        os.makedirs(LOG_DIR, exist_ok=True)
+        try:
+            if guards.get("log_rotate_mb") and os.path.exists(log_path) and \
+                    pt_guards.should_rotate(os.path.getsize(log_path), guards["log_rotate_mb"]):
+                os.replace(log_path, pt_guards.rotated_name(log_path))
+        except Exception:
+            pass
+        open(log_path, "a", encoding="utf-8").write(
+            json.dumps({"ts": now_iso(), **obj}, ensure_ascii=False) + "\n")
+
+    global _PUBLIC_RL_CFG, _PUBLIC_EMIT
+    _rl_cfg = {k: guards.get(k, pt_rategate.RL_DEFAULTS[k]) for k in pt_rategate.RL_DEFAULTS}
+    _PUBLIC_RL_CFG = _rl_cfg
+    _PUBLIC_EMIT = emit
+    if bx is not None:
+        bx.rl_cfg = _rl_cfg
+        bx.emit = emit
+        bx.gate = _PUBLIC_GATE
+
+    _gflags = pt_guards.enabled_flags(guards)
+    for w in guard_warns:
+        print(f"  [guards] {w}")
+        emit({"type": "guards_warn", "warn": w})
+    if _gflags:
+        print(f"  [guards] ENABLED: {', '.join(_gflags)}")
+        emit({"type": "guards_enabled", "flags": _gflags})
+        discord_push(webhook, "🛡️ guards 啟用:" + ", ".join(_gflags))
+
+    _own_only, _own_warn = pt_guards.own_orders_mode(guards)
+    if _own_warn:
+        emit({"type": "config_error", "err": _own_warn})
+        print(f"  [guards] 🛑 {_own_warn}")
+        discord_push(webhook, f"🛑 設定衝突:{_own_warn}")
+        if mode == "real":
+            print("  [guards] real 模式拒絕啟動(fail-closed)。請修正 guards.json 後重啟。")
+            sys.exit(1)
+
+    _init_equity_baseline(bx, st, mode, emit, webhook)
+    _startup_clock_check(bx, guards, mode, emit, webhook)
+    _rec = _startup_reconcile(bx, st, specs, guards, mode, emit, webhook)
+    _adopt_legacy_algos(bx, st, guards, mode, emit, _rec, filt)
+
+    if guards.get("reserve_untracked_symbols") and _rec is None and mode == "real":
+        _rw = "reserve_untracked_symbols=ON 但 startup_reconcile 沒跑(或失敗)→ 無從得知哪些 symbol 有他人部位,僅套用明列清單"
+        print(f"  [reserved] {_rw}")
+        emit({"type": "guards_warn", "warn": _rw})
+    reserved_sides = pt_guards.resolve_reserved_sides(guards, _rec)
+    reserved_symbols = set(reserved_sides)
+    if reserved_sides:
+        _rtxt = "; ".join(f"{s}:{'/'.join(sorted(v))}" for s, v in sorted(reserved_sides.items()))
+        print(f"  [reserved] 停止進場的 (symbol,方向):{_rtxt}(對側與既有部位不受影響)")
+        emit({"type": "reserved_symbols", "symbols": sorted(reserved_symbols),
+              "sides": {s: sorted(v) for s, v in sorted(reserved_sides.items())}})
+        discord_push(webhook, "🚫 保留(停止進場):" + _rtxt + " — 對側仍可進場、既有部位照常管理")
+
+    if mode == "real" and guards.get("pretrade_risk"):
+        dk = pt_guards.day_key()
+        if st.get("day_key") != dk:
+            st["day_key"], st["day_start_equity"] = dk, st.get("equity", st.get("start_equity"))
+
+    ustream = _start_userstream(bx, guards, mode, emit, webhook)
+    hedge = _detect_hedge_mode(bx, mode, emit)
+    lev_map = _setup_leverage(bx, specs, mode, emit)
+
+    fp = {"live_trader_md5": _md5_file(os.path.abspath(__file__)),
+          "qr_core_md5": _md5_file(getattr(qr_core, "__file__", "") or ""),
+          "portfolio_md5": _md5_file(portfolio_path) if portfolio_path else None,
+          "portfolio_path": portfolio_path,
+          "pid": os.getpid(), "started_utc": now_iso(),
+          "guards_enabled": pt_guards.enabled_flags(guards)}
+    emit({"type": "fingerprint", **fp})
+    print(f"live_trader [{mode}] {len(specs)} lanes; start_equity={st['start_equity']}")
+    if guards.get("mask_equity_push"):
+        discord_push(webhook, f"🟢 live_trader 啟動 [{mode}] — {len(specs)} 條")
+    else:
+        discord_push(webhook, f"🟢 live_trader 啟動 [{mode}] — {len(specs)} 條,起始權益 {st['start_equity']:.2f} USDT")
+    lanes = {s["id"]: s for s in specs}
+
+    wsk = _start_wsklines(specs, guards, emit, webhook)
+
+    ctx = types.SimpleNamespace(
+        mode=mode, webhook=webhook, specs=specs, lanes=lanes, guards=guards,
+        weekend_lane_ids=weekend_lane_ids, filt=filt, bx=bx, emit=emit,
+        klines_for=_make_klines_for(wsk, emit), wsk=wsk, ustream=ustream,
+        hedge=hedge, lev_map=lev_map, fp=fp, st=st,
+        state_path=state_path, log_path=log_path, hb_path=hb_path,
+        ks_pushed_day=None, day_pnl=None, ks_tripped=False,
+        reserved_symbols=reserved_symbols, reserved_sides=reserved_sides,
+        bot_ks_pushed_day=None, bot_ks_tripped=False, bot_day_pnl=None)
+    _cleanup_stale_state(ctx)
+    return ctx
+
+
+def _drain_userstream(ctx):
+    close_hints = set()
+    if ctx.ustream is None:
+        return close_hints
+    ctx.ustream.maybe_keepalive()
+    for ev in ctx.ustream.drain():
+        ctx.emit({"type": "userstream_event", **{k: v for k, v in ev.items() if k != "kind"}, "kind": ev.get("kind")})
+        hint = pt_userstream.lane_close_hint(
+            ev, {(v.get("symbol"), v.get("ps") or "BOTH")
+                 for v in ctx.st["pos"].values() if isinstance(v, dict)})
+        if hint:
+            close_hints.add(hint)
+    return close_hints
+
+
+def _refresh_equity(ctx):
+    if not (ctx.mode == "real" and ctx.bx and ctx.guards.get("live_equity_refresh")):
+        return
+    try:
+        ctx.st["equity"] = ctx.bx.account_equity()
+    except Exception as e:
+        ctx.emit({"type": "equity_refresh_err", "err": str(e)[:120]})
+
+
+def _check_kill_switch(ctx):
+    st, guards, emit, webhook, bx = ctx.st, ctx.guards, ctx.emit, ctx.webhook, ctx.bx
+    if not (ctx.mode == "real" and guards.get("pretrade_risk")):
+        return
+    _refresh_equity(ctx)
+    dk = pt_guards.day_key()
+    if st.get("day_key") != dk:
+        st["day_key"], st["day_start_equity"] = dk, st.get("equity", st.get("start_equity"))
+    tripped, ctx.day_pnl = pt_guards.kill_switch_state(st.get("day_start_equity"), st.get("equity"), guards)
+    ctx.ks_tripped = bool(tripped)
+    if not (tripped and ctx.ks_pushed_day != dk):
+        return
+    ctx.ks_pushed_day = dk
+    emit({"type": "kill_switch", "day": dk, "day_pnl_pct": round(ctx.day_pnl, 3)})
+    discord_push(webhook, f"🔴 kill-switch:今日虧損 {ctx.day_pnl:+.2f}% ≤ -{guards['daily_loss_limit_pct']}% → 停開新倉"
+                          + ("+清倉" if guards.get("kill_switch_flatten") else "(既有倉照常管理)"))
+    if not guards.get("kill_switch_flatten"):
+        return
+    for _sid, _v in list(st["pos"].items()):
+        if not isinstance(_v, dict):
+            continue
+        _sym, _ps = _v["symbol"], _v.get("ps")
+        _ex = "SELL" if _v.get("dir") == 1 else "BUY"
+        _stp = ctx.filt.get(_sym, (0.001, 0, 0, 0))[0] or 0.001
+        try:
+            _cancel_bot_orders(bx, _sym, guards, emit)
+            _cancel_bot_algos(bx, _sym, guards, _ps, emit, _v.get("algo_ids"))
+        except Exception:
+            pass
+        try:
+            _retry(lambda: bx.close_market(_sym, _ex, _fmt(_rs(abs(_v.get("qty", 0)), _stp, ROUND_DOWN)), _ps),
+                   "ks_flatten", emit, CLOSE_DEADLINE_S)
+            emit({"type": "ks_flattened", "lane": _sid, "symbol": _sym})
+        except Exception as e:
+            emit({"type": "ks_flatten_err", "lane": _sid, "err": str(e)[:120]})
+        st["pos"].pop(_sid, None)
+
+
+def _check_bot_kill_switch(ctx):
+    ctx.bot_ks_tripped = False
+    ctx.bot_day_pnl = None
+    st, guards, emit, webhook, bx = ctx.st, ctx.guards, ctx.emit, ctx.webhook, ctx.bx
+    try:
+        lim = float(guards.get("bot_daily_loss_limit_usdt") or 0.0)
+    except (TypeError, ValueError):
+        lim = 0.0
+    if not (ctx.mode == "real" and bx and lim > 0):
+        return
+    try:
+        marks = bx.mark_prices()
+    except Exception as e:
+        emit({"type": "bot_ks_marks_err", "err": str(e)[:120]})
+        return
+    unreal, missing = pt_guards.bot_unrealized(st.get("pos", {}), marks)
+    if missing:
+        emit({"type": "bot_ks_marks_missing", "symbols": sorted({s for s in missing if s})})
+        return
+    dk = pt_guards.day_key()
+    bd = st.setdefault("bot_day", {})
+    if bd.get("key") != dk:
+        bd.update({"key": dk, "realized": 0.0, "unreal_open": unreal})
+        emit({"type": "bot_day_rollover", "day": dk, "unreal_open": round(unreal, 4)})
+    tripped, pnl = pt_guards.bot_kill_switch_state(bd, unreal, lim)
+    ctx.bot_ks_tripped, ctx.bot_day_pnl = bool(tripped), pnl
+    if tripped and ctx.bot_ks_pushed_day != dk:
+        ctx.bot_ks_pushed_day = dk
+        emit({"type": "bot_kill_switch", "day": dk, "bot_day_pnl_usdt": round(pnl, 4),
+              "limit_usdt": lim, "realized": round(bd.get("realized", 0.0), 4),
+              "unrealized": round(unreal, 4)})
+        discord_push(webhook, f"🟠 bot 自身日虧損斷路器:{pnl:+.2f} USDT ≤ -{lim:.2f} → 停開新倉"
+                              "(既有倉照常管理;帳戶層斷路器獨立運作)")
+
+
+def _detect_bracket_close(ctx, sid, sym, pos, pos_ps, last_close, min_qty, close_hints):
+    bx, emit, guards = ctx.bx, ctx.emit, ctx.guards
+    if ctx.mode != "real":
+        return False, None, None
+    if (sym, pos_ps or "BOTH") in close_hints:
+        try:
+            amt_h, _eh = bx.position(sym, pos_ps)
+            if abs(amt_h) < max(min_qty, 1e-9):
+                try:
+                    _cancel_bot_orders(bx, sym, guards, emit)
+                except Exception as e:
+                    emit({"type": "cancel_own_orders_err", "symbol": sym, "err": str(e)[:120]})
+                try:
+                    _cancel_bot_algos(bx, sym, guards, pos_ps, emit, pos.get("algo_ids"))
+                except Exception as e:
+                    emit({"type": "cancel_own_algos_err", "symbol": sym, "err": str(e)[:120]})
+                return True, last_close, "bracket_event"
+        except Exception:
+            pass
+    amt, _ = bx.position(sym, pos_ps)
+    if abs(amt) < max(min_qty, 1e-9):
+        try:
+            _cancel_bot_orders(bx, sym, guards, emit)
+        except Exception as e:
+            emit({"type": "cancel_own_orders_err", "symbol": sym, "err": str(e)[:120]})
+        try:
+            _cancel_bot_algos(bx, sym, guards, pos_ps, emit, pos.get("algo_ids"))
+        except Exception as e:
+            emit({"type": "cancel_own_algos_err", "symbol": sym, "err": str(e)[:120]})
+        return True, last_close, "bracket"
+    return False, None, None
+
+
+def _settle_realized_guarded(ctx, sid, sym, pos, pos_ps, fund_usdt, est_pnl):
+    bx, emit, guards = ctx.bx, ctx.emit, ctx.guards
+    t0 = pos.get("entry_ts_ms")
+    degraded = t0 is None
+    start_ms = int(t0 if t0 is not None else pos["entry_bar"])
+    rows = bx.user_trades(sym, start_ms, int(time.time() * 1000))
+    en_side, ex_side = order_sides(pos["dir"])
+    trust, reason, detail = pt_guards.settle_attribution(
+        rows, pos.get("qty", 0.0), pos_ps, en_side, ex_side, symbol=sym,
+        reserved_sides=getattr(ctx, "reserved_sides", None), window_degraded=degraded)
+    if not trust:
+        emit({"type": "settle_untrusted", "lane": sid, "symbol": sym, "position_side": pos_ps,
+              "reason": reason, "degraded_window": degraded, "est_pnl": round(est_pnl, 4), **detail})
+        discord_push(ctx.webhook, f"⚠️ {sym} {sid} 平倉損益無法歸屬給 bot({reason})"
+                                  f"→ 改用價格估計 {est_pnl:+.4f} USDT(待對帳)")
+        return est_pnl, False
+    if degraded:
+        emit({"type": "settle_degraded_window", "lane": sid, "symbol": sym, "reason": reason})
+    rb = pnl_reconcile.aggregate_realized_by_side(rows, pos_ps)
+    if rb.get("reconciled"):
+        return rb["realized_pnl"] - rb["commission"] + fund_usdt, True
+    return est_pnl, False
+
+
+def _settle_close(ctx, sid, sym, pos, pos_ps, exit_px, reason):
+    st, guards, emit, webhook, bx, mode = ctx.st, ctx.guards, ctx.emit, ctx.webhook, ctx.bx, ctx.mode
+    gross = (exit_px - pos["entry"]) / pos["entry"] * pos["dir"]
+    fund_ret = 0.0
+    if mode == "real" and bx:
+        fr_sum = bx.funding_sum(sym, pos["entry_bar"], int(time.time() * 1000))
+        fund_ret = (-fr_sum if pos["dir"] == 1 else fr_sum)
+    fund_usdt = fund_ret * pos["notional"]
+    pnl = (gross - 2 * TAKER - 2 * SLIP + fund_ret) * pos["notional"]
+    pnl_actual = False
+    if mode == "real" and bx:
+        if guards.get("settle_own_pnl_guard"):
+            pnl, pnl_actual = _settle_realized_guarded(ctx, sid, sym, pos, pos_ps, fund_usdt, pnl)
+        else:
+            rb = bx.realized_by_side(sym, pos_ps, pos["entry_bar"], int(time.time() * 1000))
+            if rb is not None and rb.get("reconciled"):
+                pnl, pnl_actual = rb["realized_pnl"] - rb["commission"] + fund_usdt, True
+    if mode == "real":
+        try:
+            st["equity"] = bx.account_equity()
+        except Exception:
+            st["equity"] = st.get("equity", st["start_equity"]) + pnl
+    else:
+        st["equity"] = st.get("equity", st["start_equity"]) + pnl
+    _close_notify(emit, webhook, st, sid, sym, pos, reason, pnl, fund_usdt, pnl_actual,
+                  pending=(mode == "real" and not pnl_actual),
+                  masked=guards.get("mask_equity_push", False))
+    s = st.setdefault("stats", {}).setdefault(sid, {"closed": 0, "wins": 0, "losses": 0, "realized": 0.0, "funding": 0.0})
+    s["closed"] += 1
+    s["wins" if pnl > 0 else "losses"] += 1
+    s["realized"] += pnl
+    s["funding"] += fund_usdt
+    if guards.get("bot_daily_loss_limit_usdt"):
+        bd = st.setdefault("bot_day", {"key": pt_guards.day_key(), "realized": 0.0, "unreal_open": 0.0})
+        bd["realized"] = float(bd.get("realized", 0.0)) + pnl
+    st["pos"].pop(sid, None)
+
+
+def _manage_position(ctx, sid, spec, pos, df, last_close, bar_t, period, filt_row, close_hints):
+    st, guards, emit, webhook, bx, mode = ctx.st, ctx.guards, ctx.emit, ctx.webhook, ctx.bx, ctx.mode
+    step, min_qty, tick = filt_row
+    sym = spec["symbol"]
+    pos_ps = pos.get("ps")
+
+    closed_now, exit_px, reason = _detect_bracket_close(
+        ctx, sid, sym, pos, pos_ps, last_close, min_qty, close_hints)
+
+    if not closed_now and (pos.get("exit_mode") == "trail" or pos.get("be_trigger", 0) > 0):
+        last_hi = float(df["high"].iloc[-2]); last_lo = float(df["low"].iloc[-2])
+        pos["ext"] = (max(pos.get("ext", pos["entry"]), last_hi) if pos["dir"] == 1
+                      else min(pos.get("ext", pos["entry"]), last_lo))
+        nsl = round_tick(qr_core.updated_stop(
+            pos["dir"], pos["sl"], pos["entry"], pos["ext"], pos["atr"],
+            pos.get("be_trigger", 0.0), pos.get("trail_k", 0.0), pos.get("exit_mode", "fixed")), tick)
+        improved = (nsl > pos["sl"] + tick) if pos["dir"] == 1 else (nsl < pos["sl"] - tick)
+        if improved and mode == "real":
+            ex_side = "SELL" if pos["dir"] == 1 else "BUY"
+            q_s = _fmt(_rs(pos["qty"], step, ROUND_DOWN))
+            _act = _trail_2021_action(bx, sym, guards, pos["dir"], nsl, emit, sid)
+            if _act == "SKIP_KEEP_OLD":
+                pass
+            elif _act == "MARKET_CLOSE":
+                try:
+                    _retry(lambda: _cancel_bot_orders(bx, sym, guards, emit), "t2021_cancel_all", emit, TRAIL_DEADLINE_S)
+                    _retry(lambda: _cancel_bot_algos(bx, sym, guards, pos_ps, emit, pos.get("algo_ids")),
+                           "t2021_cancel_algos", emit, TRAIL_DEADLINE_S)
+                    _retry(lambda: bx.close_market(sym, ex_side, q_s, pos_ps), "t2021_close", emit, CLOSE_DEADLINE_S)
+                    closed_now, exit_px, reason = True, last_close, "trail_2021_close"
+                except Exception as e:
+                    emit({"type": "trail_2021_close_err", "lane": sid, "err": str(e)[:160]})
+            else:
+                try:
+                    def _advance_stop():
+                        _cancel_bot_algos(bx, sym, guards, pos_ps, emit, pos.get("algo_ids"))
+                        try:
+                            _resp = bx.place_stop(sym, ex_side, _fmt(_rs(nsl, tick, ROUND_HALF_UP)), pos_ps, q_s,
+                                                  client_id=_stop_cid(guards, sid, bar_t, f"t{nsl}"))
+                        except Exception as _pe:
+                            if not pt_guards.is_duplicate_order_err(_pe):
+                                raise
+                            emit({"type": "trail_dup_id", "lane": sid, "symbol": sym, "new_sl": nsl})
+                            _resp = None
+                        pos.pop("algo_ids", None)
+                        _own, _ = pt_guards.own_orders_mode(guards or {})
+                        if _own and isinstance(_resp, dict) and _resp.get("algoId"):
+                            pos["algo_ids"] = [_resp["algoId"]]
+                    _retry(_advance_stop, "trail_replace", emit, TRAIL_DEADLINE_S)
+                    pos["sl"] = nsl
+                    emit({"type": "trail", "lane": sid, "symbol": sym, "new_sl": nsl})
+                except Exception as e:
+                    try:
+                        _retry(lambda: bx.place_stop(sym, ex_side, _fmt(_rs(pos["sl"], tick, ROUND_HALF_UP)), pos_ps, q_s,
+                                                     client_id=_stop_cid(guards, sid, bar_t, f"r{pos['sl']}")),
+                               "trail_restore_old", emit, TRAIL_DEADLINE_S)
+                        emit({"type": "trail_keep_old", "lane": sid, "err": str(e)})
+                    except Exception:
+                        try:
+                            bx.close_market(sym, ex_side, q_s, pos_ps)
+                        except Exception:
+                            pass
+                        st["pos"].pop(sid, None)
+                        st["pos"][sid + "_lastbar"] = bar_t
+                        emit({"type": "trail_naked_abort", "lane": sid, "err": str(e)})
+                        discord_push(webhook, f"⚠️ {sym} 移動停損改單失敗→已緊急平倉:{e}")
+                        return None, True
+        elif improved:
+            pos["sl"] = nsl
+
+    held = int((bar_t - pos["entry_bar"]) // period) if bar_t else 0
+    if not closed_now and held >= int(spec.get("max_hold_bars", 48)):
+        exit_side = "SELL" if pos["dir"] == 1 else "BUY"
+        if mode == "real":
+            try:
+                _retry(lambda: _cancel_bot_orders(bx, sym, guards, emit), "cancel_all", emit, TRAIL_DEADLINE_S)
+                _retry(lambda: _cancel_bot_algos(bx, sym, guards, pos_ps, emit, pos.get("algo_ids")),
+                       "cancel_algos", emit, TRAIL_DEADLINE_S)
+                _retry(lambda: bx.close_market(sym, exit_side, _fmt(_rs(pos["qty"], step, ROUND_DOWN)), pos_ps),
+                       "time_close", emit, CLOSE_DEADLINE_S)
+            except Exception as e:
+                emit({"type": "close_err", "lane": sid, "err": str(e)})
+        closed_now, exit_px, reason = True, last_close, "time_stop"
+    elif not closed_now and mode != "real":
+        bar = df.iloc[-2]
+        _tp = pos.get("tp")
+        if pos["dir"] == 1:
+            if float(bar["low"]) <= pos["sl"]: closed_now, exit_px, reason = True, pos["sl"], "stop"
+            elif _tp is not None and float(bar["high"]) >= _tp: closed_now, exit_px, reason = True, _tp, "take_profit"
+        else:
+            if float(bar["high"]) >= pos["sl"]: closed_now, exit_px, reason = True, pos["sl"], "stop"
+            elif _tp is not None and float(bar["low"]) <= _tp: closed_now, exit_px, reason = True, _tp, "take_profit"
+
+    if closed_now:
+        _settle_close(ctx, sid, sym, pos, pos_ps, exit_px, reason)
+        pos = None
+    return pos, False
+
+
+def _try_entry(ctx, sid, spec, d, av, bar_t, last_close, filt_row):
+    st, guards, emit, webhook, bx, mode = ctx.st, ctx.guards, ctx.emit, ctx.webhook, ctx.bx, ctx.mode
+    step, min_qty, tick, min_notional = filt_row
+    sym = spec["symbol"]
+
+    if st["pos"].get(sid + "_lastbar") == bar_t:
+        return
+    st["pos"][sid + "_lastbar"] = bar_t
+    _rb, _rr = pt_guards.reserved_entry_block(sym, d, ctx.hedge, ctx.reserved_sides)
+    if _rb:
+        emit({"type": "skip", "lane": sid, "reason": _rr, "symbol": sym, "dir": d,
+              "reserved_sides": sorted(ctx.reserved_sides.get(sym, []))})
+        return
+    if any(isinstance(v, dict) and v.get("symbol") == sym and (v.get("dir") == d or not ctx.hedge)
+           for k, v in st["pos"].items() if k != sid):
+        emit({"type": "skip", "lane": sid, "reason": "same_symbol_held", "symbol": sym})
+        return
+    entry = last_close
+    exitp = qr_core.exit_params(spec)
+    sl, tp = qr_core.initial_sl_tp(d, entry, av, exitp["atr_mult"], exitp["rr"], exitp["exit_mode"])
+    sl = round_tick(sl, tick)
+    tp = round_tick(tp, tick) if tp is not None else None
+    eq = st["equity"] if mode != "real" else (bx.usdt_balance() if bx else st["equity"])
+    qty, why = size_qty(eq, entry, sl, float(spec.get("risk_pct", 0.005)),
+                        step, min_qty, min_notional, ctx.lev_map.get(sym, LEVERAGE))
+    if qty <= 0:
+        emit({"type": "skip", "lane": sid, "reason": why, "equity": round(eq, 4)})
+        return
+    _skip = pt_guards.weekend_holiday_entry_skip(sid, ctx.weekend_lane_ids, datetime.now(timezone.utc), guards)
+    if _skip:
+        emit({"type": "skip", "lane": sid, "reason": _skip})
+        return
+    if ctx.bot_ks_tripped:
+        emit({"type": "blocked", "lane": sid, "reason": "bot_daily_loss",
+              "bot_day_pnl_usdt": round(ctx.bot_day_pnl or 0.0, 4)})
+        return
+    _newnot = qty * entry
+    _allow, _why = pt_guards.pre_trade_check(eq, {k: v for k, v in st["pos"].items() if isinstance(v, dict)},
+                                             sym, _newnot, guards, ctx.day_pnl)
+    if not _allow:
+        emit({"type": "blocked", "lane": sid, "reason": _why, "notional": round(_newnot, 2)})
+        discord_push(webhook, f"🚧 {sym} 進場被風控擋下({_why})")
+        return
+    _tot_incl = sum(abs(float(v.get("notional", 0) or 0)) for v in st["pos"].values()
+                    if isinstance(v, dict)) + _newnot
+    _lok, _ldet = pt_guards.liq_check(entry, sl, eq, _tot_incl, guards)
+    if not _lok:
+        emit({"type": "blocked", "lane": sid, "reason": _ldet.get("reason"), **{k: v for k, v in _ldet.items() if k != "reason"}})
+        discord_push(webhook, f"🚧 {sym} 進場被清算距離守門擋下(stop {_ldet.get('stop_dist_pct')}% vs est_liq {_ldet.get('est_liq_dist_pct')}%)")
+        return
+    ps = ("LONG" if d == 1 else "SHORT") if ctx.hedge else None
+    _t0_ms = int(time.time() * 1000)
+    if mode == "real":
+        try:
+            open_with_bracket(bx, sym, d, qty, sl, tp, step, tick, ps, webhook, emit, sid,
+                              guards=guards, bar_t=bar_t)
+        except StaleOrderError as e:
+            st["pos"].pop(sid + "_lastbar", None)
+            emit({"type": "entry_deferred", "lane": sid, "symbol": sym, "err": str(e)})
+            discord_push(webhook, f"⏸️ {sym} 進場 API 受阻({ENTRY_DEADLINE_S}s 內打不通)→ 暫不進,下一輪重評")
+            return
+        _, ep = bx.position(sym, ps)
+        entry = ep or entry
+    notional = qty * entry
+    rk = (abs(entry - sl) * qty / eq * 100) if eq > 0 else 0.0
+    st["pos"][sid] = {"dir": d, "symbol": sym, "entry": entry, "sl": sl, "tp": tp, "qty": qty,
+                      "notional": notional, "entry_bar": bar_t, "ps": ps,
+                      "atr": av, "ext": entry, "exit_mode": exitp["exit_mode"],
+                      "be_trigger": exitp["be_trigger"], "trail_k": exitp["trail_k"]}
+    if guards.get("settle_own_pnl_guard"):
+        st["pos"][sid]["entry_ts_ms"] = _t0_ms
+    side_txt = "做多 LONG" if d == 1 else "做空 SHORT"
+    emit({"type": "open", "lane": sid, "symbol": sym, "dir": d, "qty": qty,
+          "entry": entry, "intended_entry": last_close, "sl": sl, "tp": tp,
+          "notional": round(notional, 2), "risk_pct": round(rk, 2)})
+    tp_txt = f"{tp:.4f}" if tp is not None else "—(trail，無固定停利)"
+    discord_push(webhook, f"📈 [OPEN] {sym} {side_txt} qty={qty} @ {entry:.4f} "
+                          f"SL {sl:.4f} / TP {tp_txt} | 本筆風險 {rk:.1f}%")
+
+
+def _run_lane(ctx, sid, spec, diag, close_hints):
+    st = ctx.st
+    sym, tf = spec["symbol"], spec["timeframe"]
+    step, min_qty, tick, min_notional = ctx.filt.get(sym, (0.0, 0.0, 0.0, 0.0))
+    df = ctx.klines_for(sym, tf, 400)
+    if qr_core.funding_required(spec):
+        df = attach_funding(df, sym)
+    last_close = float(df["close"].iloc[-2])
+    period = INTERVAL_MS[tf]
+    d, av, bar_t = signal_for(spec, df)
+    pos = st["pos"].get(sid)
+    diag[sid] = {"bar": bar_t, "close": round(last_close, 6),
+                 "signal": ("LONG" if d == 1 else "SHORT" if d == -1 else "flat"),
+                 "atr_ok": av is not None, "in_pos": bool(pos)}
+
+    if pos:
+        pos, abort = _manage_position(ctx, sid, spec, pos, df, last_close, bar_t, period,
+                                      (step, min_qty, tick), close_hints)
+        if abort:
+            return
+
+    n_open = sum(1 for k, v in st["pos"].items() if isinstance(v, dict))
+    if (not pos) and d != 0 and av and n_open < MAX_OPEN:
+        _try_entry(ctx, sid, spec, d, av, bar_t, last_close, (step, min_qty, tick, min_notional))
+
+
+def _write_heartbeat(ctx, diag):
+    try:
+        st = ctx.st
+        sb = {sid: {**s, "win_rate": round(s["wins"] / s["closed"], 3) if s["closed"] else None,
+                    "ev_per_trade": round(s["realized"] / s["closed"], 4) if s["closed"] else None}
+              for sid, s in st.get("stats", {}).items()}
+        hb = {"ts": now_iso(), "mode": ctx.mode, "equity": round(st.get("equity", 0), 2),
+              "day_start_equity": st.get("day_start_equity"),
+              "day_pnl_pct": (round(ctx.day_pnl, 3) if ctx.day_pnl is not None else None),
+              "kill_switch_tripped": bool(getattr(ctx, "ks_tripped", False)),
+              "bot_day_pnl_usdt": (round(ctx.bot_day_pnl, 4) if ctx.bot_day_pnl is not None else None),
+              "bot_kill_switch_tripped": bool(getattr(ctx, "bot_ks_tripped", False)),
+              "reserved_symbols": sorted(ctx.reserved_symbols),
+              "reserved_sides": {s: sorted(v) for s, v in sorted(ctx.reserved_sides.items())},
+              "open": [k for k, v in st["pos"].items() if isinstance(v, dict)],
+              "scoreboard": sb,
+              "lanes": diag,
+              "fingerprint": ctx.fp}
+        json.dump(hb, open(ctx.hb_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def _print_proof_of_life(ctx, diag):
+    try:
+        st = ctx.st
+        active = [k for k, v in diag.items() if isinstance(v, dict) and v.get("signal") in ("LONG", "SHORT")]
+        errs = [k for k, v in diag.items() if isinstance(v, dict) and "error" in v]
+        nopen = len([k for k, v in st["pos"].items() if isinstance(v, dict)])
+        line = f"[{now_iso()[11:19]}] {ctx.mode}: {len(ctx.lanes)} lanes evaluated, {nopen} open, eq={st.get('equity', 0):.2f}"
+        if active:
+            line += " | SIGNAL: " + ", ".join(active)
+        if errs:
+            line += " | ERR: " + ", ".join(errs)
+        print(line, flush=True)
+    except Exception:
+        pass
+
+
+def _tick(ctx):
+    diag = {}
+    ctx.day_pnl = None
+    ctx.ks_tripped = False
+    close_hints = _drain_userstream(ctx)
+    _check_kill_switch(ctx)
+    _check_bot_kill_switch(ctx)
+    for sid, spec in ctx.lanes.items():
+        try:
+            _run_lane(ctx, sid, spec, diag, close_hints)
+        except Exception as e:
+            diag[sid] = {"error": f"{type(e).__name__}: {e}"}
+            ctx.emit({"type": "error", "lane": sid, "err": f"{type(e).__name__}: {e}"})
+            print(f"[{sid}] err {type(e).__name__}: {e}")
+    _write_heartbeat(ctx, diag)
+    save_state(ctx.state_path, ctx.st)
+    _print_proof_of_life(ctx, diag)
+
+
+def run(specs, mode, webhook, key, secret, interval_s=60, portfolio_path=None):
+    ctx = _bootstrap(specs, mode, webhook, key, secret, portfolio_path)
+    while True:
+        _tick(ctx)
+        time.sleep(interval_s)
+
+
+def _close_notify(emit, webhook, st, sid, sym, pos, reason, pnl, fund=0.0, actual=False, pending=False, masked=False):
+    roi = (st["equity"] / st["start_equity"] - 1.0) * 100 if st.get("start_equity") else 0.0
+    side_txt = "LONG" if pos["dir"] == 1 else "SHORT"
+    label = "已實現損益" if actual else ("估計損益(待對帳)" if pending else "估計損益")
+    emit({"type": "close", "lane": sid, "symbol": sym, "reason": reason, "pnl_actual": bool(actual),
+          ("pnl" if actual else "pnl_est"): round(pnl, 4), "funding": round(fund, 4), "equity": round(st["equity"], 2)})
+    if masked:
+        discord_push(webhook, pt_guards.mask_close_push(sym, side_txt, reason, pnl, pos.get("notional") or 0.0, roi, True))
+        discord_push(webhook, f"💰 ROI {roi:+.2f}%(自起始)")
+    else:
+        discord_push(webhook, f"📕 [CLOSE] {sym} {side_txt} {reason} | {label} {pnl:+.2f} USDT(含資費 {fund:+.3f})")
+        discord_push(webhook, f"💰 帳戶總權益 {st['equity']:.2f} USDT | ROI {roi:+.2f}%(自起始)")
+
+
+def load_specs(path):
+    obj = json.load(open(path, encoding="utf-8"))
+    return obj.get("portfolio", obj if isinstance(obj, list) else [])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--portfolio", default=os.path.join(RESEARCH_DIR, "research_out", "stock_portfolio.json"))
+    ap.add_argument("--mode", choices=["paper", "real"], default="paper")
+    ap.add_argument("--interval", type=int, default=60)
+    args = ap.parse_args()
+    key, secret, webhook = load_creds()
+    if args.mode == "real" and (not key or not secret):
+        print("real mode needs config.ini api_key/api_secret; abort."); sys.exit(1)
+    specs = load_specs(args.portfolio)
+    run(specs, args.mode, webhook, key, secret, args.interval, portfolio_path=args.portfolio)
+
+
+if __name__ == "__main__":
+    main()
