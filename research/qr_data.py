@@ -164,6 +164,7 @@ def _merge_kl_window(old_df, new_rows, now, days):
         return None
     df = pd.concat(parts, ignore_index=True)
     df = df.drop_duplicates("open_time", keep="last").sort_values("open_time").reset_index(drop=True)
+    df = df[df["close_time"] <= now].reset_index(drop=True)
     cutoff = now - days * 86_400_000
     df = df[df["open_time"] >= cutoff].reset_index(drop=True)
     return df

@@ -1257,6 +1257,35 @@ def test_assert_spec_keys_whitelist():
     assert champ_keys <= C.SPEC_KEYS_WHITELIST
 
 
+def test_supertrend_window_parity():
+    np.random.seed(42)
+    n_full = 2000
+    prices = np.concatenate([
+        100 - np.cumsum(np.random.uniform(0, 0.3, n_full // 2)),
+        np.cumsum(np.random.uniform(0, 0.3, n_full // 2)),
+    ]) + 50
+    t0 = 1_700_000_000_000
+    step = 3_600_000
+    rows = []
+    for i in range(n_full):
+        p = float(prices[i])
+        ot = t0 + i * step
+        rows.append([ot, p, p + 0.5, max(p - 0.5, 0.01), p, 100.0, ot + step - 1])
+    df_full = pd.DataFrame(rows, columns=["open_time", "open", "high", "low", "close", "volume", "close_time"])
+    for c in ("open", "high", "low", "close", "volume"):
+        df_full[c] = df_full[c].astype(float)
+    df_full["open_time"] = df_full["open_time"].astype("int64")
+    df_full["close_time"] = df_full["close_time"].astype("int64")
+    spec = {"strategy": "supertrend", "family": "trend", "side": "both",
+            "params": {"st_n": 10, "st_mult": 3.0}, "atr_mult": 2.0, "rr": 2.0}
+    d_full, _, _ = C.signal_latest(spec, df_full)
+    df_tail = df_full.iloc[-400:].reset_index(drop=True)
+    d_tail, _, _ = C.signal_latest(spec, df_tail)
+    assert d_full == d_tail, (
+        f"supertrend 視窗 parity 失敗:全史 dir={d_full}, 尾 400 根 dir={d_tail} — "
+        f"live 可能與研究端訊號分歧(DD-13)")
+
+
 def _run():
     import traceback
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
