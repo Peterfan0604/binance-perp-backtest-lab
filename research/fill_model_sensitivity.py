@@ -8,13 +8,7 @@ import monitor_lanes as ML
 
 
 def _signals(df, sp):
-    fn = S.STRATEGIES[sp["strategy"]]["fn"]
-    ls, ss = fn(df, **C.split_entry_params(fn, dict(sp.get("params", {}))))
-    if sp["side"] == "long":
-        ss = ss & False
-    elif sp["side"] == "short":
-        ls = ls & False
-    return ls, ss
+    return C.signals_for_spec(sp, df)
 
 
 def run_lane(sp, fill_model):

@@ -145,10 +145,16 @@ def _coerce_kl(df):
     return df
 
 
-def _gap_fetch_start(old_df, cold_start, ts_col, min_rows=50):
+_OVERLAP_BARS = 5
+
+
+def _gap_fetch_start(old_df, cold_start, ts_col, step_ms=0, min_rows=50):
     try:
         if old_df is not None and len(old_df) > min_rows and ts_col in getattr(old_df, "columns", []):
-            return int(old_df[ts_col].iloc[-1])
+            last = int(old_df[ts_col].iloc[-1])
+            if step_ms > 0 and len(old_df) > _OVERLAP_BARS:
+                return last - _OVERLAP_BARS * step_ms
+            return last
     except Exception:
         pass
     return cold_start
@@ -185,7 +191,7 @@ def fetch_klines(symbol, interval, days, cache_dir):
         except Exception:
             old = None
     cold_start = now - days * 86_400_000
-    start = _gap_fetch_start(old, cold_start, "open_time", min_rows=2)
+    start = _gap_fetch_start(old, cold_start, "open_time", step_ms=step, min_rows=2)
     rows, cur = [], start
     url = f"{BINANCE_FAPI}/fapi/v1/klines"
     while cur < now:
@@ -198,6 +204,20 @@ def fetch_klines(symbol, interval, days, cache_dir):
             break
         time.sleep(0.12)
     incremental = start != cold_start
+    if incremental and old is not None and rows:
+        try:
+            new_df = _rows_to_kl_df(rows)
+            overlap = old.merge(new_df, on="open_time", suffixes=("_old", "_new"))
+            if len(overlap):
+                for col in ("open", "high", "low", "close"):
+                    old_v = overlap[f"{col}_old"].astype(float).values
+                    new_v = overlap[f"{col}_new"].astype(float).values
+                    diffs = np.where(np.abs(old_v - new_v) > 1e-8)[0]
+                    if len(diffs):
+                        print(f"  [RESTATED] {symbol} {interval} {col}: {len(diffs)} 根 bar 重述"
+                              f"(舊 vs 新不同;可能=合約調整/split/交易所修正)")
+        except Exception:
+            pass
     df = _merge_kl_window(old if incremental else None, rows, now, days)
     if df is None or not len(df):
         raise RuntimeError(f"{symbol} {interval} 抓不到 K 線")
@@ -244,7 +264,7 @@ def fetch_funding(symbol, days, cache_dir):
         except Exception:
             old = None
     cold_start = now - days * 86_400_000
-    start = _gap_fetch_start(old, cold_start, "fundingTime", min_rows=5)
+    start = _gap_fetch_start(old, cold_start, "fundingTime", step_ms=8*3600*1000, min_rows=5)
     url = f"{BINANCE_FAPI}/fapi/v1/fundingRate"
     rows, cur = [], start
     for _ in range(400):
