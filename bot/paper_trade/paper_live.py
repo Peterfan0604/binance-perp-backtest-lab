@@ -9,9 +9,8 @@ from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 
-RESEARCH_DIR = r"C:\Users\peter\Documents\Claude\Projects\Financial Analysis\binanceTradeGUI\backtst"
-if RESEARCH_DIR and RESEARCH_DIR not in sys.path:
-    sys.path.insert(0, RESEARCH_DIR)
+import research_path
+RESEARCH_DIR = research_path.ensure_on_syspath()
 
 from qr_data import atr, INTERVAL_MS, _get
 from qr_strategies import STRATEGIES

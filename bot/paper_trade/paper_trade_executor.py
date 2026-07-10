@@ -23,11 +23,9 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
-from quant.src.strategy_v7_1m import AVMRStrategyV7_1m, V7Params1m
-from quant.src.strategy_hf_1m import HFExecutionAlphaShortMR
+from quant.strategy_v7_1m import AVMRStrategyV7_1m, V7Params1m
+from quant.strategy_hf_1m import HFExecutionAlphaShortMR
 
 
 BINANCE_FAPI = "https://fapi.binance.com"

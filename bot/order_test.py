@@ -8,8 +8,11 @@ except Exception:
     pass
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "paper_trade"))
+import research_path
+
 CONFIG_INI = os.path.join(HERE, "config.ini")
-PORT = r"C:\Users\peter\Documents\Claude\Projects\Financial Analysis\binanceTradeGUI\backtst\research_out\stock_portfolio.json"
+PORT = research_path.research_file("research_out", "stock_portfolio.json")
 FAPI = "https://fapi.binance.com"
 OUT = os.path.join(HERE, "logs", "order_test_out.txt")
 FORCE_HEDGE = True

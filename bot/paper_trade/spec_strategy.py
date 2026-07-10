@@ -10,9 +10,8 @@ warnings.warn("spec_strategy.py 已退役(P2-11):從未接線且與 qr_core 平�
 import numpy as np
 import pandas as pd
 
-RESEARCH_DIR = r"C:\Users\peter\Documents\Claude\Projects\Financial Analysis\binanceTradeGUI\backtst"
-if RESEARCH_DIR and RESEARCH_DIR not in sys.path:
-    sys.path.insert(0, RESEARCH_DIR)
+import research_path
+RESEARCH_DIR = research_path.ensure_on_syspath()
 
 from qr_strategies import STRATEGIES
 from qr_data import atr, INTERVAL_MS

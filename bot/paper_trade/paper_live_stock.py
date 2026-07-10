@@ -4,10 +4,9 @@ import sys
 import time
 
 import paper_live as pl
+import research_path
 
-pl.PORTFOLIO = os.path.join(
-    r"C:\Users\peter\Documents\Claude\Projects\Financial Analysis\binanceTradeGUI\backtst",
-    "research_out", "stock_portfolio.json")
+pl.PORTFOLIO = research_path.research_file("research_out", "stock_portfolio.json")
 pl.STATE_PATH = os.path.join(pl.LOG_DIR, "paper_stock_state.json")
 pl.LOG_PATH = os.path.join(pl.LOG_DIR, "paper_stock_log.jsonl")
 pl.HEARTBEAT_PATH = os.path.join(pl.LOG_DIR, "paper_stock_heartbeat.json")

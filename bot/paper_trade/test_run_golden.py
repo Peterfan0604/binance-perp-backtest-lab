@@ -16,9 +16,7 @@ except Exception:
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-RESEARCH_DIR = r"C:\Users\peter\Documents\Claude\Projects\Financial Analysis\binanceTradeGUI\backtst"
-if RESEARCH_DIR not in sys.path:
-    sys.path.insert(0, RESEARCH_DIR)
+
 
 import pandas as pd
 import live_trader as lt

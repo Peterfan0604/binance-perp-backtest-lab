@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 set PYTHONIOENCODING=utf-8
-cd /d "C:\Users\peter\source\repos\CryptoTrade\CryptoTrade_papertrade\paper_trade"
+cd /d "%~dp0paper_trade"
 echo ============================================================
 echo   REAL ORDER MODE - sends LIVE orders using config.ini API key
 echo   Confirm before continuing:
