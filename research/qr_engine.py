@@ -324,18 +324,23 @@ def _fetch_parallel(cfg, combos, workers):
         syms = list(dict.fromkeys(s for s, _ in combos))
         if cfg["use_funding"]:
             fund_map = {}
+            _fund_fail = set()
             with _cf.ThreadPoolExecutor(max_workers=workers) as ex:
                 futs = {ex.submit(fetch_funding, s, cfg["lookback_days"], cfg["cache_dir"]): s for s in syms}
                 for fut in _cf.as_completed(futs):
                     s = futs[fut]
                     try:
                         fund_map[s] = fut.result()
-                    except Exception:
-                        fund_map[s] = (None, None)
+                    except Exception as e:
+                        _fund_fail.add(s)
+                        print(f"\n  [跳過] {s} 資金費抓取失敗:{e}")
         else:
             fund_map = {s: (None, None) for s in syms}
+            _fund_fail = set()
 
         def _work(sym, itv):
+            if sym in _fund_fail:
+                raise RuntimeError(f"funding fetch failed for {sym} (skipped)")
             kl = fetch_klines(sym, itv, cfg["lookback_days"], cfg["cache_dir"])
             oi = fetch_oi(sym, itv, cfg["lookback_days"], cfg["cache_dir"])
             ft, fr = fund_map.get(sym, (None, None))
