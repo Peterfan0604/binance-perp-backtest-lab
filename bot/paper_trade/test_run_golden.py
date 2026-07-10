@@ -271,11 +271,13 @@ def drive(mode="paper", guards=None, specs=None, seed_state=None, signals=None,
         load_guards=lt.pt_guards.load_guards, day_key=lt.pt_guards.day_key,
         lane_close_hint=lt.pt_userstream.lane_close_hint,
         UserStream=lt.pt_userstream.UserStream, WSKlineManager=lt.pt_wsklines.WSKlineManager,
+        paper_funding_sum=lt.paper_funding_sum,
     )
     try:
         lt.LOG_DIR = tmp
         lt.symbol_filters = lambda: dict(FILT)
         lt.fetch_klines = klines or mk_klines()
+        lt.paper_funding_sum = lambda sym, a, b: 0.0
         lt.signal_for = fake_signal_for
         lt.discord_push = lambda w, c: None
         lt.time = types.SimpleNamespace(time=clock.time, monotonic=clock.monotonic, sleep=clock.sleep)
@@ -321,6 +323,7 @@ def drive(mode="paper", guards=None, specs=None, seed_state=None, signals=None,
         lt.pt_userstream.lane_close_hint = orig["lane_close_hint"]
         lt.pt_userstream.UserStream = orig["UserStream"]
         lt.pt_wsklines.WSKlineManager = orig["WSKlineManager"]
+        lt.paper_funding_sum = orig["paper_funding_sum"]
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -371,10 +374,12 @@ SCENARIOS = {
     "p02_entry": lambda: drive(guards=RISK_OFF, signals=LONG_SIG),
     "p03_stop_hit": lambda: drive(
         guards=RISK_OFF, klines=mk_klines(close=97.0, high=97.2, low=96.0),
-        seed_state={"start_equity": 10000.0, "equity": 10000.0, "pos": {"A": held_pos()}, "stats": {}}),
+        seed_state={"start_equity": 10000.0, "equity": 10000.0,
+                    "pos": {"A": held_pos(entry_bar=LAST_BAR - BAR_MS)}, "stats": {}}),
     "p04_tp_hit": lambda: drive(
         guards=RISK_OFF, klines=mk_klines(close=104.0, high=105.0, low=103.5),
-        seed_state={"start_equity": 10000.0, "equity": 10000.0, "pos": {"A": held_pos()}, "stats": {}}),
+        seed_state={"start_equity": 10000.0, "equity": 10000.0,
+                    "pos": {"A": held_pos(entry_bar=LAST_BAR - BAR_MS)}, "stats": {}}),
     "p05_time_stop": lambda: drive(
         guards=RISK_OFF,
         seed_state={"start_equity": 10000.0, "equity": 10000.0,
@@ -391,13 +396,15 @@ SCENARIOS = {
     "p10_paper_trail_advance": lambda: drive(
         guards=RISK_OFF, klines=mk_klines(close=105.5, high=106.0, low=105.0),
         seed_state={"start_equity": 10000.0, "equity": 10000.0,
-                    "pos": {"A": held_pos(tp=None, exit_mode="trail", be=1.0, tk=2.0, ext=100.0)},
+                    "pos": {"A": held_pos(tp=None, exit_mode="trail", be=1.0, tk=2.0, ext=100.0,
+                                          entry_bar=LAST_BAR - BAR_MS)},
                     "stats": {}}),
     "p11_two_ticks": lambda: drive(guards=RISK_OFF, signals=LONG_SIG, ticks=2),
     "p12_trail_then_stop": lambda: drive(
         guards=RISK_OFF, klines=mk_klines(close=105.0, high=106.0, low=104.0),
         seed_state={"start_equity": 10000.0, "equity": 10000.0,
-                    "pos": {"A": held_pos(tp=None, exit_mode="trail", be=1.0, tk=2.0, ext=100.0)},
+                    "pos": {"A": held_pos(tp=None, exit_mode="trail", be=1.0, tk=2.0, ext=100.0,
+                                          entry_bar=LAST_BAR - BAR_MS)},
                     "stats": {}}),
     "p13_lane_exception": lambda: drive(
         guards=RISK_OFF, klines=_boom_klines),
@@ -406,6 +413,16 @@ SCENARIOS = {
     "p15_holiday_calendar_stale": lambda: drive(
         guards=dict(RISK_OFF, us_holiday_no_new=True),
         now=datetime(2029, 3, 1, 12, 0, 0, tzinfo=timezone.utc)),
+    "p16_stop_no_gap": lambda: drive(
+        guards=RISK_OFF, klines=mk_klines(close=98.0, high=98.4, low=97.0),
+        seed_state={"start_equity": 10000.0, "equity": 10000.0,
+                    "pos": {"A": held_pos(entry_bar=LAST_BAR - BAR_MS)}, "stats": {}}),
+    "p17_trail_tp_be0_trails": lambda: drive(
+        guards=RISK_OFF, klines=mk_klines(close=105.5, high=106.0, low=105.0),
+        seed_state={"start_equity": 10000.0, "equity": 10000.0,
+                    "pos": {"A": held_pos(tp=200.0, exit_mode="trail_tp", be=0.0, tk=2.0, ext=100.0,
+                                          entry_bar=LAST_BAR - BAR_MS)},
+                    "stats": {}}),
 
     "r01_bootstrap_clean": lambda: drive(
         mode="real", guards=dict(RISK_OFF, startup_reconcile=True, clock_check=True),

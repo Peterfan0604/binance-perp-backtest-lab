@@ -685,6 +685,13 @@ def attach_funding(df, symbol):
         return out
 
 
+def paper_funding_sum(symbol, start_ms, end_ms):
+    rows = _public_get(f"{FAPI}/fapi/v1/fundingRate",
+                       {"symbol": symbol, "startTime": int(start_ms),
+                        "endTime": int(end_ms), "limit": 1000})
+    return sum(float(r.get("fundingRate", 0) or 0) for r in rows)
+
+
 def signal_for(spec, df):
     return qr_core.signal_latest(spec, df)
 
@@ -1262,6 +1269,13 @@ def _settle_close(ctx, sid, sym, pos, pos_ps, exit_px, reason):
     if mode == "real" and bx:
         fr_sum = bx.funding_sum(sym, pos["entry_bar"], int(time.time() * 1000))
         fund_ret = (-fr_sum if pos["dir"] == 1 else fr_sum)
+    else:
+        try:
+            _f_end = int(pos.get("mng_bar") or (time.time() * 1000))
+            fr_sum = paper_funding_sum(sym, pos["entry_bar"], _f_end)
+            fund_ret = (-fr_sum if pos["dir"] == 1 else fr_sum)
+        except Exception as e:
+            emit({"type": "paper_funding_err", "lane": sid, "symbol": sym, "err": str(e)[:120]})
     fund_usdt = fund_ret * pos["notional"]
     pnl = (gross - 2 * TAKER - 2 * SLIP + fund_ret) * pos["notional"]
     pnl_actual = False
@@ -1302,7 +1316,30 @@ def _manage_position(ctx, sid, spec, pos, df, last_close, bar_t, period, filt_ro
     closed_now, exit_px, reason = _detect_bracket_close(
         ctx, sid, sym, pos, pos_ps, last_close, min_qty, close_hints)
 
-    if not closed_now and (pos.get("exit_mode") == "trail" or pos.get("be_trigger", 0) > 0):
+    _trailable = pos.get("exit_mode") in ("trail", "trail_tp") or pos.get("be_trigger", 0) > 0
+    _newbar = bool(bar_t) and pos.get("mng_bar", pos.get("entry_bar")) != bar_t
+    if not closed_now and mode != "real" and _newbar:
+        bar = df.iloc[-2]
+        _tp = pos.get("tp")
+        if pos["dir"] == 1:
+            if float(bar["low"]) <= pos["sl"]:
+                closed_now, exit_px, reason = True, min(pos["sl"], float(bar["open"])), "stop"
+            elif _tp is not None and float(bar["high"]) >= _tp:
+                closed_now, exit_px, reason = True, _tp, "take_profit"
+        else:
+            if float(bar["high"]) >= pos["sl"]:
+                closed_now, exit_px, reason = True, max(pos["sl"], float(bar["open"])), "stop"
+            elif _tp is not None and float(bar["low"]) <= _tp:
+                closed_now, exit_px, reason = True, _tp, "take_profit"
+        if not closed_now and _trailable:
+            pos["ext"] = (max(pos.get("ext", pos["entry"]), float(bar["high"])) if pos["dir"] == 1
+                          else min(pos.get("ext", pos["entry"]), float(bar["low"])))
+            pos["sl"] = qr_core.updated_stop(
+                pos["dir"], pos["sl"], pos["entry"], pos["ext"], pos["atr"],
+                pos.get("be_trigger", 0.0), pos.get("trail_k", 0.0), pos.get("exit_mode", "fixed"))
+        pos["mng_bar"] = bar_t
+
+    if not closed_now and mode == "real" and _trailable:
         last_hi = float(df["high"].iloc[-2]); last_lo = float(df["low"].iloc[-2])
         pos["ext"] = (max(pos.get("ext", pos["entry"]), last_hi) if pos["dir"] == 1
                       else min(pos.get("ext", pos["entry"]), last_lo))
@@ -1360,8 +1397,6 @@ def _manage_position(ctx, sid, spec, pos, df, last_close, bar_t, period, filt_ro
                         emit({"type": "trail_naked_abort", "lane": sid, "err": str(e)})
                         discord_push(webhook, f"⚠️ {sym} 移動停損改單失敗→已緊急平倉:{e}")
                         return None, True
-        elif improved:
-            pos["sl"] = nsl
 
     held = int((bar_t - pos["entry_bar"]) // period) if bar_t else 0
     if not closed_now and held >= int(spec.get("max_hold_bars", 48)):
@@ -1376,15 +1411,6 @@ def _manage_position(ctx, sid, spec, pos, df, last_close, bar_t, period, filt_ro
             except Exception as e:
                 emit({"type": "close_err", "lane": sid, "err": str(e)})
         closed_now, exit_px, reason = True, last_close, "time_stop"
-    elif not closed_now and mode != "real":
-        bar = df.iloc[-2]
-        _tp = pos.get("tp")
-        if pos["dir"] == 1:
-            if float(bar["low"]) <= pos["sl"]: closed_now, exit_px, reason = True, pos["sl"], "stop"
-            elif _tp is not None and float(bar["high"]) >= _tp: closed_now, exit_px, reason = True, _tp, "take_profit"
-        else:
-            if float(bar["high"]) >= pos["sl"]: closed_now, exit_px, reason = True, pos["sl"], "stop"
-            elif _tp is not None and float(bar["low"]) <= _tp: closed_now, exit_px, reason = True, _tp, "take_profit"
 
     if closed_now:
         _settle_close(ctx, sid, sym, pos, pos_ps, exit_px, reason)
