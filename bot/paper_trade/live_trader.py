@@ -41,6 +41,7 @@ PAPER_EQUITY = 10000.0
 LEVERAGE = 20
 MAX_OPEN = 20
 FORCE_HEDGE = True
+MAX_RISK_PCT = 0.05
 
 
 def now_iso():
@@ -1014,6 +1015,13 @@ def _bootstrap(specs, mode, webhook, key, secret, portfolio_path):
             print(m); discord_push(webhook, m)
         specs = [s for s in specs if s["symbol"] in filt]
 
+    _dd14_warns = []
+    def _dd14_emit(obj):
+        _dd14_warns.append(obj)
+    validate_champion_specs(specs, _dd14_emit)
+    for w in _dd14_warns:
+        print(f"  [champion] ⚠ {w.get('check')}: {w.get('err', '')} {w.get('lane', '')}"[:200])
+
     def emit(obj):
         os.makedirs(LOG_DIR, exist_ok=True)
         try:
@@ -1033,6 +1041,11 @@ def _bootstrap(specs, mode, webhook, key, secret, portfolio_path):
         bx.rl_cfg = _rl_cfg
         bx.emit = emit
         bx.gate = _PUBLIC_GATE
+
+    for w in _dd14_warns:
+        emit(w)
+    if _dd14_warns:
+        discord_push(webhook, f"⚠️ Champion spec 啟動驗證:{len(_dd14_warns)} 項告警(見 log)")
 
     _gflags = pt_guards.enabled_flags(guards)
     for w in guard_warns:
@@ -1606,6 +1619,24 @@ def _close_notify(emit, webhook, st, sid, sym, pos, reason, pnl, fund=0.0, actua
 def load_specs(path):
     obj = json.load(open(path, encoding="utf-8"))
     return obj.get("portfolio", obj if isinstance(obj, list) else [])
+
+
+def validate_champion_specs(specs, emit):
+    for s in specs:
+        sid = s.get("id", s.get("strategy", "?"))
+        try:
+            qr_core.assert_spec_keys(s)
+        except ValueError as e:
+            emit({"type": "champion_spec_warn", "lane": sid, "check": "spec_keys", "err": str(e)[:200]})
+        try:
+            qr_core.assert_exit_parity(s)
+        except ValueError as e:
+            emit({"type": "champion_spec_warn", "lane": sid, "check": "exit_parity", "err": str(e)[:200]})
+        rp = float(s.get("risk_pct", 0.005))
+        if rp > MAX_RISK_PCT:
+            emit({"type": "champion_spec_warn", "lane": sid, "check": "risk_pct_clamped",
+                  "original": rp, "clamped_to": MAX_RISK_PCT})
+            s["risk_pct"] = MAX_RISK_PCT
 
 
 def main():
