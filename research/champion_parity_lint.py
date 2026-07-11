@@ -68,18 +68,32 @@ def lint_spec(spec, df):
             hard.append("signal_latest_raise:%s" % type(e).__name__)
     if qr_core.funding_required(spec):
         warn.append("funding_required(live must attach 'funding')")
-    oos = spec.get("oos", {})
-    if isinstance(oos, dict) and oos.get("n") is not None:
-        oos_n = int(oos["n"])
-        if oos_n < MIN_TRADES_OOS:
-            warn.append("oos_n_insufficient:%d/%d" % (oos_n, MIN_TRADES_OOS))
-        if oos.get("total", 0) <= 0:
-            warn.append("negative_oos_total:%.4f" % oos.get("total", 0))
-        robust = oos.get("robust")
-        if robust is None:
-            warn.append("robust_missing")
-        elif robust < 0.15:
-            warn.append("low_robust:%.3f" % robust)
+    try:
+        oos = spec.get("oos", None)
+        if oos is None:
+            warn.append("oos_missing")
+        elif not isinstance(oos, dict):
+            warn.append("oos_malformed:not_dict")
+        elif oos.get("n") is None:
+            warn.append("oos_n_missing")
+        else:
+            oos_n = int(oos["n"])
+            if oos_n < MIN_TRADES_OOS:
+                warn.append("oos_n_insufficient:%d/%d" % (oos_n, MIN_TRADES_OOS))
+            total = float(oos.get("total") or 0)
+            if total != total:
+                warn.append("oos_nan:total")
+            elif total <= 0:
+                warn.append("negative_oos_total:%.4f" % total)
+            robust = oos.get("robust")
+            if robust is None:
+                warn.append("robust_missing")
+            elif float(robust) != float(robust):
+                warn.append("oos_nan:robust")
+            elif float(robust) < 0.15:
+                warn.append("low_robust:%.3f" % float(robust))
+    except Exception as e:
+        warn.append("oos_malformed:%s" % type(e).__name__)
     return hard, warn
 
 
@@ -119,7 +133,8 @@ def lint_champion(path=DEFAULT_CHAMPION):
 def _selftest():
     df = synth_df()
     base = dict(id="X", symbol="ZZZUSDT", timeframe="1h", family="mean_reversion",
-                atr_mult=2.0, max_hold_bars=48, risk_pct=0.01)
+                atr_mult=2.0, max_hold_bars=48, risk_pct=0.01,
+                oos=dict(n=30, total=0.20, robust=0.50))
     cases = []
     good_fixed = dict(base, strategy="rsi2", params={"rsi_buy": 5, "trend_len": 200},
                       exit_mode="fixed", be_trigger=0.0, trail_k=0.0)
@@ -147,6 +162,21 @@ def _selftest():
     cases.append(("dd1_low_robust_warns", low_rob, False, True))
     no_rob = dict(good_fixed, id="NR", oos=dict(n=30, total=0.20))
     cases.append(("dd1_robust_missing_warns", no_rob, False, True))
+    bad_oos = dict(good_fixed, id="BO", oos=dict(n="garbage", total=0.20, robust=0.5))
+    cases.append(("dd1_malformed_oos_warns_not_crash", bad_oos, False, True))
+    inf_oos = dict(good_fixed, id="IN", oos=dict(n=float("inf"), total=0.2, robust=0.5))
+    cases.append(("dd1_inf_n_warns_not_crash", inf_oos, False, True))
+    huge_oos = dict(good_fixed, id="HU", oos=dict(n=30, total=10**400, robust=0.5))
+    cases.append(("dd1_huge_int_warns_not_crash", huge_oos, False, True))
+    str_oos = dict(good_fixed, id="SO", oos="garbage")
+    cases.append(("dd1_nondict_oos_warns", str_oos, False, True))
+    no_n = dict(good_fixed, id="NN", oos=dict(total=0.2, robust=0.5))
+    cases.append(("dd1_oos_n_missing_warns", no_n, False, True))
+    nan_rob = dict(good_fixed, id="NA", oos=dict(n=30, total=0.2, robust=float("nan")))
+    cases.append(("dd1_nan_robust_warns", nan_rob, False, True))
+    absent = {k: v for k, v in good_fixed.items() if k != "oos"}
+    absent["id"] = "AB"
+    cases.append(("dd1_oos_missing_warns", absent, False, True))
     passed = 0
     lines = []
     for name, spec, eh, ew in cases:

@@ -250,7 +250,7 @@ def _merge_fund_window(old_df, new_rows, now, days):
     return df
 
 
-def fetch_funding(symbol, days, cache_dir, getter=None):
+def fetch_funding(symbol, days, cache_dir, getter=None, fresh_hours=None):
     os.makedirs(cache_dir, exist_ok=True)
     path = os.path.join(cache_dir, f"fund_{symbol}_{days}d.csv")
     now = int(time.time() * 1000)
@@ -258,7 +258,8 @@ def fetch_funding(symbol, days, cache_dir, getter=None):
     if os.path.exists(path):
         try:
             old = pd.read_csv(path)
-            fund_fresh_ms = max(8 * 3600 * 1000 * 2, int(CONFIG.get("cache_fresh_hours", 12) * 3_600_000))
+            fund_fresh_ms = (int(float(fresh_hours) * 3_600_000) if fresh_hours else
+                             max(8 * 3600 * 1000 * 2, int(CONFIG.get("cache_fresh_hours", 12) * 3_600_000)))
             if len(old) > 5 and (now - int(old["fundingTime"].iloc[-1])) < fund_fresh_ms:
                 return old["fundingTime"].values.astype("int64"), old["fundingRate"].values.astype(float)
         except Exception:

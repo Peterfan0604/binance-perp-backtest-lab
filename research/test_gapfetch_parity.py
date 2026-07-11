@@ -185,6 +185,31 @@ def main():
     d_def = D._gap_fetch_start(s_old, cold_start, "open_time") == cold_start
     ck("shortcache min_rows=2->gap / default->cold (3)", d_short and d_def)
 
+    import os as _os, time as _time, tempfile as _tf, pandas as _pd
+    with _tf.TemporaryDirectory() as _td:
+        _now = int(_time.time() * 1000)
+        _tail = _now - 10 * 3_600_000
+        _ftimes = [_tail - i * 8 * 3_600_000 for i in range(9)][::-1]
+        _pd.DataFrame({"fundingTime": _ftimes, "fundingRate": [0.0001] * 9}).to_csv(
+            _os.path.join(_td, "fund_ZZQQUSDT_30d.csv"), index=False)
+
+        def _raiser(url, params):
+            raise AssertionError("getter should not be called")
+
+        try:
+            _ft, _fr = D.fetch_funding("ZZQQUSDT", 30, _td, getter=_raiser)
+            ck("fund_fresh default(None): 10h 尾巴仍回快取、零 HTTP", int(_ft[-1]) == _tail)
+        except AssertionError:
+            ck("fund_fresh default(None): 10h 尾巴仍回快取、零 HTTP", False)
+        _hit = []
+
+        def _recorder(url, params):
+            _hit.append(1)
+            return []
+
+        D.fetch_funding("ZZQQUSDT", 30, _td, getter=_recorder, fresh_hours=8)
+        ck("fund_fresh override(8h): 10h 尾巴視為 stale → gap-fetch 被觸發", len(_hit) >= 1)
+
     npass = sum(1 for _, ok in checks if ok)
     ntot = len(checks)
     print("-" * 60)
