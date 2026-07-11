@@ -250,7 +250,7 @@ def _merge_fund_window(old_df, new_rows, now, days):
     return df
 
 
-def fetch_funding(symbol, days, cache_dir):
+def fetch_funding(symbol, days, cache_dir, getter=None):
     os.makedirs(cache_dir, exist_ok=True)
     path = os.path.join(cache_dir, f"fund_{symbol}_{days}d.csv")
     now = int(time.time() * 1000)
@@ -266,9 +266,10 @@ def fetch_funding(symbol, days, cache_dir):
     cold_start = now - days * 86_400_000
     start = _gap_fetch_start(old, cold_start, "fundingTime", step_ms=8*3600*1000, min_rows=5)
     url = f"{BINANCE_FAPI}/fapi/v1/fundingRate"
+    _http = getter or _get
     rows, cur = [], start
     for _ in range(400):
-        d = _get(url, {"symbol": symbol, "startTime": cur, "limit": 1000})
+        d = _http(url, {"symbol": symbol, "startTime": cur, "limit": 1000})
         if not d:
             break
         rows += d
