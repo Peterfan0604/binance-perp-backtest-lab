@@ -204,10 +204,89 @@ chk("E17 日切換發出 rollover 事件",
     [e.get("day") for e in roll["events"] if e.get("type") == "bot_day_rollover"], [DAY])
 chk("E18 rollover 後 realized 歸零", roll["state"]["bot_day"]["realized"], 0.0)
 chk("E19 rollover 的 unreal_open = 當下未實現(-40)", roll["state"]["bot_day"]["unreal_open"], -40.0)
+chk("E19b legacy rollover 不寫 equity_open(state 位元同 DD-17 前)",
+    "equity_open" in roll["state"]["bot_day"], False)
+chk("E19c legacy rollover 事件無 equity_open 欄位",
+    ["equity_open" in e for e in roll["events"] if e.get("type") == "bot_day_rollover"], [False])
 
 chk("E20 DEFAULTS 皆 default-safe",
     (G.DEFAULTS["bot_daily_loss_limit_usdt"], G.DEFAULTS["reserved_symbols"],
      G.DEFAULTS["reserve_untracked_symbols"]), (0.0, [], False))
+
+
+def e2e_botks_pct(pct, usdt=0.0, bot_day=None, seed_eq=1000.0, bx_eq=1000.0, **bx_kw):
+    return trg.drive(
+        mode="real",
+        guards=dict(trg.RISK_OFF, bot_daily_loss_limit_pct=pct, bot_daily_loss_limit_usdt=usdt),
+        specs=[trg.spec("A"), trg.spec("B", sym="BTCUSDT")],
+        signals={"B": [(1, 1.0, trg.LAST_BAR)]},
+        seed_state={"start_equity": seed_eq, "equity": seed_eq,
+                    "pos": {"A": trg.held_pos()}, "stats": {},
+                    "bot_day": dict(bot_day if bot_day is not None else BOT_DAY_LOSS)},
+        bx=trg.FakeBx(equity=bx_eq, balance=10000.0, pos_amt={("MUUSDT", "LONG"): 40.0},
+                      marks={"MUUSDT": 100.0, "BTCUSDT": 60000.0}, **bx_kw))
+
+
+ptrip = e2e_botks_pct(1.0)
+chk("F1 pct 模式斷路(1%×1000=10,pnl=-10)",
+    len([e for e in ptrip["events"] if e.get("type") == "bot_kill_switch"]), 1)
+chk("F2 事件帶 limit_source=pct + 換算後門檻",
+    [(e.get("limit_source"), e.get("limit_usdt")) for e in ptrip["events"]
+     if e.get("type") == "bot_kill_switch"], [("pct", 10.0)])
+chk("F3 heartbeat 曝露有效門檻(pct 換算後)", ptrip["heartbeat"]["bot_day_limit_usdt"], 10.0)
+chk("F4 基準補快照(backfill)事件 src=api",
+    [(e.get("equity_open"), e.get("src")) for e in ptrip["events"]
+     if e.get("type") == "bot_day_equity_backfill"], [(1000.0, "api")])
+
+pwin = e2e_botks_pct(6.0, usdt=5.0)
+chk("F5 ★ pct 蓋掉殘留 usdt:usdt=5 會斷、pct=60 不斷 → 實際不斷",
+    any(e.get("type") == "bot_kill_switch" for e in pwin["events"]), False)
+chk("F6 pct 未觸發 → 照常開倉", any(e.get("type") == "open" for e in pwin["events"]), True)
+
+pacc = trg.drive(
+    mode="real", guards=dict(trg.RISK_OFF, bot_daily_loss_limit_pct=6.0),
+    seed_state={"start_equity": 1000.0, "equity": 1000.0,
+                "pos": {"A": trg.held_pos(entry_bar=trg.LAST_BAR - 100 * trg.BAR_MS)}, "stats": {},
+                "bot_day": {"key": DAY, "realized": 0.0, "unreal_open": 0.0}},
+    bx=trg.FakeBx(equity=1000.0, pos_amt={("MUUSDT", "LONG"): 40.0},
+                  marks={"MUUSDT": 100.0}))
+_pacc_pnls = [(e.get("pnl") if e.get("pnl_actual") else e.get("pnl_est"))
+              for e in pacc["events"] if e.get("type") == "close"]
+chk("F7 pct-only 有平倉發生(前提)", len(_pacc_pnls), 1)
+chk("F8 ★ pct-only 平倉 pnl 進 bot_day.realized(修正前恆 0)",
+    round(pacc["state"]["bot_day"]["realized"], 6),
+    round(_pacc_pnls[0] if _pacc_pnls else float("nan"), 6))
+chk("F8b 該平倉 pnl 非零(F8 非空證)", (_pacc_pnls or [0])[0] != 0, True)
+
+proll = e2e_botks_pct(6.0, bot_day={"key": "2000-01-01", "realized": -999.0, "unreal_open": 0.0})
+chk("F9 pct rollover 寫入 equity_open(api)",
+    (proll["state"]["bot_day"].get("equity_open"), proll["state"]["bot_day"].get("equity_open_src")),
+    (1000.0, "api"))
+chk("F10 pct rollover 事件帶 equity_open + src",
+    [(e.get("equity_open"), e.get("src")) for e in proll["events"] if e.get("type") == "bot_day_rollover"],
+    [(1000.0, "api")])
+
+pup = e2e_botks_pct(6.0, bot_day={"key": DAY, "realized": 0.0, "unreal_open": 0.0,
+                                  "equity_open": 19.85, "equity_open_src": "state"})
+chk("F11 stale state 基準 → API 升級",
+    (pup["state"]["bot_day"]["equity_open"], pup["state"]["bot_day"]["equity_open_src"]),
+    (1000.0, "api"))
+chk("F12 升級事件發出",
+    [e.get("equity_open") for e in pup["events"] if e.get("type") == "bot_day_equity_upgrade"], [1000.0])
+
+plock = e2e_botks_pct(6.0, bot_day={"key": DAY, "realized": -2.0, "unreal_open": 0.0,
+                                    "equity_open": 19.85, "equity_open_src": "state"})
+chk("F13 已有平倉 → 基準鎖定不升級",
+    (plock["state"]["bot_day"]["equity_open"], any(e.get("type") == "bot_day_equity_upgrade"
+                                                   for e in plock["events"])), (19.85, False))
+
+pnb = e2e_botks_pct(6.0, seed_eq=0.0, equity_raises=99,
+                    bot_day={"key": DAY, "realized": -999.0, "unreal_open": 0.0})
+chk("F14 基準不可用 → emit bot_ks_no_base、不誤觸",
+    (any(e.get("type") == "bot_ks_no_base" for e in pnb["events"]),
+     any(e.get("type") == "bot_kill_switch" for e in pnb["events"])), (True, False))
+chk("F15 基準不可用 → 不擋進場(與 E14 mark 缺漏同語意)",
+    any(e.get("type") == "open" for e in pnb["events"]), True)
 
 
 _orig = G.reserved_entry_block

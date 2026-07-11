@@ -51,6 +51,33 @@ chk("ks tripped",       G.kill_switch_state(10000, 9500, ks_cfg)[0], True)
 chk("ks off-flag",      G.kill_switch_state(10000, 9000, G.DEFAULTS)[0], False)
 chk("ks no-baseline",   G.kill_switch_state(0, 9000, ks_cfg), (False, 0.0))
 
+chk("dd17 pct 生效(6% × 10000 = 600)",
+    G.resolve_bot_daily_limit({"bot_daily_loss_limit_pct": 6.0}, 10000.0), (600.0, "pct"))
+chk("dd17 pct 蓋掉殘留 usdt(入金 10000 設 6%,舊 usdt=7 不得先斷)",
+    G.resolve_bot_daily_limit({"bot_daily_loss_limit_pct": 6.0, "bot_daily_loss_limit_usdt": 7.0}, 10000.0),
+    (600.0, "pct"))
+chk("dd17 pct 已設但無基準→本輪不判定(勿退回 usdt)",
+    G.resolve_bot_daily_limit({"bot_daily_loss_limit_pct": 6.0, "bot_daily_loss_limit_usdt": 7.0}, None),
+    (0.0, "pct_no_base"))
+chk("dd17 基準=0 同無基準",
+    G.resolve_bot_daily_limit({"bot_daily_loss_limit_pct": 6.0}, 0.0), (0.0, "pct_no_base"))
+chk("dd17 pct=0→退回 usdt 舊行為",
+    G.resolve_bot_daily_limit({"bot_daily_loss_limit_usdt": 7.0}, 10000.0), (7.0, "usdt"))
+chk("dd17 兩鍵皆 0→off",
+    G.resolve_bot_daily_limit({}, 100.0), (0.0, "off"))
+chk("dd17 垃圾值→off(不炸)",
+    G.resolve_bot_daily_limit({"bot_daily_loss_limit_pct": "x", "bot_daily_loss_limit_usdt": None}, 100.0),
+    (0.0, "off"))
+chk("dd17 enabled_flags pct 顯示",
+    G.enabled_flags(dict(G.DEFAULTS, bot_daily_loss_limit_pct=6.0)), ["bot_daily_loss_limit_pct=6.0%"])
+chk("dd17 enabled_flags pct 蓋 usdt 註記",
+    G.enabled_flags(dict(G.DEFAULTS, bot_daily_loss_limit_pct=6.0, bot_daily_loss_limit_usdt=7.0)),
+    ["bot_daily_loss_limit_pct=6.0%(取代usdt)"])
+chk("dd17 enabled_flags usdt-only 沿用舊字串",
+    G.enabled_flags(dict(G.DEFAULTS, bot_daily_loss_limit_usdt=7.0)), ["bot_daily_loss_limit_usdt=7.0"])
+chk("dd17 enabled_flags 負 pct 不顯示為啟用",
+    G.enabled_flags(dict(G.DEFAULTS, bot_daily_loss_limit_pct=-6.0)), [])
+
 LQ = dict(G.DEFAULTS, liq_guard=True, liq_buffer_mult=2.0, liq_mmr_est=0.005)
 chk("liq ok",   G.liq_check(100.0, 98.0, 10000, 50000, LQ)[0], True)
 chk("liq block", G.liq_check(100.0, 98.0, 10000, 400000, LQ)[0], False)
@@ -146,6 +173,11 @@ chk("load illegal policy→default+warn", (c5["trail_2021_policy"], len(w5)), ("
 p_pol2 = os.path.join(tmp, "g5.json"); json.dump({"trail_2021_policy": "market_close"}, open(p_pol2, "w"))
 c6, _ = G.load_guards(p_pol2)
 chk("load legal policy", c6["trail_2021_policy"], "market_close")
+p_neg = os.path.join(tmp, "g6.json")
+json.dump({"bot_daily_loss_limit_pct": -6.0, "bot_daily_loss_limit_usdt": 7.0}, open(p_neg, "w"))
+c7, w7 = G.load_guards(p_neg)
+chk("dd17 load 負 pct→預設0+警告(usdt 合法保留)",
+    (c7["bot_daily_loss_limit_pct"], c7["bot_daily_loss_limit_usdt"], len(w7)), (0.0, 7.0, 1))
 
 neg = (G.classify_order_error("The read operation timed out") != "TRANSIENT")
 

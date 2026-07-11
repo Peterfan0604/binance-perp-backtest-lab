@@ -15,6 +15,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -83,6 +84,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -168,6 +170,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -251,6 +254,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -334,6 +338,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -422,6 +427,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -497,6 +503,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -570,6 +577,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -635,6 +643,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -716,6 +725,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -804,6 +814,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -878,6 +889,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -958,6 +970,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -1017,6 +1030,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -1101,6 +1115,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -1168,6 +1183,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -1240,6 +1256,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -1364,6 +1381,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -1482,6 +1500,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -1606,6 +1625,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -1721,6 +1741,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -1825,6 +1846,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -1936,6 +1958,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": -10.0,
@@ -2049,6 +2072,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": -10.0,
@@ -2159,6 +2183,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -2250,6 +2275,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -2330,6 +2356,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -2417,6 +2444,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -2542,6 +2570,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -2687,6 +2716,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -2810,6 +2840,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -2942,6 +2973,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -3056,6 +3088,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -3210,6 +3243,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -3282,6 +3316,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -3354,6 +3389,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -3478,6 +3514,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,
@@ -3582,6 +3619,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": -10.0,
@@ -3699,6 +3737,7 @@
    }
   ],
   "heartbeat": {
+   "bot_day_limit_usdt": null,
    "bot_day_pnl_usdt": null,
    "bot_kill_switch_tripped": false,
    "day_pnl_pct": null,

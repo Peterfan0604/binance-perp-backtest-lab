@@ -17,6 +17,7 @@ DEFAULTS = {
     "kill_switch_flatten": False,
     "live_equity_refresh": False,
     "bot_daily_loss_limit_usdt": 0.0,
+    "bot_daily_loss_limit_pct": 0.0,
     "reserved_symbols": [],
     "reserve_untracked_symbols": False,
     "settle_own_pnl_guard": False,
@@ -73,10 +74,20 @@ def load_guards(path):
             if k == "kline_source" and v not in KLINE_SOURCES:
                 warns.append(f"kline_source={v!r} 非法(合法:{KLINE_SOURCES})→ 用預設 rest")
                 continue
+            if k in ("bot_daily_loss_limit_pct", "bot_daily_loss_limit_usdt") and float(v) < 0:
+                warns.append(f"{k}={v} 為負 → 用預設 0(停用);如要停用請明確設 0")
+                continue
             cfg[k] = float(v) if isinstance(DEFAULTS[k], float) else v
     except Exception as e:
         return dict(DEFAULTS), [f"guards.json 解析失敗({type(e).__name__})→ 全部 OFF"]
     return cfg, warns
+
+
+def _pos_num(v):
+    try:
+        return float(v or 0.0) > 0
+    except (TypeError, ValueError):
+        return False
 
 
 def enabled_flags(cfg):
@@ -89,7 +100,11 @@ def enabled_flags(cfg):
             out.append(k)
         elif k == "log_rotate_mb" and v:
             out.append(f"log_rotate_mb={v}")
-        elif k == "bot_daily_loss_limit_usdt" and v:
+        elif k == "bot_daily_loss_limit_pct" and _pos_num(v):
+            shadowed = "(取代usdt)" if _pos_num(cfg.get("bot_daily_loss_limit_usdt")) else ""
+            out.append(f"bot_daily_loss_limit_pct={v}%{shadowed}")
+        elif k == "bot_daily_loss_limit_usdt" and _pos_num(v) and \
+                not _pos_num(cfg.get("bot_daily_loss_limit_pct")):
             out.append(f"bot_daily_loss_limit_usdt={v}")
         elif k == "reserved_symbols" and v:
             out.append(f"reserved_symbols={','.join(sorted(v))}")
@@ -262,6 +277,24 @@ def bot_unrealized(pos_map, marks):
         except (KeyError, TypeError, ValueError):
             missing.append(sym)
     return total, missing
+
+
+def resolve_bot_daily_limit(cfg, equity_open):
+    def _f(v):
+        try:
+            return float(v or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+    pct = _f(cfg.get("bot_daily_loss_limit_pct"))
+    usdt = _f(cfg.get("bot_daily_loss_limit_usdt"))
+    if pct > 0:
+        eq = _f(equity_open)
+        if eq > 0:
+            return pct / 100.0 * eq, "pct"
+        return 0.0, "pct_no_base"
+    if usdt > 0:
+        return usdt, "usdt"
+    return 0.0, "off"
 
 
 def bot_kill_switch_state(bot_day, unreal_now, limit_usdt):

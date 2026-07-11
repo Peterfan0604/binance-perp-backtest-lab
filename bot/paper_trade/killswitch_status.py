@@ -107,17 +107,33 @@ def main():
         print(f"    {o.get('ts')}  lane={o.get('lane')}")
 
     print("\n=== 第二道:bot 自身損益斷路器(策略層)===")
-    lim = cfg.get("bot_daily_loss_limit_usdt") or 0.0
-    if not lim:
-        print("  bot_daily_loss_limit_usdt = 0 → 停用")
+    bd = st.get("bot_day") or {}
+    lim, src = G.resolve_bot_daily_limit(cfg, bd.get("equity_open"))
+    pct_cfg = cfg.get("bot_daily_loss_limit_pct") or 0.0
+    usdt_cfg = cfg.get("bot_daily_loss_limit_usdt") or 0.0
+    if src == "off":
+        print("  兩鍵皆 0(bot_daily_loss_limit_pct / _usdt)→ 停用")
+    elif src == "pct_no_base":
+        print(f"  bot_daily_loss_limit_pct = {pct_cfg}%,但當日基準權益不可用 → 每輪不判定(bot_ks_no_base)")
+        if usdt_cfg:
+            print(f"  (殘留 usdt={usdt_cfg} 依 DD-17 被忽略,不會退回)")
     else:
-        bd = st.get("bot_day") or {}
+        if src == "pct":
+            print(f"  限額 = -{lim:.4f} USDT({pct_cfg}% × 日始權益 {bd.get('equity_open')}"
+                  f",來源={bd.get('equity_open_src')})")
+            if usdt_cfg:
+                print(f"  (殘留 usdt={usdt_cfg} 依 DD-17 被忽略)")
+        else:
+            print(f"  限額 = -{lim} USDT(固定;建議改用 bot_daily_loss_limit_pct,隨權益縮放)")
+        hb_lim = hb.get("bot_day_limit_usdt")
+        if hb_lim is not None and abs(hb_lim - lim) > max(0.01, lim * 0.05):
+            print(f"  ⚠ heartbeat 的有效門檻 {hb_lim} 與本工具算出的 {lim:.4f} 不一致(guards 改過未重啟?)")
         b_pnl = hb.get("bot_day_pnl_usdt")
         b_trip = hb.get("bot_kill_switch_tripped")
-        print(f"  限額 = -{lim} USDT")
         print(f"  bot_day = key={bd.get('key')} realized={bd.get('realized')} unreal_open={bd.get('unreal_open')}")
         if b_pnl is None:
-            print("  heartbeat 尚無 bot_day_pnl_usdt(bot 未重啟?或本輪 mark 讀取失敗未判定)")
+            print("  heartbeat 尚無 bot_day_pnl_usdt(bot 未重啟?本輪 mark 讀取失敗未判定?"
+                  "或 pct 模式基準不可用 bot_ks_no_base)")
         else:
             print(f"  bot_day_pnl_usdt = {b_pnl:+.4f}   → {'🟠 已斷路' if b_trip else '🟢 未斷路'}")
     sides = hb.get("reserved_sides") or {}

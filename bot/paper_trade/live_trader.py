@@ -676,35 +676,65 @@ def fetch_klines(symbol, interval, limit=400):
 FUNDING_STRATS = {"funding_trend", "funding_fade"}
 FUNDING_FRESH_H = 9
 FUNDING_FAIL_EMIT_N = 3
+_FUNDING_FAIL_DEDUP_S = 30.0
 _funding_fail_cnt = {}
 
 
 def _funding_fail(symbol, reason, emit):
-    _funding_fail_cnt[symbol] = _funding_fail_cnt.get(symbol, 0) + 1
-    n = _funding_fail_cnt[symbol]
-    print("[%s] funding unavailable (%s), consecutive=%d" % (symbol, reason, n))
-    if n >= FUNDING_FAIL_EMIT_N and emit:
+    now = time.monotonic()
+    cnt, last = _funding_fail_cnt.get(symbol, (0, 0.0))
+    if now - last < _FUNDING_FAIL_DEDUP_S:
+        return
+    cnt += 1
+    _funding_fail_cnt[symbol] = (cnt, now)
+    print("[%s] funding unavailable (%s), consecutive=%d" % (symbol, reason, cnt))
+    if cnt == FUNDING_FAIL_EMIT_N and emit:
         emit({"type": "funding_consecutive_fail", "symbol": symbol,
-              "consecutive": n, "reason": reason})
+              "consecutive": cnt, "reason": reason})
+
+
+def _nan_funding(df):
+    out = df.copy()
+    out["funding"] = np.nan
+    return out
+
+
+def _funding_cache_read(symbol):
+    try:
+        f = pd.read_csv(os.path.join(ROOT, "data_cache", f"fund_{symbol}_30d.csv"))
+        if len(f):
+            return f["fundingTime"].values.astype("int64"), f["fundingRate"].values.astype(float)
+    except Exception:
+        pass
+    return None, None
 
 
 def attach_funding(df, symbol, emit=None):
     try:
-        ft, fr = fetch_funding(symbol, 30, os.path.join(ROOT, "data_cache"), getter=_public_get)
-        if len(ft) > 0:
-            age_h = (time.time() * 1000 - int(ft[-1])) / 3_600_000
-            if age_h > FUNDING_FRESH_H:
-                _funding_fail(symbol, "stale_%.0fh" % age_h, emit)
-                out = df.copy()
-                out["funding"] = np.nan
-                return out
-        _funding_fail_cnt[symbol] = 0
-        return attach_funding_oi(df, ft, fr, None)
+        ft, fr = fetch_funding(symbol, 30, os.path.join(ROOT, "data_cache"),
+                               getter=_public_get, fresh_hours=8)
     except Exception as e:
         _funding_fail(symbol, type(e).__name__, emit)
-        out = df.copy()
-        out["funding"] = np.nan
-        return out
+        ft, fr = _funding_cache_read(symbol)
+        if ft is None:
+            return _nan_funding(df)
+        return _attach_if_fresh(df, symbol, ft, fr, emit, count_fail=False)
+    return _attach_if_fresh(df, symbol, ft, fr, emit, count_fail=True)
+
+
+def _attach_if_fresh(df, symbol, ft, fr, emit, count_fail):
+    if ft is None or len(ft) == 0:
+        if count_fail:
+            _funding_fail(symbol, "empty", emit)
+        return _nan_funding(df)
+    age_h = (time.time() * 1000 - int(ft[-1])) / 3_600_000
+    if age_h > FUNDING_FRESH_H:
+        if count_fail:
+            _funding_fail(symbol, "stale_%.0fh" % age_h, emit)
+        return _nan_funding(df)
+    if count_fail:
+        _funding_fail_cnt[symbol] = (0, 0.0)
+    return attach_funding_oi(df, ft, fr, None)
 
 
 def paper_funding_sum(symbol, start_ms, end_ms):
@@ -1137,7 +1167,7 @@ def _bootstrap(specs, mode, webhook, key, secret, portfolio_path):
         state_path=state_path, log_path=log_path, hb_path=hb_path,
         ks_pushed_day=None, day_pnl=None, ks_tripped=False,
         reserved_symbols=reserved_symbols, reserved_sides=reserved_sides,
-        bot_ks_pushed_day=None, bot_ks_tripped=False, bot_day_pnl=None)
+        bot_ks_pushed_day=None, bot_ks_tripped=False, bot_day_pnl=None, bot_day_limit=None)
     _cleanup_stale_state(ctx)
     return ctx
 
@@ -1204,15 +1234,33 @@ def _check_kill_switch(ctx):
         st["pos"].pop(_sid, None)
 
 
+def _bot_base_equity(ctx):
+    try:
+        v = float(ctx.bx.account_equity())
+        if v > 0:
+            return v, "api"
+    except Exception:
+        pass
+    try:
+        v = float(ctx.st.get("equity") or 0.0)
+        return (v, "state") if v > 0 else (None, None)
+    except (TypeError, ValueError):
+        return None, None
+
+
 def _check_bot_kill_switch(ctx):
     ctx.bot_ks_tripped = False
     ctx.bot_day_pnl = None
+    ctx.bot_day_limit = None
     st, guards, emit, webhook, bx = ctx.st, ctx.guards, ctx.emit, ctx.webhook, ctx.bx
-    try:
-        lim = float(guards.get("bot_daily_loss_limit_usdt") or 0.0)
-    except (TypeError, ValueError):
-        lim = 0.0
-    if not (ctx.mode == "real" and bx and lim > 0):
+    def _f(v):
+        try:
+            return float(v or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+    pct = _f(guards.get("bot_daily_loss_limit_pct"))
+    usdt = _f(guards.get("bot_daily_loss_limit_usdt"))
+    if not (ctx.mode == "real" and bx and (pct > 0 or usdt > 0)):
         return
     try:
         marks = bx.mark_prices()
@@ -1227,15 +1275,49 @@ def _check_bot_kill_switch(ctx):
     bd = st.setdefault("bot_day", {})
     if bd.get("key") != dk:
         bd.update({"key": dk, "realized": 0.0, "unreal_open": unreal})
-        emit({"type": "bot_day_rollover", "day": dk, "unreal_open": round(unreal, 4)})
+        ev = {"type": "bot_day_rollover", "day": dk, "unreal_open": round(unreal, 4)}
+        if pct > 0:
+            eq0, src0 = _bot_base_equity(ctx)
+            bd["equity_open"], bd["equity_open_src"] = eq0, src0
+            ev["equity_open"] = round(eq0, 4) if eq0 else None
+            ev["src"] = src0
+        else:
+            bd.pop("equity_open", None)
+            bd.pop("equity_open_src", None)
+        emit(ev)
+    elif pct > 0:
+        if not bd.get("equity_open"):
+            eq0, src0 = _bot_base_equity(ctx)
+            if eq0:
+                bd["equity_open"], bd["equity_open_src"] = eq0, src0
+                emit({"type": "bot_day_equity_backfill", "day": dk,
+                      "equity_open": round(eq0, 4), "src": src0})
+        elif bd.get("equity_open_src") == "state" and not float(bd.get("realized") or 0.0):
+            try:
+                v = float(bx.account_equity())
+                if v > 0:
+                    bd["equity_open"], bd["equity_open_src"] = v, "api"
+                    emit({"type": "bot_day_equity_upgrade", "day": dk, "equity_open": round(v, 4)})
+            except Exception:
+                pass
+    lim, src = pt_guards.resolve_bot_daily_limit(guards, bd.get("equity_open"))
+    if src == "pct_no_base":
+        emit({"type": "bot_ks_no_base", "day": dk})
+        return
+    if lim <= 0:
+        return
+    ctx.bot_day_limit = round(lim, 4)
     tripped, pnl = pt_guards.bot_kill_switch_state(bd, unreal, lim)
     ctx.bot_ks_tripped, ctx.bot_day_pnl = bool(tripped), pnl
     if tripped and ctx.bot_ks_pushed_day != dk:
         ctx.bot_ks_pushed_day = dk
         emit({"type": "bot_kill_switch", "day": dk, "bot_day_pnl_usdt": round(pnl, 4),
-              "limit_usdt": lim, "realized": round(bd.get("realized", 0.0), 4),
+              "limit_usdt": round(lim, 4), "limit_source": src,
+              "equity_open": (round(bd["equity_open"], 4) if bd.get("equity_open") else None),
+              "realized": round(bd.get("realized", 0.0), 4),
               "unrealized": round(unreal, 4)})
-        discord_push(webhook, f"🟠 bot 自身日虧損斷路器:{pnl:+.2f} USDT ≤ -{lim:.2f} → 停開新倉"
+        lim_txt = (f"{pct:g}% × 日始權益 = {lim:.2f} USDT" if src == "pct" else f"{lim:.2f}")
+        discord_push(webhook, f"🟠 bot 自身日虧損斷路器:{pnl:+.2f} USDT ≤ -{lim_txt} → 停開新倉"
                               "(既有倉照常管理;帳戶層斷路器獨立運作)")
 
 
@@ -1335,7 +1417,7 @@ def _settle_close(ctx, sid, sym, pos, pos_ps, exit_px, reason):
     s["wins" if pnl > 0 else "losses"] += 1
     s["realized"] += pnl
     s["funding"] += fund_usdt
-    if guards.get("bot_daily_loss_limit_usdt"):
+    if guards.get("bot_daily_loss_limit_usdt") or guards.get("bot_daily_loss_limit_pct"):
         bd = st.setdefault("bot_day", {"key": pt_guards.day_key(), "realized": 0.0, "unreal_open": 0.0})
         bd["realized"] = float(bd.get("realized", 0.0)) + pnl
     st["pos"].pop(sid, None)
@@ -1573,6 +1655,7 @@ def _write_heartbeat(ctx, diag):
               "day_pnl_pct": (round(ctx.day_pnl, 3) if ctx.day_pnl is not None else None),
               "kill_switch_tripped": bool(getattr(ctx, "ks_tripped", False)),
               "bot_day_pnl_usdt": (round(ctx.bot_day_pnl, 4) if ctx.bot_day_pnl is not None else None),
+              "bot_day_limit_usdt": getattr(ctx, "bot_day_limit", None),
               "bot_kill_switch_tripped": bool(getattr(ctx, "bot_ks_tripped", False)),
               "reserved_symbols": sorted(ctx.reserved_symbols),
               "reserved_sides": {s: sorted(v) for s, v in sorted(ctx.reserved_sides.items())},

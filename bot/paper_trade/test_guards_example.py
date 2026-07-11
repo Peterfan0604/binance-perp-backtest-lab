@@ -43,6 +43,8 @@ chk("E8b kline_source 預設 rest(切 ws 前須跑 parity)", cfg["kline_source"]
 
 chk("E9 bot_daily_loss_limit_usdt 留 0(停用,強迫使用者自己填)",
     cfg["bot_daily_loss_limit_usdt"], 0.0)
+chk("E9b bot_daily_loss_limit_pct 留 0(DD-17 % 版同理)",
+    cfg["bot_daily_loss_limit_pct"], 0.0)
 
 _missing, _mwarns = G.load_guards(os.path.join(HERE, "__no_such_guards__.json"))
 chk("E10 缺檔→全部 OFF", [k for k, v in _missing.items() if v is True],
