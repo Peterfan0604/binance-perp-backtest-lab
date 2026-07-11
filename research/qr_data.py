@@ -187,13 +187,30 @@ def fetch_klines(symbol, interval, days, cache_dir):
             old = pd.read_csv(path)
             fresh_ms = max(step * 3, int(CONFIG.get("cache_fresh_hours", 12) * 3_600_000))
             if len(old) >= 2 and (now - int(old["open_time"].iloc[-1])) < fresh_ms:
-                return old
+                return old[old["close_time"] <= now].reset_index(drop=True)
         except Exception:
             old = None
     cold_start = now - days * 86_400_000
     start = _gap_fetch_start(old, cold_start, "open_time", step_ms=step, min_rows=2)
-    rows, cur = [], start
     url = f"{BINANCE_FAPI}/fapi/v1/klines"
+    rows = _fetch_kl_rows(url, symbol, interval, start, now, step)
+    incremental = start != cold_start
+    if incremental and old is not None and rows:
+        restated = _detect_restatement(old, _rows_to_kl_df(rows))
+        if restated:
+            print(f"  [RESTATED] {symbol} {interval} {restated} → 舊快取不可信,全量重抓+記 provenance")
+            _log_restatement(cache_dir, symbol, interval, restated, now)
+            rows = _fetch_kl_rows(url, symbol, interval, cold_start, now, step)
+            incremental = False
+    df = _merge_kl_window(old if incremental else None, rows, now, days)
+    if df is None or not len(df):
+        raise RuntimeError(f"{symbol} {interval} 抓不到 K 線")
+    _atomic_to_csv(df, path)
+    return df
+
+
+def _fetch_kl_rows(url, symbol, interval, start, now, step):
+    rows, cur = [], start
     while cur < now:
         d = _get(url, {"symbol": symbol, "interval": interval, "startTime": cur, "limit": 1500})
         if not d:
@@ -203,26 +220,36 @@ def fetch_klines(symbol, interval, days, cache_dir):
         if len(d) < 1500:
             break
         time.sleep(0.12)
-    incremental = start != cold_start
-    if incremental and old is not None and rows:
-        try:
-            new_df = _rows_to_kl_df(rows)
-            overlap = old.merge(new_df, on="open_time", suffixes=("_old", "_new"))
-            if len(overlap):
-                for col in ("open", "high", "low", "close"):
-                    old_v = overlap[f"{col}_old"].astype(float).values
-                    new_v = overlap[f"{col}_new"].astype(float).values
-                    diffs = np.where(np.abs(old_v - new_v) > 1e-8)[0]
-                    if len(diffs):
-                        print(f"  [RESTATED] {symbol} {interval} {col}: {len(diffs)} 根 bar 重述"
-                              f"(舊 vs 新不同;可能=合約調整/split/交易所修正)")
-        except Exception:
-            pass
-    df = _merge_kl_window(old if incremental else None, rows, now, days)
-    if df is None or not len(df):
-        raise RuntimeError(f"{symbol} {interval} 抓不到 K 線")
-    _atomic_to_csv(df, path)
-    return df
+    return rows
+
+
+def _detect_restatement(old_df, new_df):
+    out = {}
+    try:
+        overlap = old_df.merge(new_df, on="open_time", suffixes=("_old", "_new"))
+        if not len(overlap):
+            return out
+        for col in ("open", "high", "low", "close"):
+            old_v = overlap[f"{col}_old"].astype(float).values
+            new_v = overlap[f"{col}_new"].astype(float).values
+            n = int((np.abs(old_v - new_v) > 1e-8).sum())
+            if n:
+                out[col] = n
+    except Exception:
+        return {}
+    return out
+
+
+def _log_restatement(cache_dir, symbol, interval, restated, now):
+    try:
+        p = os.path.join(cache_dir, "restatements.csv")
+        row = pd.DataFrame([{"ts_ms": now, "symbol": symbol, "interval": interval,
+                             "cols": ";".join(f"{k}={v}" for k, v in sorted(restated.items()))}])
+        if os.path.exists(p):
+            row = pd.concat([pd.read_csv(p), row], ignore_index=True)
+        _atomic_to_csv(row, p)
+    except Exception as e:
+        print(f"  [RESTATED] provenance 落盤失敗({type(e).__name__})——偵測結果僅存於 console")
 
 
 _FUND_COLS = ["fundingTime", "fundingRate"]
@@ -281,7 +308,7 @@ def fetch_funding(symbol, days, cache_dir, getter=None, fresh_hours=None):
     incremental = start != cold_start
     f = _merge_fund_window(old if incremental else None, rows, now, days)
     if f is None or not len(f):
-        return np.array([], dtype="int64"), np.array([], dtype=float)
+        raise RuntimeError(f"{symbol} 資金費抓取結果為空(fail-loud;空=不可信)")
     _atomic_to_csv(f[_FUND_COLS], path)
     return f["fundingTime"].values, f["fundingRate"].values
 

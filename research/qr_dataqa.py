@@ -62,7 +62,7 @@ def check_klines(df, interval, now_ms=None):
         _ret = np.abs(np.diff(_cc) / np.maximum(_cc[:-1], 1e-12))
         _rng = (h.values.astype(float) - l.values.astype(float))[1:]
         from qr_data import atr as _atr_fn
-        _a14 = _atr_fn(df, 14).values[1:]
+        _a14 = _atr_fn(df, 14).shift(1).values[1:]
         _mad = pd.Series(_ret).rolling(60, min_periods=30).median().values
         _bad_ret = np.where((_mad > 0) & (_ret > 20 * _mad))[0]
         _bad_rng = np.where((_a14 > 0) & np.isfinite(_a14) & (_rng > 10 * _a14))[0]

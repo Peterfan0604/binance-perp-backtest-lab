@@ -97,8 +97,9 @@ def evaluate(df, fn, params, atr_arr, cfg, fund_lookup, exitp=None, return_rets=
 
 
 HARD_REJECT = {"FULL_SAMPLE_FIT", "INSUFFICIENT_OOS_TRADES", "NEGATIVE_OOS_TOTAL"}
-def _n_univ():
-    return max(1, len(CONFIG.get("symbols", [])) * len(CONFIG.get("intervals", [])))
+def _n_univ(cfg=None):
+    c = cfg if cfg is not None else CONFIG
+    return max(1, len(c.get("symbols", [])) * len(c.get("intervals", [])))
 N_UNIV = _n_univ()
 
 
@@ -159,7 +160,8 @@ def walkforward(df, name, spec, cfg, fund_lookup):
     n_trials = len(combos) * len(exit_cands)
     t_thr = math.sqrt(2 * math.log(n_trials)) if n_trials > 1 else 0.0
     mt_pass = bool(oos["tstat"] > t_thr)
-    t_thr_univ = math.sqrt(2 * math.log(n_trials * N_UNIV)) if n_trials * N_UNIV > 1 else 0.0
+    _nu = _n_univ(cfg)
+    t_thr_univ = math.sqrt(2 * math.log(n_trials * _nu)) if n_trials * _nu > 1 else 0.0
     mt_pass_universe = bool(oos["tstat"] > t_thr_univ)
     validation_status = "INVALID" if full_sample_fit else "VALID"
     reasons = []
@@ -229,11 +231,14 @@ def print_block(title, rows, min_oos):
 def _jsonable(r):
     def clean(m):
         return {k: (None if (isinstance(v, float) and not math.isfinite(v)) else v) for k, v in m.items()}
+    invalid = r.get("validation_status") == "INVALID"
     return dict(symbol=r["symbol"], interval=r["interval"], strategy=r["strategy"],
                 family=r["family"], params=r["params"], exit=r.get("exit", {}), robust=r["robust"],
                 validation_status=r.get("validation_status"), rejection_reasons=r.get("rejection_reasons", []),
                 pick_plateau=r.get("pick_plateau"),
-                note=r["note"], train=clean(r["train"]), oos=clean(r["oos"]))
+                note=r["note"], train=clean(r["train"]),
+                oos=(None if invalid else clean(r["oos"])),
+                insample_=(clean(r["oos"]) if invalid else None))
 
 
 def _pause_between_phases(cfg):

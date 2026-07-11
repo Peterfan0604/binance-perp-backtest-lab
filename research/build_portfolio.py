@@ -131,10 +131,13 @@ def _infer_side(fn, df, params):
 
 def live(cfg):
     os.makedirs(cfg["out_dir"], exist_ok=True)
+    from qr_engine import _load_slippage_table
+    slip_table = _load_slippage_table(cfg)
     candidates, series_map = [], {}
     for symbol in cfg["symbols"]:
         for interval in cfg["intervals"]:
             print(f"\n###### {symbol} {interval} ######")
+            cfg_sym = dict(cfg, slippage=slip_table[symbol]) if symbol in slip_table else cfg
             try:
                 kl = fetch_klines(symbol, interval, cfg["lookback_days"], cfg["cache_dir"])
             except Exception as e:
@@ -146,7 +149,7 @@ def live(cfg):
             fund_lookup = make_fund_lookup(ft, fr) if cfg["use_funding"] else None
             for name, spec in STRATEGIES.items():
                 try:
-                    res = walkforward(df, name, spec, cfg, fund_lookup)
+                    res = walkforward(df, name, spec, cfg_sym, fund_lookup)
                 except Exception as e:
                     print(f"    {name} 失敗:{e}"); continue
                 if not res:
@@ -154,7 +157,7 @@ def live(cfg):
                 o = res["oos"]
                 if (o["n"] >= cfg["min_trades_oos"] and o["ev"] > 0 and o["tstat"] >= MIN_TSTAT
                         and o.get("ci_excludes_zero", False)):
-                    recs = strategy_trades(df, spec["fn"], res["params"], cfg, fund_lookup)
+                    recs = strategy_trades(df, spec["fn"], res["params"], cfg_sym, fund_lookup)
                     ser = daily_pnl(recs)
                     if ser.empty:
                         continue

@@ -36,7 +36,9 @@ def analyze(sp):
     rm = run_lane(sp, "maker")
     ev_t, tot_t, n_t = _ev(rt)
     ev_m, tot_m, n_m = _ev(rm)
-    fill = (n_m / n_t) if n_t else float("nan")
+    if n_t == 0:
+        return dict(id=sp["id"], status="no_signals(close_only?)")
+    fill = n_m / n_t
     flags = []
     if ev_t > 0 and ev_m <= 0:
         flags.append("FRAGILE")

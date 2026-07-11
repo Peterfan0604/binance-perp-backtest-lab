@@ -1257,33 +1257,42 @@ def test_assert_spec_keys_whitelist():
     assert champ_keys <= C.SPEC_KEYS_WHITELIST
 
 
-def test_supertrend_window_parity():
-    np.random.seed(42)
-    n_full = 2000
-    prices = np.concatenate([
-        100 - np.cumsum(np.random.uniform(0, 0.3, n_full // 2)),
-        np.cumsum(np.random.uniform(0, 0.3, n_full // 2)),
-    ]) + 50
-    t0 = 1_700_000_000_000
-    step = 3_600_000
-    rows = []
-    for i in range(n_full):
-        p = float(prices[i])
-        ot = t0 + i * step
-        rows.append([ot, p, p + 0.5, max(p - 0.5, 0.01), p, 100.0, ot + step - 1])
-    df_full = pd.DataFrame(rows, columns=["open_time", "open", "high", "low", "close", "volume", "close_time"])
+def _st_df(prices):
+    t0, step = 1_700_000_000_000, 3_600_000
+    rows = [[t0 + i * step, float(p), float(p) + 0.5, max(float(p) - 0.5, 0.01),
+             float(p), 100.0, t0 + i * step + step - 1] for i, p in enumerate(prices)]
+    df = pd.DataFrame(rows, columns=["open_time", "open", "high", "low", "close", "volume", "close_time"])
     for c in ("open", "high", "low", "close", "volume"):
-        df_full[c] = df_full[c].astype(float)
-    df_full["open_time"] = df_full["open_time"].astype("int64")
-    df_full["close_time"] = df_full["close_time"].astype("int64")
-    spec = {"strategy": "supertrend", "family": "trend", "side": "both",
-            "params": {"st_n": 10, "st_mult": 3.0}, "atr_mult": 2.0, "rr": 2.0}
-    d_full, _, _ = C.signal_latest(spec, df_full)
-    df_tail = df_full.iloc[-400:].reset_index(drop=True)
-    d_tail, _, _ = C.signal_latest(spec, df_tail)
-    assert d_full == d_tail, (
-        f"supertrend 視窗 parity 失敗:全史 dir={d_full}, 尾 400 根 dir={d_tail} — "
-        f"live 可能與研究端訊號分歧(DD-13)")
+        df[c] = df[c].astype(float)
+    df["open_time"] = df["open_time"].astype("int64")
+    df["close_time"] = df["close_time"].astype("int64")
+    return df
+
+
+def test_supertrend_window_parity():
+    from qr_data import supertrend_dir
+    N, MULT = 10, 3.0
+    SPEC = {"strategy": "supertrend", "family": "trend", "side": "both",
+            "params": {"st_n": N, "st_mult": MULT}, "atr_mult": 2.0, "rr": 2.0}
+    down = 800 - np.arange(1750) * 0.3
+    up = down[-1] + np.arange(1, 251) * 0.5
+    df_a = _st_df(np.concatenate([down, up]))
+    tail_a = df_a.iloc[-400:].reset_index(drop=True)
+    d_full_a = supertrend_dir(df_a, N, MULT).values
+    d_tail_a = supertrend_dir(tail_a, N, MULT).values
+    assert d_full_a[-1] == d_tail_a[-1] == 1, (
+        f"收斂案失敗:全史末根 dirn={d_full_a[-1]}, 尾 400 根={d_tail_a[-1]}(預期同為 +1)")
+    assert C.signal_latest(SPEC, df_a)[0] == C.signal_latest(SPEC, tail_a)[0], "收斂案 signal_latest 分歧"
+    down_b = 800 - np.arange(1550) * 0.3
+    flat_b = np.full(450, down_b[-1])
+    df_b = _st_df(np.concatenate([down_b, flat_b]))
+    tail_b = df_b.iloc[-400:].reset_index(drop=True)
+    d_full_b = supertrend_dir(df_b, N, MULT).values
+    d_tail_b = supertrend_dir(tail_b, N, MULT).values
+    assert d_full_b[-1] == -1 and d_tail_b[-1] == 1, (
+        f"失敗注入未生效(全史={d_full_b[-1]}, 尾窗={d_tail_b[-1]};預期 -1 vs +1)——"
+        f"若此斷言紅,代表視窗語意已改變,請重審 DD-13 殘餘風險敘述")
+    assert C.signal_latest(SPEC, df_b)[0] == C.signal_latest(SPEC, tail_b)[0] == 0
 
 
 def _run():

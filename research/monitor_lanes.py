@@ -31,7 +31,17 @@ except Exception:
 
 CFG = dict(D.CONFIG); CFG.update(taker_fee=0.0005, slippage=0.0002, use_funding=True, max_hold_bars=48, train_frac=0.6)
 CACHE = D.CONFIG.get("cache_dir", "data_cache")
-N_UNIV = 11 * 5
+try:
+    import qr_engine as _QE
+    _SLIP = _QE._load_slippage_table(CFG)
+except Exception:
+    _SLIP = {}
+
+
+def lane_cfg(sp):
+    s = _SLIP.get(sp.get("symbol"))
+    return dict(CFG, slippage=s) if s else CFG
+N_UNIV = max(1, len(D.CONFIG.get("symbols", [])) * len(D.CONFIG.get("intervals", [])))
 PRIM = {"rsi2": "rsi_buy", "donchian": "dc_n", "funding_trend": "fund_thr", "roc_mom": "roc_thr",
         "ema_cross": "slow", "bbands": "bb_k", "supertrend": "st_mult", "squeeze": "sq_look",
         "wick_rsi": "rsi_max", "funding_fade": "fund_thr"}
@@ -87,7 +97,7 @@ def backtest_lane(df, sp, fl):
     atr = D.atr(df, 14).values
     ep = dict(atr_mult=float(sp["atr_mult"]), rr=float(sp["rr"]), exit_mode=sp["exit_mode"],
               be_trigger=float(sp["be_trigger"]), trail_k=float(sp["trail_k"]))
-    return C.backtest(df, ls, ss, atr, ep, CFG, fl, with_times=True)
+    return C.backtest(df, ls, ss, atr, ep, lane_cfg(sp), fl, with_times=True)
 
 def null_dist_for_lane(df, sp, fl, k=N_NULL, lane_index=0):
     fn = S.STRATEGIES[sp["strategy"]]["fn"]
@@ -101,9 +111,10 @@ def null_dist_for_lane(df, sp, fl, k=N_NULL, lane_index=0):
     n = len(df)
     rng = np.random.default_rng([NULL_SEED, int(lane_index)])
     totals = np.empty(int(k)); evs = np.empty(int(k))
+    cfgL = lane_cfg(sp)
     for j in range(int(k)):
         off = int(rng.integers(1, n)) if n > 1 else 0
-        nets = C.backtest(df, np.roll(ls, off), np.roll(ss, off), atr, ep, CFG, fl)
+        nets = C.backtest(df, np.roll(ls, off), np.roll(ss, off), atr, ep, cfgL, fl)
         if nets:
             arr = np.asarray(nets, float); totals[j] = arr.sum(); evs[j] = arr.mean()
         else:
@@ -182,6 +193,7 @@ def main():
         if df is None:
             print(f"{sp['id']:27s}  [cache missing/corrupt — skipped]"); alerts.append(f"DATA: {sp['id']} cache unavailable/corrupt — re-fetch & re-run")
             rep.append(dict(id=sp['id'], status="data_unavailable")); continue
+        cfgL = lane_cfg(sp)
         recs = backtest_lane(df, sp, fl); recs_g = backtest_lane(df, sp, None)
         nets = [r["net"] for r in recs]; nets_g = [r["net"] for r in recs_g]; sides = [r["side"] for r in recs]; m = metrics(nets)
         tmax = df["open_time"].iloc[-1]; t90 = tmax - 90 * 86400000
@@ -194,10 +206,10 @@ def main():
         t = sp["oos"]["tstat"]; tuniv = math.sqrt(2 * math.log(grid_n(sp["strategy"]) * N_UNIV))
         verdict = "PASS" if t > tuniv else "n.s."
         boot = _QS.bootstrap_ci(nets) if _QS is not None else None
-        decomp = _QS.pnl_decomposition(nets, nets_g, C.trade_cost(CFG)) if _QS is not None else None
+        decomp = _QS.pnl_decomposition(nets, nets_g, C.trade_cost(cfgL)) if _QS is not None else None
         bh = _QS.buy_hold_return(df["close"].values) if _QS is not None else None
-        cstress = _QS.cost_stress(nets, C.trade_cost(CFG)) if _QS is not None else None
-        be = _QS.breakeven_cost_mult(nets, C.trade_cost(CFG)) if _QS is not None else None
+        cstress = _QS.cost_stress(nets, C.trade_cost(cfgL)) if _QS is not None else None
+        be = _QS.breakeven_cost_mult(nets, C.trade_cost(cfgL)) if _QS is not None else None
         lss = _QS.long_short_split(nets, sides) if _QS is not None else None
         sess = _QS.session_split(nets, [r["entry_time"] for r in recs]) if _QS is not None else None
         annp = _QS.annualized_performance(nets, [r["exit_time"] for r in recs]) if _QS is not None else None
@@ -205,7 +217,7 @@ def main():
         if _QS is not None and hasattr(_QS, "trade_ledger"):
             ledg = _QS.trade_ledger(recs, recs_g, df["open"].values, df["high"].values, df["low"].values,
                                     df["close"].values, df["open_time"].values, df["close_time"].values,
-                                    C.trade_cost(CFG), CFG.get("fill_model", "taker"))
+                                    C.trade_cost(cfgL), CFG.get("fill_model", "taker"))
             ledg_sum = _QS.ledger_summary(ledg)
             _write_ledger_csv(base, sp["id"], ledg)
         bb = None
@@ -249,7 +261,7 @@ def main():
         if bb is not None and bb["n"] >= 5 and bb["strat_total"] > 0 and bb["alpha_total"] <= 0:
             alerts.append(f"BETA-DEPENDENT: {sp['id']} net +{bb['strat_total']*100:.1f}% but side-matched BTC-beta explains all of it (beta {bb['beta']:.2f}, residual alpha {bb['alpha_total']*100:+.1f}% <=0, r2 {bb['r2']:.2f}) — no idiosyncratic edge vs holding BTC in the same direction over the same windows")
         if (ledg_sum is not None and ledg_sum["n"] >= 10 and m["total"] > 0 and ledg_sum["capture"] is not None
-                and ledg_sum["capture"] < 0.15 and ledg_sum["mean_mfe"] > 3 * C.trade_cost(CFG)):
+                and ledg_sum["capture"] < 0.15 and ledg_sum["mean_mfe"] > 3 * C.trade_cost(cfgL)):
             alerts.append(f"MFE-GIVEBACK: {sp['id']} captures only {ledg_sum['capture']*100:.0f}% of mean favorable excursion (MFE {ledg_sum['mean_mfe']*100:+.2f}%/trade vs realized gross {ledg_sum['mean_gross']*100:+.2f}%, giveback {ledg_sum['giveback']*100:.2f}%/trade) — exits leave most of the favorable move on the table; exit-rule study candidate (G1, not auto-changed)")
         print(f"{sp['id']:27s}{m['n']:5d}{m['wr']*100:6.1f}{m['ev']*100:8.3f}{m['total']*100:7.1f}{m['maxdd']*100:6.1f}{m['sharpe']:6.2f}{rec90['ev']*100:9.3f}{fund_pnl*100:9.2f}{turn:7.1f}{lev:6.1f}{t:5.2f}{tuniv:6.2f} {verdict:>9}")
         rep.append(dict(id=sp['id'], full=m, recent90=rec90, fund_pnl_pct=fund_pnl*100, turnover_per1000=turn,
@@ -277,7 +289,7 @@ def main():
             if sp["side"] == "long": ss = ss & False
             elif sp["side"] == "short": ls = ls & False
             ep = dict(atr_mult=float(sp["atr_mult"]), rr=float(sp["rr"]), exit_mode=sp["exit_mode"], be_trigger=float(sp["be_trigger"]), trail_k=float(sp["trail_k"]))
-            mm = metrics(C.backtest(df, ls, ss, atr, ep, CFG, fl))
+            mm = metrics(C.backtest(df, ls, ss, atr, ep, lane_cfg(sp), fl))
             cells.append(f"{key}={val}{'*' if val==sp['params'].get(key) else ''}:{mm['ev']*100:+.3f}%")
         print(f"  {sp['id']:27s} " + "  ".join(cells))
     print("\n### Bootstrap 95% CI(每筆EV)/ PnL 來源分解(方向·資金費·費用,佔名目)/ Buy&Hold 基準")
@@ -382,7 +394,7 @@ def main():
     print("\n### ALERTS (alert-only; action is the user's / live risk layer's, per red lines):")
     for a in alerts: print("  - " + a)
     outp = os.path.join(base, "research_out", "lane_monitor_latest.json")
-    _atomic_write_json(outp, dict(generated_utc=pd.Timestamp.utcnow().isoformat(), cost_model=dict(taker=0.0005, slippage=0.0002, funding=True),
+    _atomic_write_json(outp, dict(generated_utc=pd.Timestamp.utcnow().isoformat(), cost_model=dict(taker=0.0005, slippage=0.0002, funding=True, per_symbol_slippage={k: v for k, v in sorted(_SLIP.items())}),
                    aggregate_heat_pct=agg_risk*100, lanes=rep, alerts=alerts))
     print(f"\nWrote {outp}")
 
