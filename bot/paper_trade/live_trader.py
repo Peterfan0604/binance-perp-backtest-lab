@@ -951,7 +951,7 @@ def _setup_leverage(bx, specs, mode, emit):
     lev_map = {}
     if mode != "real":
         return lev_map
-    for sym in {s["symbol"] for s in specs}:
+    for sym in sorted({s["symbol"] for s in specs}):
         use, src = LEVERAGE, "FALLBACK — bracket fetch failed!"
         try:
             use = bx.max_leverage(sym); src = "exchange max"

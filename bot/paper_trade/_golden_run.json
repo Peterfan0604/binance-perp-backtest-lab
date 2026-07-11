@@ -1315,6 +1315,150 @@
    "stats": {}
   }
  },
+ "p18_funding_lane_fresh": {
+  "bx_calls": [],
+  "events": [
+   {
+    "guards_enabled": [],
+    "live_trader_md5": "<volatile>",
+    "pid": "<volatile>",
+    "portfolio_md5": "<volatile>",
+    "portfolio_path": "<volatile>",
+    "qr_core_md5": "<volatile>",
+    "started_utc": "<volatile>",
+    "ts": "2026-07-09T12:00:00+00:00",
+    "type": "fingerprint"
+   },
+   {
+    "dir": 1,
+    "entry": 100.0,
+    "intended_entry": 100.0,
+    "lane": "A",
+    "notional": 4000.0,
+    "qty": 40.0,
+    "risk_pct": 1.0,
+    "sl": 97.5,
+    "symbol": "MUUSDT",
+    "tp": 103.75,
+    "ts": "2026-07-09T12:00:00+00:00",
+    "type": "open"
+   }
+  ],
+  "heartbeat": {
+   "bot_day_limit_usdt": null,
+   "bot_day_pnl_usdt": null,
+   "bot_kill_switch_tripped": false,
+   "day_pnl_pct": null,
+   "day_start_equity": null,
+   "equity": 10000.0,
+   "fingerprint": {
+    "guards_enabled": [],
+    "live_trader_md5": "<volatile>",
+    "pid": "<volatile>",
+    "portfolio_md5": "<volatile>",
+    "portfolio_path": "<volatile>",
+    "qr_core_md5": "<volatile>",
+    "started_utc": "<volatile>"
+   },
+   "kill_switch_tripped": false,
+   "lanes": {
+    "A": {
+     "atr_ok": true,
+     "bar": 1783359099999,
+     "close": 100.0,
+     "in_pos": false,
+     "signal": "LONG"
+    }
+   },
+   "mode": "paper",
+   "open": [
+    "A"
+   ],
+   "reserved_sides": {},
+   "reserved_symbols": [],
+   "scoreboard": {},
+   "ts": "2026-07-09T12:00:00+00:00"
+  },
+  "state": {
+   "equity": 10000.0,
+   "pos": {
+    "A": {
+     "atr": 1.0,
+     "be_trigger": 0.0,
+     "dir": 1,
+     "entry": 100.0,
+     "entry_bar": 1783359099999,
+     "exit_mode": "fixed",
+     "ext": 100.0,
+     "notional": 4000.0,
+     "ps": "LONG",
+     "qty": 40.0,
+     "sl": 97.5,
+     "symbol": "MUUSDT",
+     "tp": 103.75,
+     "trail_k": 0.0
+    },
+    "A_lastbar": 1783359099999
+   },
+   "start_equity": 10000.0,
+   "stats": {}
+  }
+ },
+ "p19_funding_stale_blocks": {
+  "bx_calls": [],
+  "events": [
+   {
+    "guards_enabled": [],
+    "live_trader_md5": "<volatile>",
+    "pid": "<volatile>",
+    "portfolio_md5": "<volatile>",
+    "portfolio_path": "<volatile>",
+    "qr_core_md5": "<volatile>",
+    "started_utc": "<volatile>",
+    "ts": "2026-07-09T12:00:00+00:00",
+    "type": "fingerprint"
+   }
+  ],
+  "heartbeat": {
+   "bot_day_limit_usdt": null,
+   "bot_day_pnl_usdt": null,
+   "bot_kill_switch_tripped": false,
+   "day_pnl_pct": null,
+   "day_start_equity": null,
+   "equity": 10000.0,
+   "fingerprint": {
+    "guards_enabled": [],
+    "live_trader_md5": "<volatile>",
+    "pid": "<volatile>",
+    "portfolio_md5": "<volatile>",
+    "portfolio_path": "<volatile>",
+    "qr_core_md5": "<volatile>",
+    "started_utc": "<volatile>"
+   },
+   "kill_switch_tripped": false,
+   "lanes": {
+    "A": {
+     "atr_ok": true,
+     "bar": 1783359099999,
+     "close": 100.0,
+     "in_pos": false,
+     "signal": "funding_unavailable"
+    }
+   },
+   "mode": "paper",
+   "open": [],
+   "reserved_sides": {},
+   "reserved_symbols": [],
+   "scoreboard": {},
+   "ts": "2026-07-09T12:00:00+00:00"
+  },
+  "state": {
+   "equity": 10000.0,
+   "pos": {},
+   "start_equity": 10000.0,
+   "stats": {}
+  }
+ },
  "r01_bootstrap_clean": {
   "bx_calls": [
    [
@@ -3773,6 +3917,167 @@
    "equity": 1000.0,
    "pos": {
     "A_lastbar": 1783359099999
+   },
+   "start_equity": 1000.0,
+   "stats": {}
+  }
+ },
+ "r23_bot_ks_pct_trip": {
+  "bx_calls": [
+   [
+    "account_equity"
+   ],
+   [
+    "max_leverage",
+    "BTCUSDT"
+   ],
+   [
+    "set_leverage",
+    "BTCUSDT",
+    50
+   ],
+   [
+    "max_leverage",
+    "MUUSDT"
+   ],
+   [
+    "set_leverage",
+    "MUUSDT",
+    50
+   ],
+   [
+    "mark_prices"
+   ],
+   [
+    "account_equity"
+   ],
+   [
+    "position",
+    "MUUSDT",
+    "LONG"
+   ],
+   [
+    "usdt_balance"
+   ]
+  ],
+  "events": [
+   {
+    "flags": [
+     "bot_daily_loss_limit_pct=1.0%"
+    ],
+    "ts": "2026-07-09T12:00:00+00:00",
+    "type": "guards_enabled"
+   },
+   {
+    "guards_enabled": [
+     "bot_daily_loss_limit_pct=1.0%"
+    ],
+    "live_trader_md5": "<volatile>",
+    "pid": "<volatile>",
+    "portfolio_md5": "<volatile>",
+    "portfolio_path": "<volatile>",
+    "qr_core_md5": "<volatile>",
+    "started_utc": "<volatile>",
+    "ts": "2026-07-09T12:00:00+00:00",
+    "type": "fingerprint"
+   },
+   {
+    "day": "2026-07-09",
+    "equity_open": 1000.0,
+    "src": "api",
+    "ts": "2026-07-09T12:00:00+00:00",
+    "type": "bot_day_equity_backfill"
+   },
+   {
+    "bot_day_pnl_usdt": -10.0,
+    "day": "2026-07-09",
+    "equity_open": 1000.0,
+    "limit_source": "pct",
+    "limit_usdt": 10.0,
+    "realized": -10.0,
+    "ts": "2026-07-09T12:00:00+00:00",
+    "type": "bot_kill_switch",
+    "unrealized": 0.0
+   },
+   {
+    "bot_day_pnl_usdt": -10.0,
+    "lane": "B",
+    "reason": "bot_daily_loss",
+    "ts": "2026-07-09T12:00:00+00:00",
+    "type": "blocked"
+   }
+  ],
+  "heartbeat": {
+   "bot_day_limit_usdt": 10.0,
+   "bot_day_pnl_usdt": -10.0,
+   "bot_kill_switch_tripped": true,
+   "day_pnl_pct": null,
+   "day_start_equity": null,
+   "equity": 1000.0,
+   "fingerprint": {
+    "guards_enabled": [
+     "bot_daily_loss_limit_pct=1.0%"
+    ],
+    "live_trader_md5": "<volatile>",
+    "pid": "<volatile>",
+    "portfolio_md5": "<volatile>",
+    "portfolio_path": "<volatile>",
+    "qr_core_md5": "<volatile>",
+    "started_utc": "<volatile>"
+   },
+   "kill_switch_tripped": false,
+   "lanes": {
+    "A": {
+     "atr_ok": true,
+     "bar": 1783359099999,
+     "close": 100.0,
+     "in_pos": true,
+     "signal": "flat"
+    },
+    "B": {
+     "atr_ok": true,
+     "bar": 1783359099999,
+     "close": 100.0,
+     "in_pos": false,
+     "signal": "LONG"
+    }
+   },
+   "mode": "real",
+   "open": [
+    "A"
+   ],
+   "reserved_sides": {},
+   "reserved_symbols": [],
+   "scoreboard": {},
+   "ts": "2026-07-09T12:00:00+00:00"
+  },
+  "state": {
+   "bot_day": {
+    "equity_open": 1000.0,
+    "equity_open_src": "api",
+    "key": "2026-07-09",
+    "realized": -10.0,
+    "unreal_open": 0.0
+   },
+   "equity": 1000.0,
+   "pos": {
+    "A": {
+     "atr": 1.0,
+     "be_trigger": 0.0,
+     "dir": 1,
+     "entry": 100.0,
+     "entry_bar": 1783359099999,
+     "exit_mode": "fixed",
+     "ext": 100.0,
+     "notional": 4000.0,
+     "ps": "LONG",
+     "qty": 40.0,
+     "sl": 97.5,
+     "symbol": "MUUSDT",
+     "tp": 103.75,
+     "trail_k": 0.0
+    },
+    "B_lastbar": 1783359099999
    },
    "start_equity": 1000.0,
    "stats": {}

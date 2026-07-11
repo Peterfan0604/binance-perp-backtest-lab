@@ -243,13 +243,19 @@ class FakeUS:
 
 def drive(mode="paper", guards=None, specs=None, seed_state=None, signals=None,
           klines=None, bx=None, now=THU, ticks=1, hints=None,
-          us_events=None, wsk_cls=None):
+          us_events=None, wsk_cls=None, funding_age_h=1.0):
     tmp = tempfile.mkdtemp(prefix="ltgold_")
     cfg = dict(G.DEFAULTS)
     cfg.update(guards or {})
     specs = specs or [spec("A")]
     signals = signals or {}
     sig_n = {}
+    _fund_tail = FIXED_MS - int(float(funding_age_h) * 3_600_000)
+    _fund_ft = [_fund_tail - i * 8 * 3_600_000 for i in range(12)][::-1]
+    _fund_fr = [0.0001] * 12
+
+    def fake_fetch_funding(sym, days, cache_dir, **kw):
+        return _fund_ft, _fund_fr
 
     def fake_signal_for(sp, df):
         sid = sp["id"]
@@ -271,13 +277,15 @@ def drive(mode="paper", guards=None, specs=None, seed_state=None, signals=None,
         load_guards=lt.pt_guards.load_guards, day_key=lt.pt_guards.day_key,
         lane_close_hint=lt.pt_userstream.lane_close_hint,
         UserStream=lt.pt_userstream.UserStream, WSKlineManager=lt.pt_wsklines.WSKlineManager,
-        paper_funding_sum=lt.paper_funding_sum,
+        paper_funding_sum=lt.paper_funding_sum, fetch_funding=lt.fetch_funding,
     )
     try:
         lt.LOG_DIR = tmp
         lt.symbol_filters = lambda: dict(FILT)
         lt.fetch_klines = klines or mk_klines()
         lt.paper_funding_sum = lambda sym, a, b: 0.0
+        lt.fetch_funding = fake_fetch_funding
+        lt._funding_fail_cnt.clear()
         lt.signal_for = fake_signal_for
         lt.discord_push = lambda w, c: None
         lt.time = types.SimpleNamespace(time=clock.time, monotonic=clock.monotonic, sleep=clock.sleep)
@@ -324,6 +332,8 @@ def drive(mode="paper", guards=None, specs=None, seed_state=None, signals=None,
         lt.pt_userstream.UserStream = orig["UserStream"]
         lt.pt_wsklines.WSKlineManager = orig["WSKlineManager"]
         lt.paper_funding_sum = orig["paper_funding_sum"]
+        lt.fetch_funding = orig["fetch_funding"]
+        lt._funding_fail_cnt.clear()
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -423,6 +433,12 @@ SCENARIOS = {
                     "pos": {"A": held_pos(tp=200.0, exit_mode="trail_tp", be=0.0, tk=2.0, ext=100.0,
                                           entry_bar=LAST_BAR - BAR_MS)},
                     "stats": {}}),
+    "p18_funding_lane_fresh": lambda: drive(
+        guards=RISK_OFF, specs=[dict(spec("A"), funding_veto_thr=0.0005)],
+        signals=LONG_SIG, funding_age_h=1.0),
+    "p19_funding_stale_blocks": lambda: drive(
+        guards=RISK_OFF, specs=[dict(spec("A"), funding_veto_thr=0.0005)],
+        signals=LONG_SIG, funding_age_h=20.0),
 
     "r01_bootstrap_clean": lambda: drive(
         mode="real", guards=dict(RISK_OFF, startup_reconcile=True, clock_check=True),
@@ -529,6 +545,16 @@ SCENARIOS = {
         seed_state={"start_equity": 1000.0, "equity": 900.0, "pos": {}, "stats": {},
                     "day_key": THU.strftime("%Y-%m-%d"), "day_start_equity": 1000.0},
         bx=FakeBx(equity=900.0, balance=900.0)),
+    "r23_bot_ks_pct_trip": lambda: drive(
+        mode="real", guards=dict(RISK_OFF, bot_daily_loss_limit_pct=1.0),
+        specs=[spec("A"), spec("B", sym="BTCUSDT")],
+        signals={"B": [(1, 1.0, LAST_BAR)]},
+        seed_state={"start_equity": 1000.0, "equity": 1000.0,
+                    "pos": {"A": held_pos()}, "stats": {},
+                    "bot_day": {"key": THU.strftime("%Y-%m-%d"), "realized": -10.0,
+                                "unreal_open": 0.0}},
+        bx=FakeBx(equity=1000.0, balance=10000.0, pos_amt={("MUUSDT", "LONG"): 40.0},
+                  marks={"MUUSDT": 100.0, "BTCUSDT": 60000.0})),
 }
 
 
