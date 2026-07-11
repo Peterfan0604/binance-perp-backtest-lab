@@ -1411,7 +1411,8 @@ def _settle_close(ctx, sid, sym, pos, pos_ps, exit_px, reason):
         st["equity"] = st.get("equity", st["start_equity"]) + pnl
     _close_notify(emit, webhook, st, sid, sym, pos, reason, pnl, fund_usdt, pnl_actual,
                   pending=(mode == "real" and not pnl_actual),
-                  masked=guards.get("mask_equity_push", False))
+                  masked=guards.get("mask_equity_push", False),
+                  notional=pos.get("notional", 0.0))
     s = st.setdefault("stats", {}).setdefault(sid, {"closed": 0, "wins": 0, "losses": 0, "realized": 0.0, "funding": 0.0})
     s["closed"] += 1
     s["wins" if pnl > 0 else "losses"] += 1
@@ -1710,12 +1711,13 @@ def run(specs, mode, webhook, key, secret, interval_s=60, portfolio_path=None):
         time.sleep(interval_s)
 
 
-def _close_notify(emit, webhook, st, sid, sym, pos, reason, pnl, fund=0.0, actual=False, pending=False, masked=False):
+def _close_notify(emit, webhook, st, sid, sym, pos, reason, pnl, fund=0.0, actual=False, pending=False, masked=False, notional=0.0):
     roi = (st["equity"] / st["start_equity"] - 1.0) * 100 if st.get("start_equity") else 0.0
     side_txt = "LONG" if pos["dir"] == 1 else "SHORT"
     label = "已實現損益" if actual else ("估計損益(待對帳)" if pending else "估計損益")
     emit({"type": "close", "lane": sid, "symbol": sym, "reason": reason, "pnl_actual": bool(actual),
-          ("pnl" if actual else "pnl_est"): round(pnl, 4), "funding": round(fund, 4), "equity": round(st["equity"], 2)})
+          ("pnl" if actual else "pnl_est"): round(pnl, 4), "funding": round(fund, 4), "equity": round(st["equity"], 2),
+          "notional": round(float(notional), 2)})
     if masked:
         discord_push(webhook, pt_guards.mask_close_push(sym, side_txt, reason, pnl, pos.get("notional") or 0.0, roi, True))
         discord_push(webhook, f"💰 ROI {roi:+.2f}%(自起始)")
