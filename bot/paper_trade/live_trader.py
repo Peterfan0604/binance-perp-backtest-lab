@@ -675,23 +675,33 @@ def fetch_klines(symbol, interval, limit=400):
 
 FUNDING_STRATS = {"funding_trend", "funding_fade"}
 FUNDING_FRESH_H = 9
+FUNDING_FAIL_EMIT_N = 3
+_funding_fail_cnt = {}
+
+
+def _funding_fail(symbol, reason, emit):
+    _funding_fail_cnt[symbol] = _funding_fail_cnt.get(symbol, 0) + 1
+    n = _funding_fail_cnt[symbol]
+    print("[%s] funding unavailable (%s), consecutive=%d" % (symbol, reason, n))
+    if n >= FUNDING_FAIL_EMIT_N and emit:
+        emit({"type": "funding_consecutive_fail", "symbol": symbol,
+              "consecutive": n, "reason": reason})
 
 
 def attach_funding(df, symbol, emit=None):
     try:
-        ft, fr = fetch_funding(symbol, 30, os.path.join(ROOT, "data_cache"))
+        ft, fr = fetch_funding(symbol, 30, os.path.join(ROOT, "data_cache"), getter=_public_get)
         if len(ft) > 0:
             age_h = (time.time() * 1000 - int(ft[-1])) / 3_600_000
             if age_h > FUNDING_FRESH_H:
-                print("[%s] funding stale: %.1fh > %dh limit → NaN" % (symbol, age_h, FUNDING_FRESH_H))
-                if emit:
-                    emit({"type": "funding_stale", "symbol": symbol,
-                          "age_h": round(age_h, 1), "limit_h": FUNDING_FRESH_H})
+                _funding_fail(symbol, "stale_%.0fh" % age_h, emit)
                 out = df.copy()
                 out["funding"] = np.nan
                 return out
+        _funding_fail_cnt[symbol] = 0
         return attach_funding_oi(df, ft, fr, None)
-    except Exception:
+    except Exception as e:
+        _funding_fail(symbol, type(e).__name__, emit)
         out = df.copy()
         out["funding"] = np.nan
         return out
@@ -1527,15 +1537,19 @@ def _run_lane(ctx, sid, spec, diag, close_hints):
     sym, tf = spec["symbol"], spec["timeframe"]
     step, min_qty, tick, min_notional = ctx.filt.get(sym, (0.0, 0.0, 0.0, 0.0))
     df = ctx.klines_for(sym, tf, 400)
+    funding_ok = True
     if qr_core.funding_required(spec):
         df = attach_funding(df, sym, emit=ctx.emit)
+        if "funding" in df.columns and df["funding"].isna().all():
+            funding_ok = False
     last_close = float(df["close"].iloc[-2])
     period = INTERVAL_MS[tf]
     d, av, bar_t = signal_for(spec, df)
     pos = st["pos"].get(sid)
+    sig_txt = "funding_unavailable" if not funding_ok else \
+              ("LONG" if d == 1 else "SHORT" if d == -1 else "flat")
     diag[sid] = {"bar": bar_t, "close": round(last_close, 6),
-                 "signal": ("LONG" if d == 1 else "SHORT" if d == -1 else "flat"),
-                 "atr_ok": av is not None, "in_pos": bool(pos)}
+                 "signal": sig_txt, "atr_ok": av is not None, "in_pos": bool(pos)}
 
     if pos:
         pos, abort = _manage_position(ctx, sid, spec, pos, df, last_close, bar_t, period,
@@ -1544,7 +1558,7 @@ def _run_lane(ctx, sid, spec, diag, close_hints):
             return
 
     n_open = sum(1 for k, v in st["pos"].items() if isinstance(v, dict))
-    if (not pos) and d != 0 and av and n_open < MAX_OPEN:
+    if (not pos) and d != 0 and av and n_open < MAX_OPEN and funding_ok:
         _try_entry(ctx, sid, spec, d, av, bar_t, last_close, (step, min_qty, tick, min_notional))
 
 
