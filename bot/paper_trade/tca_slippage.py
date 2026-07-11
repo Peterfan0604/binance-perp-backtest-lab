@@ -160,6 +160,8 @@ def refine_with_fills(pairs, bx, pad_ms=300_000):
             q = sum(float(r.get("qty", 0)) for r in fills)
             if q <= 0:
                 continue
+            if abs(q - p["qty"]) > 0.02 * max(p["qty"], 1e-12):
+                continue
             vwap = sum(float(r["price"]) * float(r["qty"]) for r in fills) / q
             d_sl = abs(vwap - p["sl"])
             d_tp = abs(vwap - p["tp"]) if p["tp"] else float("inf")
@@ -188,7 +190,8 @@ def build_cost_table(entry_rep, exit_rep, source_log):
         per_side = max(dflt, ((a if a is not None else dflt) + (b if b is not None else dflt)) / 2)
         if per_side <= dflt:
             continue
-        p90s = [rep[sym]["p90_bps"] for rep in (entry_rep, exit_rep) if sym in rep]
+        p90s = [rep[sym]["p90_bps"] for rep in (entry_rep, exit_rep)
+                if sym in rep and rep[sym].get("n", 0) >= MIN_N]
         symbols[sym] = {"slippage": round(per_side / 1e4, 6),
                         "stress_slippage": round(max(p90s + [dflt]) / 1e4, 6),
                         "entry_leg_bps": a, "exit_leg_bps": b,
@@ -253,7 +256,16 @@ def main():
     for sym, r in exit_rep.items():
         print(f"  {sym:<12} n={r['n']:<4} mean={r['mean_bps']:+7.1f} p50={r['p50_bps']:+7.1f} "
               f"p90={r['p90_bps']:+8.1f} worst={r['worst_bps']:+9.1f} bps")
-    table = build_cost_table(entry_rep, exit_rep, log_path)
+    exit_for_table = dict(exit_rep)
+    _fills_rep = rep.get("exit_slippage_fills") or {}
+    _n_replaced = 0
+    for _sym, _r in _fills_rep.items():
+        if _r.get("n", 0) >= MIN_N:
+            exit_for_table[_sym] = _r
+            _n_replaced += 1
+    if _n_replaced:
+        print(f"── 出場腿:{_n_replaced} symbol 以 --fetch 實際成交 VWAP 取代 B 層反推(n>=%d)──" % MIN_N)
+    table = build_cost_table(entry_rep, exit_for_table, log_path)
     print("── per-symbol 建議(僅高於預設者;per-side=兩腿 p50⁺ 平均) ──")
     for sym, r in table["symbols"].items():
         print(f"  {sym:<12} suggest={r['slippage']}({r['slippage']*1e4:.1f}bps) "

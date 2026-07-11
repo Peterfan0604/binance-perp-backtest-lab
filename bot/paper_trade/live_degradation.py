@@ -26,9 +26,10 @@ def load_live_pnl(log_path):
         if e.get("type") != "close":
             continue
         lane = e.get("lane")
-        pnl = e.get("pnl") if e.get("pnl_actual") else e.get("pnl_est")
+        actual = bool(e.get("pnl_actual"))
+        pnl = e.get("pnl") if actual else e.get("pnl_est")
         if lane and pnl is not None:
-            by_lane.setdefault(lane, []).append(float(pnl))
+            by_lane.setdefault(lane, []).append((float(pnl), actual))
     return by_lane
 
 
@@ -50,13 +51,13 @@ def load_champion_oos(champion_path):
 
 def analyze(live_pnl, champion_oos, specs_by_id):
     rows = []
-    for lane, pnls in sorted(live_pnl.items()):
+    for lane, samples in sorted(live_pnl.items()):
+        pnls = [p for p, _a in samples]
         n = len(pnls)
+        n_est = sum(1 for _p, a in samples if not a)
         total = sum(pnls)
         avg = total / n if n else 0.0
         oos = champion_oos.get(lane, {})
-        spec = specs_by_id.get(lane, {})
-        notional_approx = float(spec.get("oos", {}).get("ev", 0))
         ev_oos = oos.get("ev", 0)
         sd_oos = oos.get("sd", 0)
         n_oos = oos.get("n", 0)
@@ -75,7 +76,7 @@ def analyze(live_pnl, champion_oos, specs_by_id):
         direction_match = None
         if ev_oos != 0 and n >= 5:
             direction_match = (avg > 0) == (ev_oos > 0)
-        rows.append({"lane": lane, "n_live": n, "sum_pnl": round(total, 4),
+        rows.append({"lane": lane, "n_live": n, "n_est": n_est, "sum_pnl": round(total, 4),
                      "avg_pnl": round(avg, 4), "z_vs_zero": round(z_vs_zero, 3) if z_vs_zero is not None else None,
                      "oos_ev": ev_oos, "oos_sd": sd_oos, "oos_n": n_oos,
                      "direction_match": direction_match, "suggestion": suggestion})
@@ -110,14 +111,15 @@ def main():
         f.flush(); os.fsync(f.fileno())
     os.replace(tmp, outp)
     print(f"[degradation] {len(rows)} lanes → {outp}")
-    print(f"{'lane':<30}{'n':>4}{'sum':>9}{'avg':>8}{'z':>7}{'oos_ev':>8}{'dir?':>5}  suggestion")
-    print("-" * 85)
+    print(f"{'lane':<30}{'n':>4}{'est':>4}{'sum':>9}{'avg':>8}{'z':>7}{'oos_ev':>8}{'dir?':>5}  suggestion")
+    print("-" * 90)
     for r in rows:
         z_s = f"{r['z_vs_zero']:+.2f}" if r['z_vs_zero'] is not None else "  —"
         d = ("Y" if r["direction_match"] else "N") if r["direction_match"] is not None else "—"
         sug = r["suggestion"] or ""
         flag = " ◀" if r["suggestion"] else ""
-        print(f"{r['lane']:<30}{r['n_live']:>4}{r['sum_pnl']:>+9.3f}{r['avg_pnl']:>+8.4f}"
+        est_mark = ("*" if r["n_est"] else "")
+        print(f"{r['lane']:<30}{r['n_live']:>4}{r['n_est']:>3}{est_mark:1}{r['sum_pnl']:>+9.3f}{r['avg_pnl']:>+8.4f}"
               f"{z_s:>7}{r['oos_ev']*100:>+7.3f}%{d:>4}  {sug}{flag}")
     flagged = [r for r in rows if r["suggestion"]]
     if flagged:

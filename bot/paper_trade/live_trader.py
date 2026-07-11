@@ -1388,7 +1388,7 @@ def _settle_close(ctx, sid, sym, pos, pos_ps, exit_px, reason):
     else:
         try:
             _f_end = int(pos.get("mng_bar") or (time.time() * 1000))
-            fr_sum = paper_funding_sum(sym, pos["entry_bar"], _f_end)
+            fr_sum = paper_funding_sum(sym, int(pos["entry_bar"]) + 2, _f_end)
             fund_ret = (-fr_sum if pos["dir"] == 1 else fr_sum)
         except Exception as e:
             emit({"type": "paper_funding_err", "lane": sid, "symbol": sym, "err": str(e)[:120]})
@@ -1433,7 +1433,7 @@ def _manage_position(ctx, sid, spec, pos, df, last_close, bar_t, period, filt_ro
         ctx, sid, sym, pos, pos_ps, last_close, min_qty, close_hints)
 
     _trailable = pos.get("exit_mode") in ("trail", "trail_tp") or pos.get("be_trigger", 0) > 0
-    _newbar = bool(bar_t) and pos.get("mng_bar", pos.get("entry_bar")) != bar_t
+    _newbar = bool(bar_t) and bar_t > (pos.get("mng_bar") or pos.get("entry_bar") or 0)
     if not closed_now and mode != "real" and _newbar:
         bar = df.iloc[-2]
         _tp = pos.get("tp")
@@ -1734,17 +1734,21 @@ def validate_champion_specs(specs, emit):
         sid = s.get("id", s.get("strategy", "?"))
         try:
             qr_core.assert_spec_keys(s)
-        except ValueError as e:
+        except Exception as e:
             emit({"type": "champion_spec_warn", "lane": sid, "check": "spec_keys", "err": str(e)[:200]})
         try:
             qr_core.assert_exit_parity(s)
-        except ValueError as e:
+        except Exception as e:
             emit({"type": "champion_spec_warn", "lane": sid, "check": "exit_parity", "err": str(e)[:200]})
-        rp = float(s.get("risk_pct", 0.005))
-        if rp > MAX_RISK_PCT:
-            emit({"type": "champion_spec_warn", "lane": sid, "check": "risk_pct_clamped",
-                  "original": rp, "clamped_to": MAX_RISK_PCT})
-            s["risk_pct"] = MAX_RISK_PCT
+        try:
+            rp = float(s.get("risk_pct", 0.005))
+            if rp > MAX_RISK_PCT:
+                emit({"type": "champion_spec_warn", "lane": sid, "check": "risk_pct_clamped",
+                      "original": rp, "clamped_to": MAX_RISK_PCT})
+                s["risk_pct"] = MAX_RISK_PCT
+        except (TypeError, ValueError) as e:
+            emit({"type": "champion_spec_warn", "lane": sid, "check": "risk_pct_invalid",
+                  "err": str(e)[:200]})
 
 
 def main():
