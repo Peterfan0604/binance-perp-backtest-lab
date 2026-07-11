@@ -674,11 +674,22 @@ def fetch_klines(symbol, interval, limit=400):
 
 
 FUNDING_STRATS = {"funding_trend", "funding_fade"}
+FUNDING_FRESH_H = 9
 
 
-def attach_funding(df, symbol):
+def attach_funding(df, symbol, emit=None):
     try:
         ft, fr = fetch_funding(symbol, 30, os.path.join(ROOT, "data_cache"))
+        if len(ft) > 0:
+            age_h = (time.time() * 1000 - int(ft[-1])) / 3_600_000
+            if age_h > FUNDING_FRESH_H:
+                print("[%s] funding stale: %.1fh > %dh limit → NaN" % (symbol, age_h, FUNDING_FRESH_H))
+                if emit:
+                    emit({"type": "funding_stale", "symbol": symbol,
+                          "age_h": round(age_h, 1), "limit_h": FUNDING_FRESH_H})
+                out = df.copy()
+                out["funding"] = np.nan
+                return out
         return attach_funding_oi(df, ft, fr, None)
     except Exception:
         out = df.copy()
@@ -1517,7 +1528,7 @@ def _run_lane(ctx, sid, spec, diag, close_hints):
     step, min_qty, tick, min_notional = ctx.filt.get(sym, (0.0, 0.0, 0.0, 0.0))
     df = ctx.klines_for(sym, tf, 400)
     if qr_core.funding_required(spec):
-        df = attach_funding(df, sym)
+        df = attach_funding(df, sym, emit=ctx.emit)
     last_close = float(df["close"].iloc[-2])
     period = INTERVAL_MS[tf]
     d, av, bar_t = signal_for(spec, df)
