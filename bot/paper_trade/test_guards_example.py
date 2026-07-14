@@ -32,7 +32,9 @@ own, own_warn = G.own_orders_mode(cfg)
 chk("E6 own_orders_mode 無衝突", (own, own_warn), (True, None))
 
 _MUST_ON = ["idempotent_orders", "cancel_own_orders_only", "settle_own_pnl_guard",
-            "liq_guard", "startup_reconcile", "clock_check", "live_equity_refresh"]
+            "liq_guard", "startup_reconcile", "clock_check", "live_equity_refresh",
+            "settle_clock_align",
+            "settle_pending_queue"]
 chk("E7 保護類旗標預設開啟", sorted(k for k in _MUST_ON if not cfg[k]), [])
 
 chk("E8 行動類與實驗類旗標預設關閉",

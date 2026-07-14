@@ -96,6 +96,7 @@ class Binance:
     def __init__(self, key, secret):
         self.key, self.secret = key, secret
         self.time_offset_ms = 0
+        self.clock_offset_ms = 0
         self.gate = pt_rategate.RateGate()
         self.rl_cfg = dict(pt_rategate.RL_DEFAULTS)
         self.emit = None
@@ -365,6 +366,54 @@ def order_sides(direction):
     return ("BUY", "SELL") if direction == 1 else ("SELL", "BUY")
 
 
+CLOCK_REPROBE_S = 1800
+
+MAX_CLOCK_OFFSET_MS = 60_000
+
+
+def _adopt_clock_offset(bx, off, emit, where):
+    try:
+        off = int(off)
+    except (TypeError, ValueError):
+        return False
+    if abs(off) > MAX_CLOCK_OFFSET_MS:
+        emit({"type": "clock_offset_rejected", "where": where, "offset_ms": off,
+              "kept_ms": int(getattr(bx, "clock_offset_ms", 0) or 0),
+              "max_ms": MAX_CLOCK_OFFSET_MS})
+        return False
+    bx.clock_offset_ms = off
+    return True
+
+
+def _srv_now_ms(bx):
+    return int(time.time() * 1000) + int(getattr(bx, "clock_offset_ms", 0) or 0)
+
+
+def _refresh_clock_offset(ctx):
+    bx, guards = ctx.bx, ctx.guards
+    if not (ctx.mode == "real" and bx and guards.get("clock_check")):
+        return
+    now = time.time()
+    last = getattr(ctx, "_clock_probe_ts", None)
+    if last is None:
+        ctx._clock_probe_ts = now
+        return
+    if now - last < CLOCK_REPROBE_S:
+        return
+    ctx._clock_probe_ts = now
+    try:
+        off = bx.server_time() - int(time.time() * 1000)
+    except Exception as e:
+        ctx.emit({"type": "clock_probe_err", "err": str(e)[:120]})
+        return
+    prev = int(getattr(bx, "clock_offset_ms", 0) or 0)
+    if not _adopt_clock_offset(bx, off, ctx.emit, "reprobe"):
+        return
+    verdict = pt_guards.clock_decision(off)
+    if verdict != "OK" or abs(off - prev) >= 500:
+        ctx.emit({"type": "clock_reprobe", "offset_ms": off, "prev_ms": prev, "verdict": verdict})
+
+
 class StaleOrderError(RuntimeError):
     pass
 
@@ -540,6 +589,19 @@ def _retry_idem(fn, what, emit, deadline_s, probe, base=1.5, cap=8.0):
             time.sleep(sleep)
 
 
+def _resp_srv_ms(resp):
+    if not isinstance(resp, dict):
+        return 0
+    for k in ("updateTime", "transactTime", "time"):
+        try:
+            v = int(resp.get(k) or 0)
+        except (TypeError, ValueError):
+            continue
+        if v > 0:
+            return v
+    return 0
+
+
 def open_with_bracket(bx, symbol, direction, qty, sl, tp, step, tick, position_side, webhook, emit, sid,
                       guards=None, bar_t=None):
     entry_side, exit_side = order_sides(direction)
@@ -552,17 +614,19 @@ def open_with_bracket(bx, symbol, direction, qty, sl, tp, step, tick, position_s
     cid_cl = pt_guards.make_client_id(sid, bar_t, "cl") if idem else None
     probe_en = (lambda: _probe_order(bx, symbol, cid_en)) if idem else None
     probe_sl = (lambda: any((a.get("clientAlgoId") == cid_sl) for a in bx.open_algos(symbol))) if idem else None
+    r_en = None
     try:
         if idem:
-            _retry_idem(lambda: bx.place_market(symbol, entry_side, q_str, position_side, client_id=cid_en),
-                        "entry", emit, ENTRY_DEADLINE_S, probe_en)
+            r_en = _retry_idem(lambda: bx.place_market(symbol, entry_side, q_str, position_side, client_id=cid_en),
+                               "entry", emit, ENTRY_DEADLINE_S, probe_en)
         else:
-            _retry(lambda: bx.place_market(symbol, entry_side, q_str, position_side),
-                   "entry", emit, ENTRY_DEADLINE_S)
+            r_en = _retry(lambda: bx.place_market(symbol, entry_side, q_str, position_side),
+                          "entry", emit, ENTRY_DEADLINE_S)
     except StaleOrderError:
         if idem:
             try:
-                if probe_en():
+                r_en = probe_en()
+                if r_en:
                     emit({"type": "idem_late_fill", "lane": sid, "symbol": symbol})
                 else:
                     raise
@@ -606,6 +670,7 @@ def open_with_bracket(bx, symbol, direction, qty, sl, tp, step, tick, position_s
                        "tp", emit, TP_DEADLINE_S)
         except Exception as e:
             discord_push(webhook, f"⚠️ {symbol} 停利下單失敗(停損已就位,可手動補):{e}")
+    return {"entry_srv_ms": _resp_srv_ms(r_en)}
 
 
 _PUBLIC_GATE = pt_rategate.RateGate()
@@ -888,6 +953,7 @@ def _startup_clock_check(bx, guards, mode, emit, webhook):
         if verdict != "OK":
             discord_push(webhook, f"⏰ 本機時鐘與交易所偏移 {off:+d}ms({verdict})— 簽章可能 -1021;"
                                   + ("已自動校正簽章時戳" if guards.get("clock_autofix") else "建議校時或開 clock_autofix"))
+        _adopt_clock_offset(bx, off, emit, "startup")
         if guards.get("clock_autofix"):
             bx.time_offset_ms = off
     except Exception as e:
@@ -1167,9 +1233,36 @@ def _bootstrap(specs, mode, webhook, key, secret, portfolio_path):
         state_path=state_path, log_path=log_path, hb_path=hb_path,
         ks_pushed_day=None, day_pnl=None, ks_tripped=False,
         reserved_symbols=reserved_symbols, reserved_sides=reserved_sides,
-        bot_ks_pushed_day=None, bot_ks_tripped=False, bot_day_pnl=None, bot_day_limit=None)
+        bot_ks_pushed_day=None, bot_ks_tripped=False, bot_day_pnl=None, bot_day_limit=None,
+        cmd_path=os.path.join(LOG_DIR, "bot_cmd.json"), entries_paused=False)
     _cleanup_stale_state(ctx)
     return ctx
+
+
+def _drain_bot_commands(ctx):
+    p = ctx.cmd_path
+    if not os.path.exists(p):
+        return
+    try:
+        with open(p, encoding="utf-8") as f:
+            obj = json.load(f)
+        os.remove(p)
+    except Exception:
+        return
+    cmd = obj.get("cmd", "")
+    user = obj.get("user", "?")
+    if cmd == "pause":
+        ctx.entries_paused = True
+        msg = f"⏸ 進場已暫停 (by {user}) — 現有部位繼續管理"
+        print(f"[dc_cmd] {msg}")
+        ctx.emit({"type": "dc_cmd", "cmd": cmd, "user": user})
+        discord_push(ctx.webhook, msg)
+    elif cmd == "resume":
+        ctx.entries_paused = False
+        msg = f"▶️ 進場已恢復 (by {user})"
+        print(f"[dc_cmd] {msg}")
+        ctx.emit({"type": "dc_cmd", "cmd": cmd, "user": user})
+        discord_push(ctx.webhook, msg)
 
 
 def _drain_userstream(ctx):
@@ -1354,28 +1447,201 @@ def _detect_bracket_close(ctx, sid, sym, pos, pos_ps, last_close, min_qty, close
     return False, None, None
 
 
-def _settle_realized_guarded(ctx, sid, sym, pos, pos_ps, fund_usdt, est_pnl):
+def _settle_window(ctx, sym, pos, pos_ps, t0, degraded):
+    grace = int(float(ctx.guards.get("settle_window_grace_ms") or 0))
+    if not ctx.guards.get("settle_clock_align") or grace <= 0:
+        return int(t0), 0
+    ws = pos.get("window_start")
+    if ws is not None:
+        return int(ws), grace
+    if degraded:
+        return int(t0), grace
+    widened = int(t0) - grace
+    floor_ms = int((ctx.st.get("lastexit") or {}).get(f"{sym}|{pos_ps or 'BOTH'}") or 0)
+    if floor_ms:
+        widened = max(widened, floor_ms + 1)
+    return min(widened, int(t0)), grace
+
+
+def _settle_realized_guarded(ctx, sid, sym, pos, pos_ps, fund_usdt, est_pnl, quiet=False):
     bx, emit, guards = ctx.bx, ctx.emit, ctx.guards
     t0 = pos.get("entry_ts_ms")
     degraded = t0 is None
-    start_ms = int(t0 if t0 is not None else pos["entry_bar"])
-    rows = bx.user_trades(sym, start_ms, int(time.time() * 1000))
+    t0 = int(t0 if t0 is not None else pos["entry_bar"])
+    start_ms, grace = _settle_window(ctx, sym, pos, pos_ps, t0, degraded)
     en_side, ex_side = order_sides(pos["dir"])
-    trust, reason, detail = pt_guards.settle_attribution(
-        rows, pos.get("qty", 0.0), pos_ps, en_side, ex_side, symbol=sym,
-        reserved_sides=getattr(ctx, "reserved_sides", None), window_degraded=degraded)
+    tries = max(1, int(guards.get("settle_requery_attempts") or 1)) if grace else 1
+    backoff = float(guards.get("settle_requery_backoff_s") or 0.0)
+    attempt = 0
+    rb = None
+    frozen_end = pos.get("window_end")
+    while True:
+        attempt += 1
+        end_ms = int(frozen_end) if frozen_end else (_srv_now_ms(bx) + grace)
+        rows = bx.user_trades(sym, start_ms, end_ms)
+        trust, reason, detail = pt_guards.settle_attribution(
+            rows, pos.get("qty", 0.0), pos_ps, en_side, ex_side, symbol=sym,
+            reserved_sides=getattr(ctx, "reserved_sides", None), window_degraded=degraded)
+        rb = pnl_reconcile.aggregate_realized_by_side(rows, pos_ps) if trust else None
+        if attempt >= tries:
+            break
+        if trust:
+            if rb.get("reconciled"):
+                break
+            kind = "unreconciled"
+        elif reason == "qty_mismatch" and detail.get("kind") == "shortfall":
+            kind = "shortfall"
+        else:
+            break
+        emit({"type": "settle_requery", "lane": sid, "symbol": sym, "attempt": attempt,
+              "kind": kind, **detail})
+        time.sleep(backoff)
+    ctx._last_window = (start_ms, end_ms)
+    if not quiet:
+        ctx.st.setdefault("lastexit", {})[f"{sym}|{pos_ps or 'BOTH'}"] = _srv_now_ms(bx)
+    _forensics = {"window": [start_ms, end_ms], "attempts": attempt, "grace_ms": grace,
+                  "clock_offset_ms": int(getattr(bx, "clock_offset_ms", 0) or 0),
+                  "entry_ts_src": pos.get("entry_ts_src")}
+    ctx._last_settle = (reason if not trust else "unreconciled", detail)
     if not trust:
         emit({"type": "settle_untrusted", "lane": sid, "symbol": sym, "position_side": pos_ps,
-              "reason": reason, "degraded_window": degraded, "est_pnl": round(est_pnl, 4), **detail})
-        discord_push(ctx.webhook, f"⚠️ {sym} {sid} 平倉損益無法歸屬給 bot({reason})"
-                                  f"→ 改用價格估計 {est_pnl:+.4f} USDT(待對帳)")
+              "reason": reason, "degraded_window": degraded, "est_pnl": round(est_pnl, 4),
+              "requery": bool(quiet), **_forensics, **detail})
+        _level, _why = pt_guards.settle_alert_level(reason, detail)
+        if quiet:
+            return est_pnl, False
+        if _level == "info":
+            discord_push(ctx.webhook, f"ℹ️ {sym} {sid} 平倉損益尚未對到帳({_why},查了 {attempt} 次)"
+                                      f"→ 待對帳(未入帳)")
+        else:
+            discord_push(ctx.webhook, f"⚠️ {sym} {sid} 平倉損益無法歸屬給 bot({_why})"
+                                      f"→ 待對帳(未入帳)")
         return est_pnl, False
     if degraded:
         emit({"type": "settle_degraded_window", "lane": sid, "symbol": sym, "reason": reason})
-    rb = pnl_reconcile.aggregate_realized_by_side(rows, pos_ps)
     if rb.get("reconciled"):
+        ctx._last_settle = ("ok", {})
         return rb["realized_pnl"] - rb["commission"] + fund_usdt, True
+    emit({"type": "settle_unreconciled", "lane": sid, "symbol": sym, "position_side": pos_ps,
+          "n_fills": rb.get("n_fills", 0), "n_realized_fills": rb.get("n_realized_fills", 0),
+          "degraded_window": degraded, "est_pnl": round(est_pnl, 4),
+          "requery": bool(quiet), **_forensics})
     return est_pnl, False
+
+
+PENDING_PER_TICK = 5
+
+
+def _reconcile_pending(ctx):
+    st, guards, emit, bx = ctx.st, ctx.guards, ctx.emit, ctx.bx
+    if not (ctx.mode == "real" and bx and guards.get("settle_pending_queue")):
+        return
+    queue = st.get("settle_pending")
+    if not queue:
+        return
+    try:
+        now_ms = _srv_now_ms(bx)
+    except Exception as e:
+        emit({"type": "reconcile_pending_err", "err": f"{type(e).__name__}: {e}"[:160]})
+        return
+    keep = []
+    for i, item in enumerate(queue):
+        if not isinstance(item, dict) or i >= PENDING_PER_TICK:
+            keep.append(item)
+            continue
+        try:
+            if _reconcile_one(ctx, item, now_ms) == "keep":
+                keep.append(item)
+        except Exception as e:
+            emit({"type": "reconcile_pending_err", "tid": item.get("tid"),
+                  "lane": item.get("sid"), "err": f"{type(e).__name__}: {e}"[:160]})
+            keep.append(item)
+    st["settle_pending"] = keep
+
+
+def _reconcile_one(ctx, item, now_ms):
+    st, guards, emit, bx = ctx.st, ctx.guards, ctx.emit, ctx.bx
+    sid, sym, ps = item.get("sid"), item.get("symbol"), item.get("ps")
+    if item.get("_booked"):
+        emit({"type": "settle_pending_dedup", "tid": item.get("tid"), "lane": sid, "symbol": sym,
+              "note": "已入帳但未及移出佇列(前輪中途例外)→ 只移除,不重複入帳"})
+        return "drop"
+    act, why = pt_guards.pending_action(item, now_ms, guards)
+    if act == "abandon":
+        _drop_pending(ctx, item, "settle_abandoned", why,
+                      f"⚠️ {sym} {sid} 平倉損益重查 {item.get('attempts')} 次仍對不到帳({why})"
+                      f"→ **永久記為未知**,不採用價格估計值 {float(item.get('est_pnl') or 0):+.4f}")
+        return "drop"
+    fund = float(item.get("fund_usdt", 0.0) or 0.0)
+    est = float(item.get("est_pnl", 0.0) or 0.0)
+    pnl, actual = _settle_realized_guarded(ctx, sid, sym, item, ps, fund, est, quiet=True)
+    reason, detail = getattr(ctx, "_last_settle", (None, {}))
+    if reason != "no_rows":
+        item["attempts"] = int(item.get("attempts", 0) or 0) + 1
+    if actual:
+        applied = _book_close(ctx, sid, pnl, fund, day_key=item.get("day_key"))
+        item["_booked"] = True
+        _dec_pending(st, sid)
+        emit({"type": "settle_backfill", "tid": item.get("tid"), "lane": sid, "symbol": sym,
+              "position_side": ps, "pnl": round(pnl, 4), "est_pnl": round(est, 4),
+              "delta_vs_est": round(pnl - est, 4), "attempts": item["attempts"],
+              "funding": round(fund, 4), "notional": round(float(item.get("notional", 0.0) or 0.0), 2),
+              "reason": item.get("reason"), "day_applied": bool(applied)})
+        if not applied:
+            emit({"type": "settle_backfill_late", "tid": item.get("tid"), "lane": sid, "symbol": sym,
+                  "pnl": round(pnl, 4), "item_day": item.get("day_key"),
+                  "bot_day": (st.get("bot_day") or {}).get("key"),
+                  "note": "跨日回填:計分板已補,但該日斷路器帳已歸零,這筆對它永久缺席"})
+        discord_push(ctx.webhook, f"✅ {sym} {sid} 已對到帳:實際損益 {pnl:+.4f} USDT"
+                                  f"(先前估計 {est:+.4f},差 {pnl - est:+.4f})")
+        return "drop"
+    item["last_reason"], item["last_kind"] = reason, (detail or {}).get("kind")
+    if not pt_guards.pending_terminal(reason, detail):
+        _lvl, why2 = pt_guards.settle_alert_level(reason, detail)
+        _drop_pending(ctx, item, "settle_unattributable", reason,
+                      f"⚠️ {sym} {sid} 平倉損益**無法歸屬給 bot**({why2})"
+                      f"→ 永久記為未知,不採用價格估計值 {est:+.4f}")
+        return "drop"
+    return "keep"
+
+
+def _clamp_pending_end(ctx, sym, ps, entry_ts_ms):
+    q = (ctx.st.get("settle_pending") or [])
+    if not q or not entry_ts_ms:
+        return
+    key_ps = (ps or "BOTH")
+    for item in q:
+        if not isinstance(item, dict) or item.get("symbol") != sym:
+            continue
+        if (item.get("ps") or "BOTH") != key_ps:
+            continue
+        we = item.get("window_end")
+        new_end = int(entry_ts_ms) - 1
+        if we is None or new_end < int(we):
+            item["window_end"] = new_end
+            ctx.emit({"type": "settle_pending_clamped", "tid": item.get("tid"), "symbol": sym,
+                      "position_side": ps, "window_end": new_end,
+                      "note": "同 symbol/側開了新倉 → 舊項目的對帳窗尾夾到新倉進場之前"})
+
+
+def _dec_pending(st, sid):
+    s = (st.get("stats") or {}).get(sid)
+    if isinstance(s, dict) and int(s.get("pending", 0) or 0) > 0:
+        s["pending"] = int(s["pending"]) - 1
+
+
+def _drop_pending(ctx, item, ev_type, why, push):
+    sid = item.get("sid")
+    st = ctx.st
+    _dec_pending(st, sid)
+    s = st.setdefault("stats", {}).setdefault(sid, {"closed": 0, "wins": 0, "losses": 0, "realized": 0.0, "funding": 0.0})
+    s["unknown"] = int(s.get("unknown", 0) or 0) + 1
+    ctx.emit({"type": ev_type, "tid": item.get("tid"), "lane": sid, "symbol": item.get("symbol"),
+              "position_side": item.get("ps"), "why": why, "attempts": item.get("attempts"),
+              "est_pnl": round(float(item.get("est_pnl", 0.0) or 0.0), 4),
+              "close_srv_ms": item.get("close_srv_ms"), "reason": item.get("reason"),
+              "note": "永久記為未知;**未採用**價格估計值"})
+    discord_push(ctx.webhook, push)
 
 
 def _settle_close(ctx, sid, sym, pos, pos_ps, exit_px, reason):
@@ -1383,7 +1649,7 @@ def _settle_close(ctx, sid, sym, pos, pos_ps, exit_px, reason):
     gross = (exit_px - pos["entry"]) / pos["entry"] * pos["dir"]
     fund_ret = 0.0
     if mode == "real" and bx:
-        fr_sum = bx.funding_sum(sym, pos["entry_bar"], int(time.time() * 1000))
+        fr_sum = bx.funding_sum(sym, pos["entry_bar"], _srv_now_ms(bx))
         fund_ret = (-fr_sum if pos["dir"] == 1 else fr_sum)
     else:
         try:
@@ -1395,11 +1661,12 @@ def _settle_close(ctx, sid, sym, pos, pos_ps, exit_px, reason):
     fund_usdt = fund_ret * pos["notional"]
     pnl = (gross - 2 * TAKER - 2 * SLIP + fund_ret) * pos["notional"]
     pnl_actual = False
+    ctx._last_window, ctx._last_settle = None, (None, {})
     if mode == "real" and bx:
         if guards.get("settle_own_pnl_guard"):
             pnl, pnl_actual = _settle_realized_guarded(ctx, sid, sym, pos, pos_ps, fund_usdt, pnl)
         else:
-            rb = bx.realized_by_side(sym, pos_ps, pos["entry_bar"], int(time.time() * 1000))
+            rb = bx.realized_by_side(sym, pos_ps, pos["entry_bar"], _srv_now_ms(bx))
             if rb is not None and rb.get("reconciled"):
                 pnl, pnl_actual = rb["realized_pnl"] - rb["commission"] + fund_usdt, True
     if mode == "real":
@@ -1409,19 +1676,84 @@ def _settle_close(ctx, sid, sym, pos, pos_ps, exit_px, reason):
             st["equity"] = st.get("equity", st["start_equity"]) + pnl
     else:
         st["equity"] = st.get("equity", st["start_equity"]) + pnl
+    queued = (mode == "real" and not pnl_actual and guards.get("settle_pending_queue")
+              and _queue_pending(ctx, sid, sym, pos, pos_ps, reason, fund_usdt, pnl))
+    if not queued:
+        _book_close(ctx, sid, pnl, fund_usdt)
+    st["pos"].pop(sid, None)
     _close_notify(emit, webhook, st, sid, sym, pos, reason, pnl, fund_usdt, pnl_actual,
                   pending=(mode == "real" and not pnl_actual),
                   masked=guards.get("mask_equity_push", False),
-                  notional=pos.get("notional", 0.0))
+                  notional=pos.get("notional", 0.0),
+                  tid=(pos.get("_tid") if queued else None), booked=(not queued))
+
+
+def _book_close(ctx, sid, pnl, fund_usdt, day_key=None):
+    st, guards = ctx.st, ctx.guards
     s = st.setdefault("stats", {}).setdefault(sid, {"closed": 0, "wins": 0, "losses": 0, "realized": 0.0, "funding": 0.0})
     s["closed"] += 1
     s["wins" if pnl > 0 else "losses"] += 1
-    s["realized"] += pnl
-    s["funding"] += fund_usdt
-    if guards.get("bot_daily_loss_limit_usdt") or guards.get("bot_daily_loss_limit_pct"):
-        bd = st.setdefault("bot_day", {"key": pt_guards.day_key(), "realized": 0.0, "unreal_open": 0.0})
-        bd["realized"] = float(bd.get("realized", 0.0)) + pnl
-    st["pos"].pop(sid, None)
+    s["realized"] = float(s.get("realized", 0.0)) + pnl
+    s["funding"] = float(s.get("funding", 0.0)) + fund_usdt
+    if not (guards.get("bot_daily_loss_limit_usdt") or guards.get("bot_daily_loss_limit_pct")):
+        return True
+    bd = st.setdefault("bot_day", {"key": pt_guards.day_key(), "realized": 0.0, "unreal_open": 0.0})
+    if day_key is not None and bd.get("key") != day_key:
+        return False
+    bd["realized"] = float(bd.get("realized", 0.0)) + pnl
+    return True
+
+
+def _queue_pending(ctx, sid, sym, pos, pos_ps, reason, fund_usdt, est_pnl):
+    st, bx = ctx.st, ctx.bx
+    try:
+        close_ms = _srv_now_ms(bx)
+        tid = f"{sid}|{int(pos.get('entry_ts_ms') or pos.get('entry_bar') or close_ms)}"
+        if any(isinstance(x, dict) and x.get("tid") == tid for x in st.get("settle_pending") or []):
+            ctx.emit({"type": "settle_pending_dup_skip", "tid": tid, "lane": sid, "symbol": sym,
+                      "note": "同一筆交易已在佇列中(結算被重放)→ 不重複排入"})
+            pos["_tid"] = tid
+            return True
+        item = {
+            "tid": tid, "sid": sid, "symbol": sym, "ps": pos_ps,
+            "dir": int(pos["dir"]), "qty": float(pos.get("qty", 0.0) or 0.0),
+            "entry": float(pos.get("entry", 0.0) or 0.0),
+            "notional": float(pos.get("notional", 0.0) or 0.0),
+            "entry_bar": int(pos.get("entry_bar", 0) or 0),
+            "fund_usdt": float(fund_usdt), "est_pnl": float(est_pnl),
+            "reason": reason, "close_srv_ms": int(close_ms),
+            "day_key": pt_guards.day_key(), "attempts": 0,
+            "last_reason": None, "last_kind": None,
+        }
+        if pos.get("entry_ts_ms") is not None:
+            item["entry_ts_ms"] = int(pos["entry_ts_ms"])
+        if pos.get("entry_ts_src"):
+            item["entry_ts_src"] = pos["entry_ts_src"]
+        _w = getattr(ctx, "_last_window", None)
+        if _w and _w[0]:
+            item["window_start"] = int(_w[0])
+            item["window_end"] = int(_w[1])
+        st.setdefault("settle_pending", []).append(item)
+        pos["_tid"] = tid
+        s = st.setdefault("stats", {}).setdefault(sid, {"closed": 0, "wins": 0, "losses": 0, "realized": 0.0, "funding": 0.0})
+        s["pending"] = int(s.get("pending", 0)) + 1
+        ctx.emit({"type": "settle_pending_queued", "tid": tid, "lane": sid, "symbol": sym,
+                  "position_side": pos_ps, "reason": reason, "est_pnl": round(est_pnl, 4),
+                  "note": "未入帳:損益待對帳(絕不採用價格估計值)"})
+        return True
+    except Exception as e:
+        ctx.emit({"type": "settle_pending_queue_err", "lane": sid, "symbol": sym,
+                  "est_pnl": round(float(est_pnl), 4), "err": f"{type(e).__name__}: {e}"[:160],
+                  "note": "排入佇列失敗 → 記為 unknown,**未採用**價格估計值"})
+        try:
+            s = st.setdefault("stats", {}).setdefault(
+                sid, {"closed": 0, "wins": 0, "losses": 0, "realized": 0.0, "funding": 0.0})
+            s["unknown"] = int(s.get("unknown", 0) or 0) + 1
+        except Exception:
+            pass
+        discord_push(ctx.webhook, f"⚠️ {sym} {sid} 損益無法排入待對帳佇列({type(e).__name__})"
+                                  f"→ 永久記為未知,**未採用**價格估計值 {float(est_pnl):+.4f}")
+        return True
 
 
 def _manage_position(ctx, sid, spec, pos, df, last_close, bar_t, period, filt_row, close_hints):
@@ -1536,6 +1868,8 @@ def _manage_position(ctx, sid, spec, pos, df, last_close, bar_t, period, filt_ro
 
 
 def _try_entry(ctx, sid, spec, d, av, bar_t, last_close, filt_row):
+    if ctx.entries_paused:
+        return
     st, guards, emit, webhook, bx, mode = ctx.st, ctx.guards, ctx.emit, ctx.webhook, ctx.bx, ctx.mode
     step, min_qty, tick, min_notional = filt_row
     sym = spec["symbol"]
@@ -1586,11 +1920,12 @@ def _try_entry(ctx, sid, spec, d, av, bar_t, last_close, filt_row):
         discord_push(webhook, f"🚧 {sym} 進場被清算距離守門擋下(stop {_ldet.get('stop_dist_pct')}% vs est_liq {_ldet.get('est_liq_dist_pct')}%)")
         return
     ps = ("LONG" if d == 1 else "SHORT") if ctx.hedge else None
-    _t0_ms = int(time.time() * 1000)
+    _ores = None
+    _t0_ms = _srv_now_ms(bx)
     if mode == "real":
         try:
-            open_with_bracket(bx, sym, d, qty, sl, tp, step, tick, ps, webhook, emit, sid,
-                              guards=guards, bar_t=bar_t)
+            _ores = open_with_bracket(bx, sym, d, qty, sl, tp, step, tick, ps, webhook, emit, sid,
+                                      guards=guards, bar_t=bar_t)
         except StaleOrderError as e:
             st["pos"].pop(sid + "_lastbar", None)
             emit({"type": "entry_deferred", "lane": sid, "symbol": sym, "err": str(e)})
@@ -1605,7 +1940,10 @@ def _try_entry(ctx, sid, spec, d, av, bar_t, last_close, filt_row):
                       "atr": av, "ext": entry, "exit_mode": exitp["exit_mode"],
                       "be_trigger": exitp["be_trigger"], "trail_k": exitp["trail_k"]}
     if guards.get("settle_own_pnl_guard"):
-        st["pos"][sid]["entry_ts_ms"] = _t0_ms
+        _srv = int((_ores or {}).get("entry_srv_ms") or 0) if isinstance(_ores, dict) else 0
+        st["pos"][sid]["entry_ts_ms"] = min(_t0_ms, _srv) if _srv > 0 else _t0_ms
+        st["pos"][sid]["entry_ts_src"] = "server" if _srv > 0 else ("est" if bx else "local")
+        _clamp_pending_end(ctx, sym, ps, st["pos"][sid]["entry_ts_ms"])
     side_txt = "做多 LONG" if d == 1 else "做空 SHORT"
     emit({"type": "open", "lane": sid, "symbol": sym, "dir": d, "qty": qty,
           "entry": entry, "intended_entry": last_close, "sl": sl, "tp": tp,
@@ -1689,7 +2027,10 @@ def _tick(ctx):
     diag = {}
     ctx.day_pnl = None
     ctx.ks_tripped = False
+    _drain_bot_commands(ctx)
     close_hints = _drain_userstream(ctx)
+    _refresh_clock_offset(ctx)
+    _reconcile_pending(ctx)
     _check_kill_switch(ctx)
     _check_bot_kill_switch(ctx)
     for sid, spec in ctx.lanes.items():
@@ -1711,13 +2052,17 @@ def run(specs, mode, webhook, key, secret, interval_s=60, portfolio_path=None):
         time.sleep(interval_s)
 
 
-def _close_notify(emit, webhook, st, sid, sym, pos, reason, pnl, fund=0.0, actual=False, pending=False, masked=False, notional=0.0):
+def _close_notify(emit, webhook, st, sid, sym, pos, reason, pnl, fund=0.0, actual=False, pending=False, masked=False, notional=0.0,
+                  tid=None, booked=True):
     roi = (st["equity"] / st["start_equity"] - 1.0) * 100 if st.get("start_equity") else 0.0
     side_txt = "LONG" if pos["dir"] == 1 else "SHORT"
     label = "已實現損益" if actual else ("估計損益(待對帳)" if pending else "估計損益")
+    extra = {} if booked else {"booked": False}
+    if tid:
+        extra["tid"] = tid
     emit({"type": "close", "lane": sid, "symbol": sym, "reason": reason, "pnl_actual": bool(actual),
           ("pnl" if actual else "pnl_est"): round(pnl, 4), "funding": round(fund, 4), "equity": round(st["equity"], 2),
-          "notional": round(float(notional), 2)})
+          "notional": round(float(notional), 2), **extra})
     if masked:
         discord_push(webhook, pt_guards.mask_close_push(sym, side_txt, reason, pnl, pos.get("notional") or 0.0, roi, True))
         discord_push(webhook, f"💰 ROI {roi:+.2f}%(自起始)")

@@ -21,6 +21,13 @@ DEFAULTS = {
     "reserved_symbols": [],
     "reserve_untracked_symbols": False,
     "settle_own_pnl_guard": False,
+    "settle_clock_align": False,
+    "settle_window_grace_ms": 3000.0,
+    "settle_requery_attempts": 3,
+    "settle_requery_backoff_s": 0.8,
+    "settle_pending_queue": False,
+    "settle_pending_max_attempts": 20,
+    "settle_pending_max_age_h": 24.0,
     "liq_guard": False,
     "liq_buffer_mult": 2.0,
     "liq_mmr_est": 0.005,
@@ -352,9 +359,57 @@ def settle_attribution(rows, pos_qty, position_side, entry_side, exit_side,
     close_q = side_fill_qty(rows, position_side, exit_side)
     tol = max(float(rel_tol) * q, 1e-9)
     if abs(open_q - q) > tol or abs(close_q - q) > tol:
+        kind = "excess" if (open_q > q + tol or close_q > q + tol) else "shortfall"
         return False, "qty_mismatch", {"pos_qty": q, "window_open_qty": round(open_q, 8),
-                                       "window_close_qty": round(close_q, 8)}
+                                       "window_close_qty": round(close_q, 8), "kind": kind}
     return True, "ok", {"pos_qty": q}
+
+
+def pending_action(item, now_ms, cfg):
+    if not isinstance(item, dict):
+        return "abandon", "bad_item"
+    try:
+        attempts = int(item.get("attempts", 0) or 0)
+    except (TypeError, ValueError):
+        attempts = 0
+    try:
+        max_att = int(cfg.get("settle_pending_max_attempts") or 0)
+    except (TypeError, ValueError):
+        max_att = 0
+    if max_att > 0 and attempts >= max_att:
+        return "abandon", "max_attempts"
+    try:
+        age_h = (float(now_ms) - float(item.get("close_srv_ms", 0) or 0)) / 3_600_000.0
+    except (TypeError, ValueError):
+        return "abandon", "bad_close_ts"
+    try:
+        max_age = float(cfg.get("settle_pending_max_age_h") or 0.0)
+    except (TypeError, ValueError):
+        max_age = 0.0
+    if max_age > 0 and age_h > max_age:
+        return "abandon", "max_age"
+    return "retry", "ok"
+
+
+def pending_terminal(reason, detail=None):
+    kind = (detail or {}).get("kind")
+    if kind == "excess":
+        return False
+    if reason in ("reserved_side", "bad_pos_qty"):
+        return False
+    return True
+
+
+def settle_alert_level(reason, detail=None):
+    kind = (detail or {}).get("kind")
+    if kind == "shortfall":
+        return "info", "窗內少了自己的成交(入帳或時鐘延遲)"
+    return "warn", {
+        "excess": "窗內有不屬於本 lane 的成交",
+        "reserved_side": "該 symbol/方向已知有 bot 以外的行為者",
+        "no_rows": "讀不到 userTrades,無從驗證歸屬",
+        "bad_pos_qty": "部位數量不可用,無從驗證歸屬",
+    }.get(kind or reason, str(reason))
 
 
 def reconcile_dirty_symbols(rec):

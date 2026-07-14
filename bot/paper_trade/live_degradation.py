@@ -23,11 +23,17 @@ def load_live_pnl(log_path):
             e = json.loads(line)
         except Exception:
             continue
-        if e.get("type") != "close":
+        t = e.get("type")
+        if t == "close":
+            if e.get("booked") is False:
+                continue
+            actual = bool(e.get("pnl_actual"))
+            pnl = e.get("pnl") if actual else e.get("pnl_est")
+        elif t == "settle_backfill":
+            actual, pnl = True, e.get("pnl")
+        else:
             continue
         lane = e.get("lane")
-        actual = bool(e.get("pnl_actual"))
-        pnl = e.get("pnl") if actual else e.get("pnl_est")
         notional = float(e.get("notional") or 0.0)
         if lane and pnl is not None:
             by_lane.setdefault(lane, []).append((float(pnl), notional, actual))

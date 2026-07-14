@@ -23,6 +23,7 @@ def load_events(path):
 def aggregate(evs):
     L = defaultdict(lambda: {"opens": 0, "closes": 0, "wins": 0, "losses": 0,
                              "realized": 0.0, "funding": 0.0, "wsum": 0.0, "lsum": 0.0,
+                             "pending": 0, "unknown": 0,
                              "open_now": 0, "last_ts": "", "errors": 0})
     for e in evs:
         sid = e.get("lane")
@@ -34,36 +35,56 @@ def aggregate(evs):
         if t == "open":
             d["opens"] += 1; d["open_now"] += 1
         elif t == "close":
-            d["closes"] += 1; d["open_now"] = max(0, d["open_now"] - 1)
-            p = float(e.get("pnl_est", 0) or 0)
-            d["realized"] += p; d["funding"] += float(e.get("funding", 0) or 0)
-            if p > 0:
-                d["wins"] += 1; d["wsum"] += p
-            else:
-                d["losses"] += 1; d["lsum"] += p
+            d["open_now"] = max(0, d["open_now"] - 1)
+            if e.get("booked") is False:
+                d["pending"] += 1
+                continue
+            d["closes"] += 1
+            _book(d, float(e.get("pnl", e.get("pnl_est", 0)) or 0), float(e.get("funding", 0) or 0))
+        elif t == "settle_backfill":
+            d["pending"] = max(0, d["pending"] - 1)
+            d["closes"] += 1
+            _book(d, float(e.get("pnl", 0) or 0), float(e.get("funding", 0) or 0))
+        elif t in ("settle_abandoned", "settle_unattributable"):
+            d["pending"] = max(0, d["pending"] - 1)
+            d["unknown"] += 1
         elif t == "error":
             d["errors"] += 1
     return L
 
 
+def _book(d, p, fund):
+    d["realized"] += p
+    d["funding"] += fund
+    if p > 0:
+        d["wins"] += 1; d["wsum"] += p
+    else:
+        d["losses"] += 1; d["lsum"] += p
+
+
 def print_report(L):
     rows = sorted(L.items(), key=lambda kv: kv[1]["realized"], reverse=True)
-    print(f"{'策略(lane)':30s}{'平倉':>5}{'勝':>4}{'勝率':>7}{'實現估$':>10}{'資金費$':>9}{'均賺$':>8}{'均賠$':>8}{'持倉':>5}")
-    print("-" * 96)
-    tr = tf = 0.0; tc = tw = 0
+    print(f"{'策略(lane)':30s}{'平倉':>5}{'勝':>4}{'勝率':>7}{'實現$':>10}{'資金費$':>9}{'均賺$':>8}{'均賠$':>8}{'待對帳':>7}{'未知':>5}{'持倉':>5}")
+    print("-" * 108)
+    tr = tf = 0.0; tc = tw = tp = tu = 0
     for sid, d in rows:
         c, w = d["closes"], d["wins"]
         wr = f"{w/c*100:.0f}%" if c else "—"
         aw = d["wsum"] / w if w else 0.0
         al = d["lsum"] / d["losses"] if d["losses"] else 0.0
         held = "是" if d["open_now"] > 0 else ""
-        print(f"{sid:30s}{c:5d}{w:4d}{wr:>7}{d['realized']:+10.2f}{d['funding']:+9.3f}{aw:+8.2f}{al:+8.2f}{held:>5}")
-        tr += d["realized"]; tf += d["funding"]; tc += c; tw += w
-    print("-" * 96)
+        p, u = d.get("pending", 0), d.get("unknown", 0)
+        print(f"{sid:30s}{c:5d}{w:4d}{wr:>7}{d['realized']:+10.2f}{d['funding']:+9.3f}"
+              f"{aw:+8.2f}{al:+8.2f}{p:7d}{u:5d}{held:>5}")
+        tr += d["realized"]; tf += d["funding"]; tc += c; tw += w; tp += p; tu += u
+    print("-" * 108)
     twr = f"{tw/tc*100:.0f}%" if tc else "—"
-    print(f"{'合計':30s}{tc:5d}{tw:4d}{twr:>7}{tr:+10.2f}{tf:+9.3f}")
-    print("\n註:實現為 live_trader 的 pnl_est(收盤價估算,非真實成交);持倉欄依 log open/close 配對推估,")
-    print("    退役 lane 的清倉若未記成 close 事件可能略有出入。真實值見帳戶權益或 --reconcile。")
+    print(f"{'合計':30s}{tc:5d}{tw:4d}{twr:>7}{tr:+10.2f}{tf:+9.3f}{'':16}{tp:7d}{tu:5d}")
+    if tp or tu:
+        print(f"\n⚠ 有 {tp} 筆待對帳、{tu} 筆永久未知 —— 兩者都**未計入**上面的實現/勝率(算不出來就不假裝知道)。")
+    print("\n註:實現 = 交易所已實現損益(對到帳者);舊 log(無 booked 欄位)的紀錄仍可能是 pnl_est 估算值。")
+    print("    持倉欄依 log open/close 配對推估,退役 lane 的清倉若未記成 close 事件可能略有出入。")
+    print("    帳戶層真值見帳戶權益或 --reconcile。")
 
 
 def reconcile_usertrades(symbols, since_ms):
