@@ -24,6 +24,8 @@ from qr_data import atr, INTERVAL_MS, _get, fetch_funding, attach_funding_oi
 from qr_strategies import STRATEGIES
 import qr_core
 
+_QR_HAS_DZ = hasattr(qr_core, "held_live_bars") and hasattr(qr_core, "is_weekend_dead_zone_ms")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 if HERE not in sys.path:
@@ -360,6 +362,13 @@ class Binance:
         if rows is None:
             return None
         return pnl_reconcile.aggregate_realized_by_side(rows, position_side)
+
+    def transfers_since(self, start_ms):
+        rows = self._req("GET", "/fapi/v1/income",
+                         {"incomeType": "TRANSFER", "startTime": int(start_ms), "limit": 1000})
+        if not isinstance(rows, list):
+            raise RuntimeError(f"/fapi/v1/income unexpected response type {type(rows).__name__}")
+        return rows
 
 
 def order_sides(direction):
@@ -914,12 +923,34 @@ def _load_config_and_lanes(specs):
     return specs, guards, guard_warns, weekend_lane_ids
 
 
+EQUITY_FRESH_S = 180.0
+
+
+def _iso_age_s(iso_ts):
+    if not iso_ts:
+        return None
+    try:
+        t = datetime.fromisoformat(iso_ts)
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
+        return round((datetime.now(timezone.utc) - t).total_seconds(), 1)
+    except Exception:
+        return None
+
+
+def _stamp_equity(st, value, src):
+    st["equity"] = value
+    st["equity_ts"] = now_iso()
+    st["equity_src"] = src
+    return value
+
+
 def _init_equity_baseline(bx, st, mode, emit, webhook):
     if mode == "real":
         try:
             cur_eq = bx.account_equity()
             st["start_equity"] = cur_eq
-            st["equity"] = cur_eq
+            _stamp_equity(st, cur_eq, "api")
         except RateLimitedError as e:
             wait_s = bx.gate.remaining_ban_s()
             print(f"  [rate-gate] 開機時 IP 正被限流冷卻({wait_s:.0f}s)→ 等待後重讀權益,不崩:{e}")
@@ -930,7 +961,7 @@ def _init_equity_baseline(bx, st, mode, emit, webhook):
             try:
                 cur_eq = bx.account_equity()
                 st["start_equity"] = cur_eq
-                st["equity"] = cur_eq
+                _stamp_equity(st, cur_eq, "api")
             except Exception as e2:
                 emit({"type": "rate_gate_startup_degraded", "err": str(e2)[:160]})
                 print(f"  [rate-gate] 冷卻後仍讀不到權益 → 沿用既有 state 續跑(不 re-baseline):{str(e2)[:120]}")
@@ -1013,6 +1044,13 @@ def _detect_hedge_mode(bx, mode, emit):
     return hedge
 
 
+def _read_actual_leverage(bx, sym):
+    rows = bx._req("GET", "/fapi/v2/positionRisk", {"symbol": sym})
+    if isinstance(rows, list) and rows:
+        return int(rows[0].get("leverage", 0)) or None
+    return None
+
+
 def _setup_leverage(bx, specs, mode, emit):
     lev_map = {}
     if mode != "real":
@@ -1029,6 +1067,16 @@ def _setup_leverage(bx, specs, mode, emit):
         except Exception as e:
             emit({"type": "lev_warn", "symbol": sym, "err": str(e)})
             print(f"  [lev] {sym} set_leverage({use}) FAILED -> {str(e)[:160]}")
+            try:
+                actual = _read_actual_leverage(bx, sym)
+                if actual and actual != use:
+                    emit({"type": "lev_capped", "symbol": sym,
+                          "requested": use, "actual": actual})
+                    print(f"  [lev] {sym} 實際槓桿={actual}x (請求={use}x) — 子帳戶上限?",
+                          flush=True)
+                    use = actual
+            except Exception:
+                pass
         lev_map[sym] = use
         print(f"  leverage {sym} = {use}x ({src})")
     return lev_map
@@ -1135,7 +1183,7 @@ def _bootstrap(specs, mode, webhook, key, secret, portfolio_path):
     _dd14_warns = []
     def _dd14_emit(obj):
         _dd14_warns.append(obj)
-    validate_champion_specs(specs, _dd14_emit)
+    validate_champion_specs(specs, _dd14_emit, guards=guards, weekend_lane_ids=weekend_lane_ids)
     for w in _dd14_warns:
         print(f"  [champion] ⚠ {w.get('check')}: {w.get('err', '')} {w.get('lane', '')}"[:200])
 
@@ -1284,7 +1332,7 @@ def _refresh_equity(ctx):
     if not (ctx.mode == "real" and ctx.bx and ctx.guards.get("live_equity_refresh")):
         return
     try:
-        ctx.st["equity"] = ctx.bx.account_equity()
+        _stamp_equity(ctx.st, ctx.bx.account_equity(), "api")
     except Exception as e:
         ctx.emit({"type": "equity_refresh_err", "err": str(e)[:120]})
 
@@ -1293,7 +1341,6 @@ def _check_kill_switch(ctx):
     st, guards, emit, webhook, bx = ctx.st, ctx.guards, ctx.emit, ctx.webhook, ctx.bx
     if not (ctx.mode == "real" and guards.get("pretrade_risk")):
         return
-    _refresh_equity(ctx)
     dk = pt_guards.day_key()
     if st.get("day_key") != dk:
         st["day_key"], st["day_start_equity"] = dk, st.get("equity", st.get("start_equity"))
@@ -1331,6 +1378,7 @@ def _bot_base_equity(ctx):
     try:
         v = float(ctx.bx.account_equity())
         if v > 0:
+            _stamp_equity(ctx.st, v, "api")
             return v, "api"
     except Exception:
         pass
@@ -1339,6 +1387,71 @@ def _bot_base_equity(ctx):
         return (v, "state") if v > 0 else (None, None)
     except (TypeError, ValueError):
         return None, None
+
+
+def _iso_to_srv_ms(bx, iso_ts):
+    if not iso_ts:
+        return None
+    try:
+        t = datetime.fromisoformat(iso_ts)
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
+        return int(t.timestamp() * 1000) + int(getattr(bx, "clock_offset_ms", 0) or 0)
+    except Exception:
+        return None
+
+
+def _stamp_bot_base_ts(bd, bx, src, st=None):
+    bd.pop("transfer_net", None)
+    bd.pop("transfer_ck_ts", None)
+    if src == "api":
+        bd["equity_open_ts"] = _srv_now_ms(bx)
+        return
+    ts = _iso_to_srv_ms(bx, (st or {}).get("equity_ts")) if src == "state" else None
+    if ts:
+        bd["equity_open_ts"] = ts
+    else:
+        bd.pop("equity_open_ts", None)
+
+
+BOT_KS_TRANSFER_URGENT_S = 300
+BOT_KS_TRANSFER_PERIODIC_S = 1800
+
+
+def _refresh_bot_day_transfers(ctx, bd, dk, urgent):
+    now = time.time()
+    win = BOT_KS_TRANSFER_URGENT_S if urgent else BOT_KS_TRANSFER_PERIODIC_S
+    try:
+        last = float(bd.get("transfer_ck_ts"))
+        if 0 <= now - last < win:
+            return False
+    except (TypeError, ValueError):
+        pass
+    bd["transfer_ck_ts"] = now
+    start_ms = bd.get("equity_open_ts") or pt_guards.day_start_ms(dk)
+    if not start_ms:
+        return False
+    try:
+        rows = ctx.bx.transfers_since(start_ms)
+    except Exception as e:
+        ctx.emit({"type": "bot_ks_income_err", "err": str(e)[:120]})
+        return False
+    if len(rows) >= 1000:
+        ctx.emit({"type": "bot_ks_transfer_trunc", "day": dk, "rows": len(rows)})
+    net, skipped = pt_guards.net_usdt_transfers(rows)
+    if skipped:
+        ctx.emit({"type": "bot_ks_transfer_nonusdt", "day": dk, "assets": sorted(set(skipped))})
+    try:
+        old = float(bd.get("transfer_net") or 0.0)
+    except (TypeError, ValueError):
+        old = 0.0
+    bd["transfer_net"] = net
+    if net != old:
+        base = pt_guards.effective_bot_base(bd)
+        ctx.emit({"type": "bot_day_transfer_adj", "day": dk, "net_usdt": round(net, 4),
+                  "rows": len(rows), "base_eff": (round(base, 4) if base is not None else None)})
+        return True
+    return False
 
 
 def _check_bot_kill_switch(ctx):
@@ -1368,32 +1481,42 @@ def _check_bot_kill_switch(ctx):
     bd = st.setdefault("bot_day", {})
     if bd.get("key") != dk:
         bd.update({"key": dk, "realized": 0.0, "unreal_open": unreal})
+        bd.pop("transfer_net", None)
+        bd.pop("transfer_ck_ts", None)
         ev = {"type": "bot_day_rollover", "day": dk, "unreal_open": round(unreal, 4)}
         if pct > 0:
             eq0, src0 = _bot_base_equity(ctx)
             bd["equity_open"], bd["equity_open_src"] = eq0, src0
+            _stamp_bot_base_ts(bd, bx, src0, st)
             ev["equity_open"] = round(eq0, 4) if eq0 else None
             ev["src"] = src0
         else:
             bd.pop("equity_open", None)
             bd.pop("equity_open_src", None)
+            bd.pop("equity_open_ts", None)
         emit(ev)
     elif pct > 0:
         if not bd.get("equity_open"):
             eq0, src0 = _bot_base_equity(ctx)
             if eq0:
                 bd["equity_open"], bd["equity_open_src"] = eq0, src0
+                _stamp_bot_base_ts(bd, bx, src0, st)
                 emit({"type": "bot_day_equity_backfill", "day": dk,
                       "equity_open": round(eq0, 4), "src": src0})
         elif bd.get("equity_open_src") == "state" and not float(bd.get("realized") or 0.0):
             try:
                 v = float(bx.account_equity())
                 if v > 0:
+                    _stamp_equity(st, v, "api")
                     bd["equity_open"], bd["equity_open_src"] = v, "api"
+                    _stamp_bot_base_ts(bd, bx, "api", st)
                     emit({"type": "bot_day_equity_upgrade", "day": dk, "equity_open": round(v, 4)})
             except Exception:
                 pass
-    lim, src = pt_guards.resolve_bot_daily_limit(guards, bd.get("equity_open"))
+    adj = False
+    if pct > 0 and bd.get("equity_open"):
+        adj = _refresh_bot_day_transfers(ctx, bd, dk, urgent=False)
+    lim, src = pt_guards.resolve_bot_daily_limit(guards, pt_guards.effective_bot_base(bd))
     if src == "pct_no_base":
         emit({"type": "bot_ks_no_base", "day": dk})
         return
@@ -1401,15 +1524,42 @@ def _check_bot_kill_switch(ctx):
         return
     ctx.bot_day_limit = round(lim, 4)
     tripped, pnl = pt_guards.bot_kill_switch_state(bd, unreal, lim)
+    if tripped and src == "pct" and _refresh_bot_day_transfers(ctx, bd, dk, urgent=True):
+        adj = True
+        lim, src = pt_guards.resolve_bot_daily_limit(guards, pt_guards.effective_bot_base(bd))
+        if src == "pct_no_base" or lim <= 0:
+            emit({"type": "bot_ks_no_base", "day": dk})
+            ctx.bot_day_limit = None
+            return
+        ctx.bot_day_limit = round(lim, 4)
+        tripped, pnl = pt_guards.bot_kill_switch_state(bd, unreal, lim)
     ctx.bot_ks_tripped, ctx.bot_day_pnl = bool(tripped), pnl
+    if (not tripped) and adj and ctx.bot_ks_pushed_day == dk:
+        ctx.bot_ks_pushed_day = None
+        emit({"type": "bot_kill_switch_release", "day": dk, "bot_day_pnl_usdt": round(pnl, 4),
+              "limit_usdt": round(lim, 4), "reason": "transfer_adj"})
+        discord_push(webhook, f"🟢 bot 日虧損斷路器解除(轉帳重算基準):{pnl:+.2f} USDT > "
+                              f"-{lim:.2f} USDT → 恢復開新倉")
     if tripped and ctx.bot_ks_pushed_day != dk:
         ctx.bot_ks_pushed_day = dk
-        emit({"type": "bot_kill_switch", "day": dk, "bot_day_pnl_usdt": round(pnl, 4),
+        ev = {"type": "bot_kill_switch", "day": dk, "bot_day_pnl_usdt": round(pnl, 4),
               "limit_usdt": round(lim, 4), "limit_source": src,
               "equity_open": (round(bd["equity_open"], 4) if bd.get("equity_open") else None),
               "realized": round(bd.get("realized", 0.0), 4),
-              "unrealized": round(unreal, 4)})
-        lim_txt = (f"{pct:g}% × 日始權益 = {lim:.2f} USDT" if src == "pct" else f"{lim:.2f}")
+              "unrealized": round(unreal, 4)}
+        try:
+            net = float(bd["transfer_net"]) if bd.get("transfer_net") is not None else None
+        except (TypeError, ValueError):
+            net = None
+        if src == "pct":
+            ev["transfer_net"] = (round(net, 4) if net is not None else None)
+        emit(ev)
+        if src == "pct" and net:
+            lim_txt = f"{pct:g}% × (日始權益{net:+.2f}轉帳) = {lim:.2f} USDT"
+        elif src == "pct":
+            lim_txt = f"{pct:g}% × 日始權益 = {lim:.2f} USDT"
+        else:
+            lim_txt = f"{lim:.2f}"
         discord_push(webhook, f"🟠 bot 自身日虧損斷路器:{pnl:+.2f} USDT ≤ -{lim_txt} → 停開新倉"
                               "(既有倉照常管理;帳戶層斷路器獨立運作)")
 
@@ -1671,11 +1821,11 @@ def _settle_close(ctx, sid, sym, pos, pos_ps, exit_px, reason):
                 pnl, pnl_actual = rb["realized_pnl"] - rb["commission"] + fund_usdt, True
     if mode == "real":
         try:
-            st["equity"] = bx.account_equity()
+            _stamp_equity(st, bx.account_equity(), "api")
         except Exception:
-            st["equity"] = st.get("equity", st["start_equity"]) + pnl
+            _stamp_equity(st, st.get("equity", st["start_equity"]) + pnl, "estimate")
     else:
-        st["equity"] = st.get("equity", st["start_equity"]) + pnl
+        _stamp_equity(st, st.get("equity", st["start_equity"]) + pnl, "paper_sim")
     queued = (mode == "real" and not pnl_actual and guards.get("settle_pending_queue")
               and _queue_pending(ctx, sid, sym, pos, pos_ps, reason, fund_usdt, pnl))
     if not queued:
@@ -1847,19 +1997,28 @@ def _manage_position(ctx, sid, spec, pos, df, last_close, bar_t, period, filt_ro
                         discord_push(webhook, f"⚠️ {sym} 移動停損改單失敗→已緊急平倉:{e}")
                         return None, True
 
-    held = int((bar_t - pos["entry_bar"]) // period) if bar_t else 0
+    _dz = _QR_HAS_DZ and spec.get("dead_zone_calendar") == "us_weekend"
+    if _dz:
+        held = qr_core.held_live_bars(pos["entry_bar"], bar_t, period) if bar_t else 0
+    else:
+        held = int((bar_t - pos["entry_bar"]) // period) if bar_t else 0
     if not closed_now and held >= int(spec.get("max_hold_bars", 48)):
-        exit_side = "SELL" if pos["dir"] == 1 else "BUY"
-        if mode == "real":
-            try:
-                _retry(lambda: _cancel_bot_orders(bx, sym, guards, emit), "cancel_all", emit, TRAIL_DEADLINE_S)
-                _retry(lambda: _cancel_bot_algos(bx, sym, guards, pos_ps, emit, pos.get("algo_ids")),
-                       "cancel_algos", emit, TRAIL_DEADLINE_S)
-                _retry(lambda: bx.close_market(sym, exit_side, _fmt(_rs(pos["qty"], step, ROUND_DOWN)), pos_ps),
-                       "time_close", emit, CLOSE_DEADLINE_S)
-            except Exception as e:
-                emit({"type": "close_err", "lane": sid, "err": str(e)})
-        closed_now, exit_px, reason = True, last_close, "time_stop"
+        if _dz and bar_t and qr_core.is_weekend_dead_zone_ms(bar_t):
+            if pos.get("dz_defer_bar") != bar_t:
+                pos["dz_defer_bar"] = bar_t
+                emit({"type": "time_stop_deferred", "lane": sid, "held": held, "bar_t": bar_t})
+        else:
+            exit_side = "SELL" if pos["dir"] == 1 else "BUY"
+            if mode == "real":
+                try:
+                    _retry(lambda: _cancel_bot_orders(bx, sym, guards, emit), "cancel_all", emit, TRAIL_DEADLINE_S)
+                    _retry(lambda: _cancel_bot_algos(bx, sym, guards, pos_ps, emit, pos.get("algo_ids")),
+                           "cancel_algos", emit, TRAIL_DEADLINE_S)
+                    _retry(lambda: bx.close_market(sym, exit_side, _fmt(_rs(pos["qty"], step, ROUND_DOWN)), pos_ps),
+                           "time_close", emit, CLOSE_DEADLINE_S)
+                except Exception as e:
+                    emit({"type": "close_err", "lane": sid, "err": str(e)})
+            closed_now, exit_px, reason = True, last_close, "time_stop"
 
     if closed_now:
         _settle_close(ctx, sid, sym, pos, pos_ps, exit_px, reason)
@@ -1989,7 +2148,10 @@ def _write_heartbeat(ctx, diag):
         sb = {sid: {**s, "win_rate": round(s["wins"] / s["closed"], 3) if s["closed"] else None,
                     "ev_per_trade": round(s["realized"] / s["closed"], 4) if s["closed"] else None}
               for sid, s in st.get("stats", {}).items()}
+        eq_ts = st.get("equity_ts")
+        eq_src = st.get("equity_src") or ("paper_sim" if ctx.mode != "real" else None)
         hb = {"ts": now_iso(), "mode": ctx.mode, "equity": round(st.get("equity", 0), 2),
+              "equity_ts": eq_ts, "equity_src": eq_src, "equity_age_s": _iso_age_s(eq_ts),
               "day_start_equity": st.get("day_start_equity"),
               "day_pnl_pct": (round(ctx.day_pnl, 3) if ctx.day_pnl is not None else None),
               "kill_switch_tripped": bool(getattr(ctx, "ks_tripped", False)),
@@ -2014,6 +2176,11 @@ def _print_proof_of_life(ctx, diag):
         errs = [k for k, v in diag.items() if isinstance(v, dict) and "error" in v]
         nopen = len([k for k, v in st["pos"].items() if isinstance(v, dict)])
         line = f"[{now_iso()[11:19]}] {ctx.mode}: {len(ctx.lanes)} lanes evaluated, {nopen} open, eq={st.get('equity', 0):.2f}"
+        if ctx.mode == "real":
+            age = _iso_age_s(st.get("equity_ts"))
+            if st.get("equity_src") != "api" or age is None or age > EQUITY_FRESH_S:
+                line += f"(非即時:{st.get('equity_src') or '來源不明'}" + \
+                        (f",{int(age)}s 前)" if age is not None else ",時間不明)")
         if active:
             line += " | SIGNAL: " + ", ".join(active)
         if errs:
@@ -2031,6 +2198,7 @@ def _tick(ctx):
     close_hints = _drain_userstream(ctx)
     _refresh_clock_offset(ctx)
     _reconcile_pending(ctx)
+    _refresh_equity(ctx)
     _check_kill_switch(ctx)
     _check_bot_kill_switch(ctx)
     for sid, spec in ctx.lanes.items():
@@ -2076,7 +2244,7 @@ def load_specs(path):
     return obj.get("portfolio", obj if isinstance(obj, list) else [])
 
 
-def validate_champion_specs(specs, emit):
+def validate_champion_specs(specs, emit, guards=None, weekend_lane_ids=None):
     for s in specs:
         sid = s.get("id", s.get("strategy", "?"))
         try:
@@ -2096,6 +2264,20 @@ def validate_champion_specs(specs, emit):
         except (TypeError, ValueError) as e:
             emit({"type": "champion_spec_warn", "lane": sid, "check": "risk_pct_invalid",
                   "err": str(e)[:200]})
+        dz = s.get("dead_zone_calendar")
+        if dz:
+            if dz != "us_weekend":
+                emit({"type": "champion_spec_warn", "lane": sid, "check": "dead_zone_unknown_value",
+                      "value": str(dz)[:50]})
+            if not _QR_HAS_DZ:
+                emit({"type": "champion_spec_warn", "lane": sid, "check": "dead_zone_qr_core_stale",
+                      "err": "research checkout 缺 held_live_bars/is_weekend_dead_zone_ms → 此 lane 退回舊式計時"})
+            if guards is not None and not guards.get("weekend_no_new"):
+                emit({"type": "champion_spec_warn", "lane": sid, "check": "dead_zone_entry_asymmetry",
+                      "err": "帶 dead_zone_calendar 但 guards.weekend_no_new=OFF → 回測擋週末進場、實盤沒擋"})
+            if weekend_lane_ids and sid in weekend_lane_ids:
+                emit({"type": "champion_spec_warn", "lane": sid, "check": "dead_zone_on_weekend_lane",
+                      "err": "週末專用 lane 帶死區 key=在唯一交易窗凍結 hold 計時,必為誤設"})
 
 
 def main():

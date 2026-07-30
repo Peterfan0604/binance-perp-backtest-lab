@@ -95,7 +95,13 @@ def main():
     print("\n=== ⚠ 取樣新鮮度(斷路器看得到什麼)===")
     print(f"  equity 最後更新於平倉  {lc_ts}  (equity={lc_eq})")
     print(f"  heartbeat 時間         {hb.get('ts')}  (equity={hb.get('equity')})")
-    print("  st['equity'] 只在『開機』與『lane 平倉』更新 → 兩次平倉之間的未實現虧損不會觸發斷路器。")
+    print(f"  equity 取得時刻/來源   {st.get('equity_ts')}  src={st.get('equity_src')}"
+          "   (api=真的從交易所讀到 / estimate=讀取失敗時推估 / paper_sim=模擬帳)")
+    if cfg.get("live_equity_refresh"):
+        print("  live_equity_refresh=ON → 每輪重讀總權益,斷路器為連續監控、heartbeat 顯示的也是當下值。")
+    else:
+        print("  live_equity_refresh=OFF → st['equity'] 只在『開機』與『lane 平倉』更新")
+        print("    → 兩次平倉之間的未實現虧損不會觸發斷路器,heartbeat/Discord 顯示的也是那個舊值。")
     print("  equity = totalMarginBalance,含帳戶上所有部位(**包括你手動開的倉**)的未實現損益。")
 
     print("\n=== 歷史 ===")
@@ -108,7 +114,7 @@ def main():
 
     print("\n=== 第二道:bot 自身損益斷路器(策略層)===")
     bd = st.get("bot_day") or {}
-    lim, src = G.resolve_bot_daily_limit(cfg, bd.get("equity_open"))
+    lim, src = G.resolve_bot_daily_limit(cfg, G.effective_bot_base(bd))
     pct_cfg = cfg.get("bot_daily_loss_limit_pct") or 0.0
     usdt_cfg = cfg.get("bot_daily_loss_limit_usdt") or 0.0
     if src == "off":
@@ -119,7 +125,13 @@ def main():
             print(f"  (殘留 usdt={usdt_cfg} 依 DD-17 被忽略,不會退回)")
     else:
         if src == "pct":
-            print(f"  限額 = -{lim:.4f} USDT({pct_cfg}% × 日始權益 {bd.get('equity_open')}"
+            try:
+                _tn = float(bd.get("transfer_net") or 0.0)
+            except (TypeError, ValueError):
+                _tn = 0.0
+            _base_txt = (f"(日始權益 {bd.get('equity_open')} {_tn:+.4f} 當日轉帳)" if _tn
+                         else f"日始權益 {bd.get('equity_open')}")
+            print(f"  限額 = -{lim:.4f} USDT({pct_cfg}% × {_base_txt}"
                   f",來源={bd.get('equity_open_src')})")
             if usdt_cfg:
                 print(f"  (殘留 usdt={usdt_cfg} 依 DD-17 被忽略)")

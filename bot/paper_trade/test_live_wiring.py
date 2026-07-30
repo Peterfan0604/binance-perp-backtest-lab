@@ -115,6 +115,46 @@ chk("T10 through+close→CLOSE", lt._trail_2021_action(MpBx(99.0), "MUUSDT", G_C
 chk("T10 px-None→PROCEED",     lt._trail_2021_action(MpBx(None), "MUUSDT", G_CLOSE, 1, 100.0, _em, "L"), "PROCEED")
 chk("T10 skip/close 有 emit",  sum(1 for e in EV if e.get("type") == "trail_2021"), 2)
 
+class LevBx:
+    def __init__(self, max_lev=None, max_err=None, set_err=None, pos_risk_lev=None):
+        self.calls = []; self._max_lev = max_lev; self._max_err = max_err
+        self._set_err = set_err; self._pos_lev = pos_risk_lev
+    def max_leverage(self, sym):
+        self.calls.append(("max_leverage", sym))
+        if self._max_err: raise RuntimeError(self._max_err)
+        return self._max_lev
+    def set_leverage(self, sym, lev):
+        self.calls.append(("set_leverage", sym, lev))
+        if self._set_err: raise RuntimeError(self._set_err)
+        return {}
+    def _req(self, method, path, params):
+        self.calls.append(("_req", path))
+        if path == "/fapi/v2/positionRisk":
+            return [{"leverage": str(self._pos_lev)}] if self._pos_lev else []
+        return {}
+
+EV11 = []
+_em11 = lambda o: EV11.append(o)
+
+bx11n = LevBx(max_lev=30)
+lm = lt._setup_leverage(bx11n, [{"symbol": "BTCUSDT"}], "real", _em11)
+chk("T11 normal lev_map=exchange max", lm.get("BTCUSDT"), 30)
+chk("T11 normal 無 lev_capped 事件", any(e.get("type") == "lev_capped" for e in EV11), False)
+
+EV11.clear()
+bx11f = LevBx(max_err="forbidden", set_err="exceeds subaccount limit", pos_risk_lev=5)
+lm2 = lt._setup_leverage(bx11f, [{"symbol": "BTCUSDT"}], "real", _em11)
+chk("T11 fallback lev_map=positionRisk actual", lm2.get("BTCUSDT"), 5)
+chk("T11 fallback emit lev_capped", any(e.get("type") == "lev_capped" for e in EV11), True)
+cap = next((e for e in EV11 if e.get("type") == "lev_capped"), {})
+chk("T11 fallback lev_capped.actual=5", cap.get("actual"), 5)
+chk("T11 fallback lev_capped.requested=20", cap.get("requested"), 20)
+
+bx11p = LevBx(max_lev=50)
+lm3 = lt._setup_leverage(bx11p, [{"symbol": "BTCUSDT"}], "paper", _em11)
+chk("T11 paper mode lev_map empty", lm3, {})
+chk("T11 paper mode no API calls", bx11p.calls, [])
+
 neg = (1 != 2)
 npass = sum(1 for *_x, ok in CASES if ok)
 for label, got, exp, ok in CASES:

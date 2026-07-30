@@ -36,6 +36,7 @@ def _fake_datetime(fixed):
         @staticmethod
         def now(tz=None):
             return fixed
+        fromisoformat = staticmethod(datetime.fromisoformat)
     return _DT
 
 
@@ -107,7 +108,8 @@ class FakeBx:
     def __init__(self, equity=1000.0, balance=1000.0, pos_amt=None, pos_entry=100.0,
                  risk_rows=None, algos=None, mark=None, realized=None, funding=0.0,
                  equity_raises=None, skew_ms=0, market_err=None, market_fail_n=0,
-                 stop_err=None, stop_fail_n=0, marks=None, marks_err=None):
+                 stop_err=None, stop_fail_n=0, marks=None, marks_err=None,
+                 transfers=None, transfers_err=None):
         self.calls = []
         self.equity = equity
         self.balance = balance
@@ -123,6 +125,7 @@ class FakeBx:
         self.market_err, self.market_fail_n = market_err, market_fail_n
         self.stop_err, self.stop_fail_n = stop_err, stop_fail_n
         self.marks, self.marks_err = marks, marks_err
+        self.transfers, self.transfers_err = transfers, transfers_err
         self.time_offset_ms = 0
         self._eq_n = 0
 
@@ -173,6 +176,12 @@ class FakeBx:
     def realized_by_side(self, symbol, ps, s, e):
         self._log("realized_by_side", symbol, ps)
         return self.realized
+
+    def transfers_since(self, start_ms):
+        self._log("transfers_since", int(start_ms))
+        if self.transfers_err:
+            raise RuntimeError(self.transfers_err)
+        return list(self.transfers or [])
 
     def _req(self, method, path, params, **kw):
         self._log("_req", method, path)

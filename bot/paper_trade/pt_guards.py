@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -302,6 +303,54 @@ def resolve_bot_daily_limit(cfg, equity_open):
     if usdt > 0:
         return usdt, "usdt"
     return 0.0, "off"
+
+
+def day_start_ms(day_key_str):
+    try:
+        return int(datetime.strptime(day_key_str, "%Y-%m-%d")
+                   .replace(tzinfo=timezone.utc).timestamp() * 1000)
+    except (TypeError, ValueError):
+        return None
+
+
+def net_usdt_transfers(rows):
+    net = 0.0
+    skipped = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        if (r.get("incomeType") or "").upper() != "TRANSFER":
+            continue
+        asset = (r.get("asset") or "").upper()
+        try:
+            v = float(r.get("income"))
+        except (TypeError, ValueError):
+            skipped.append(asset or "?")
+            continue
+        if not math.isfinite(v):
+            skipped.append(asset or "?")
+            continue
+        if asset != "USDT":
+            skipped.append(asset or "?")
+            continue
+        net += v
+    return net, skipped
+
+
+def effective_bot_base(bot_day):
+    if not isinstance(bot_day, dict):
+        return None
+    try:
+        eq = float(bot_day.get("equity_open") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if eq <= 0:
+        return None
+    try:
+        net = float(bot_day.get("transfer_net") or 0.0)
+    except (TypeError, ValueError):
+        net = 0.0
+    return eq + net
 
 
 def bot_kill_switch_state(bot_day, unreal_now, limit_usdt):

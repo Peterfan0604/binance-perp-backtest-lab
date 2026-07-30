@@ -21,6 +21,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 10000.0,
+   "equity_age_s": null,
+   "equity_src": "paper_sim",
+   "equity_ts": null,
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -90,6 +93,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 10000.0,
+   "equity_age_s": null,
+   "equity_src": "paper_sim",
+   "equity_ts": null,
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -177,6 +183,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 9874.4,
+   "equity_age_s": 0.0,
+   "equity_src": "paper_sim",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -215,6 +224,8 @@
   },
   "state": {
    "equity": 9874.4,
+   "equity_src": "paper_sim",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {},
    "start_equity": 10000.0,
    "stats": {
@@ -262,6 +273,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 10144.4,
+   "equity_age_s": 0.0,
+   "equity_src": "paper_sim",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -300,6 +314,8 @@
   },
   "state": {
    "equity": 10144.4,
+   "equity_src": "paper_sim",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {},
    "start_equity": 10000.0,
    "stats": {
@@ -347,6 +363,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 9994.4,
+   "equity_age_s": 0.0,
+   "equity_src": "paper_sim",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -385,6 +404,8 @@
   },
   "state": {
    "equity": 9994.4,
+   "equity_src": "paper_sim",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {},
    "start_equity": 10000.0,
    "stats": {
@@ -436,6 +457,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 10000.0,
+   "equity_age_s": null,
+   "equity_src": "paper_sim",
+   "equity_ts": null,
    "fingerprint": {
     "guards_enabled": [
      "pretrade_risk"
@@ -512,6 +536,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 10000.0,
+   "equity_age_s": null,
+   "equity_src": "paper_sim",
+   "equity_ts": null,
    "fingerprint": {
     "guards_enabled": [
      "liq_guard"
@@ -586,6 +613,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 10000.0,
+   "equity_age_s": null,
+   "equity_src": "paper_sim",
+   "equity_ts": null,
    "fingerprint": {
     "guards_enabled": [
      "weekend_no_new"
@@ -652,6 +682,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 10000.0,
+   "equity_age_s": null,
+   "equity_src": "paper_sim",
+   "equity_ts": null,
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -734,6 +767,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 10000.0,
+   "equity_age_s": null,
+   "equity_src": "paper_sim",
+   "equity_ts": null,
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -823,6 +859,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 10000.0,
+   "equity_age_s": null,
+   "equity_src": "paper_sim",
+   "equity_ts": null,
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -898,6 +937,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 10000.0,
+   "equity_age_s": null,
+   "equity_src": "paper_sim",
+   "equity_ts": null,
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -979,6 +1021,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 10000.0,
+   "equity_age_s": null,
+   "equity_src": "paper_sim",
+   "equity_ts": null,
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -1039,6 +1084,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 10000.0,
+   "equity_age_s": null,
+   "equity_src": "paper_sim",
+   "equity_ts": null,
    "fingerprint": {
     "guards_enabled": [
      "weekend_crypto_lanes"
@@ -1124,6 +1172,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 10000.0,
+   "equity_age_s": null,
+   "equity_src": "paper_sim",
+   "equity_ts": null,
    "fingerprint": {
     "guards_enabled": [
      "us_holiday_no_new"
@@ -1193,6 +1244,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 9894.4,
+   "equity_age_s": 0.0,
+   "equity_src": "paper_sim",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -1231,6 +1285,8 @@
   },
   "state": {
    "equity": 9894.4,
+   "equity_src": "paper_sim",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {},
    "start_equity": 10000.0,
    "stats": {
@@ -1266,6 +1322,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 10000.0,
+   "equity_age_s": null,
+   "equity_src": "paper_sim",
+   "equity_ts": null,
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -1355,6 +1414,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 10000.0,
+   "equity_age_s": null,
+   "equity_src": "paper_sim",
+   "equity_ts": null,
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -1430,6 +1492,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 10000.0,
+   "equity_age_s": null,
+   "equity_src": "paper_sim",
+   "equity_ts": null,
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -1535,6 +1600,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [
      "clock_check",
@@ -1566,6 +1634,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {},
    "start_equity": 1000.0,
    "stats": {}
@@ -1654,6 +1724,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -1684,6 +1757,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {
     "A": {
      "atr": 1.0,
@@ -1780,6 +1855,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -1818,6 +1896,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {},
    "start_equity": 1000.0,
    "stats": {
@@ -1896,6 +1976,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -1926,6 +2009,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {
     "A": {
      "atr": 1.0,
@@ -2001,6 +2086,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -2031,6 +2119,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {
     "A": {
      "atr": 1.0,
@@ -2113,6 +2203,9 @@
    "day_pnl_pct": -10.0,
    "day_start_equity": 1000.0,
    "equity": 900.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [
      "pretrade_risk"
@@ -2145,6 +2238,8 @@
    "day_key": "2026-07-09",
    "day_start_equity": 1000.0,
    "equity": 900.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {
     "A_lastbar": 1783359099999
    },
@@ -2227,6 +2322,9 @@
    "day_pnl_pct": -10.0,
    "day_start_equity": 1000.0,
    "equity": 900.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [
      "kill_switch_flatten",
@@ -2260,6 +2358,8 @@
    "day_key": "2026-07-09",
    "day_start_equity": 1000.0,
    "equity": 900.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {},
    "start_equity": 900.0,
    "stats": {}
@@ -2338,6 +2438,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [
      "startup_reconcile"
@@ -2368,6 +2471,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {},
    "start_equity": 1000.0,
    "stats": {}
@@ -2430,6 +2535,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -2458,6 +2566,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {},
    "start_equity": 1000.0,
    "stats": {}
@@ -2511,6 +2621,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 10000.0,
+   "equity_age_s": null,
+   "equity_src": null,
+   "equity_ts": null,
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -2599,6 +2712,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [
      "clock_autofix",
@@ -2630,6 +2746,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {},
    "start_equity": 1000.0,
    "stats": {}
@@ -2726,6 +2844,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [
      "userstream"
@@ -2766,6 +2887,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {},
    "start_equity": 1000.0,
    "stats": {
@@ -2873,6 +2996,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -2911,6 +3037,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {},
    "start_equity": 1000.0,
    "stats": {
@@ -2997,6 +3125,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -3027,6 +3158,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {
     "A": {
      "atr": 1.0,
@@ -3130,6 +3263,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -3158,6 +3294,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {
     "A_lastbar": 1783359099999
    },
@@ -3245,6 +3383,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -3269,6 +3410,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {
     "A_lastbar": 1783359099999
    },
@@ -3400,6 +3543,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -3428,6 +3574,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {},
    "start_equity": 1000.0,
    "stats": {}
@@ -3473,6 +3621,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -3501,6 +3652,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {},
    "start_equity": 1000.0,
    "stats": {}
@@ -3546,6 +3699,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -3574,6 +3730,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {},
    "start_equity": 1000.0,
    "stats": {}
@@ -3671,6 +3829,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [
      "idempotent_orders"
@@ -3703,6 +3864,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {
     "A": {
      "atr": 1.0,
@@ -3776,6 +3939,9 @@
    "day_pnl_pct": -10.0,
    "day_start_equity": 1000.0,
    "equity": 900.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [
      "pretrade_risk"
@@ -3808,6 +3974,8 @@
    "day_key": "2026-07-09",
    "day_start_equity": 1000.0,
    "equity": 900.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {},
    "start_equity": 900.0,
    "stats": {}
@@ -3894,6 +4062,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [],
     "live_trader_md5": "<volatile>",
@@ -3922,6 +4093,8 @@
   },
   "state": {
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {
     "A_lastbar": 1783359099999
    },
@@ -3957,6 +4130,10 @@
    ],
    [
     "account_equity"
+   ],
+   [
+    "transfers_since",
+    1783600000000
    ],
    [
     "position",
@@ -4002,6 +4179,7 @@
     "limit_source": "pct",
     "limit_usdt": 10.0,
     "realized": -10.0,
+    "transfer_net": 0.0,
     "ts": "2026-07-09T12:00:00+00:00",
     "type": "bot_kill_switch",
     "unrealized": 0.0
@@ -4021,6 +4199,9 @@
    "day_pnl_pct": null,
    "day_start_equity": null,
    "equity": 1000.0,
+   "equity_age_s": 0.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "fingerprint": {
     "guards_enabled": [
      "bot_daily_loss_limit_pct=1.0%"
@@ -4062,11 +4243,16 @@
    "bot_day": {
     "equity_open": 1000.0,
     "equity_open_src": "api",
+    "equity_open_ts": 1783600000000,
     "key": "2026-07-09",
     "realized": -10.0,
+    "transfer_ck_ts": 1783600000.0,
+    "transfer_net": 0.0,
     "unreal_open": 0.0
    },
    "equity": 1000.0,
+   "equity_src": "api",
+   "equity_ts": "2026-07-09T12:00:00+00:00",
    "pos": {
     "A": {
      "atr": 1.0,

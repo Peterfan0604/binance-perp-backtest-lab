@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -99,15 +100,47 @@ norisk = trg.drive(
     mode="real", guards=dict(trg.RISK_OFF, live_equity_refresh=True),
     seed_state={"start_equity": 1000.0, "equity": 1000.0, "pos": {}, "stats": {}},
     bx=SeqBx(FLAT_THEN_CRASH, balance=1000.0), ticks=2)
-chk("E1 pretrade_risk=OFF → 不 refresh(僅開機那次)", n_equity_calls(norisk), 1)
+chk("E1 pretrade_risk=OFF 仍每輪 refresh(開機1 + 2輪)", n_equity_calls(norisk), 3)
+chk("E1b pretrade_risk=OFF → heartbeat 權益仍跟上帳戶即時值", norisk["heartbeat"]["equity"], 900.0)
+chk("E1c pretrade_risk=OFF → 斷路器仍不判定(只是顯示變即時,不會誤觸)", ks_events(norisk), [])
 chk("E2 pretrade_risk=OFF → heartbeat day_pnl_pct=None(斷路器未生效)",
     norisk["heartbeat"]["day_pnl_pct"], None)
+
+norefresh = trg.drive(
+    mode="real", guards=dict(trg.RISK_OFF, live_equity_refresh=False),
+    seed_state={"start_equity": 1000.0, "equity": 1000.0, "pos": {}, "stats": {}},
+    bx=SeqBx(FLAT_THEN_CRASH, balance=1000.0), ticks=2)
+chk("E1d 旗標 OFF → 只有開機那一次(不因解耦而多花權重)", n_equity_calls(norefresh), 1)
+chk("E1e 旗標 OFF → heartbeat 權益停在開機值", norefresh["heartbeat"]["equity"], 1000.0)
 
 paper = trg.drive(guards=dict(KS, live_equity_refresh=True), ticks=2)
 chk("E3 paper → 無 bx,不 refresh、不崩", paper["heartbeat"]["kill_switch_tripped"], False)
 chk("E4 paper → day_pnl_pct=None(斷路器僅 real 生效)", paper["heartbeat"]["day_pnl_pct"], None)
 
 chk("E5 DEFAULTS 為 OFF(default-safe)", G.DEFAULTS["live_equity_refresh"], False)
+
+
+chk("F1 heartbeat 曝露 equity_src=api(真的從交易所讀到)", on["heartbeat"].get("equity_src"), "api")
+chk("F1b heartbeat 曝露 equity_ts(非 None)", bool(on["heartbeat"].get("equity_ts")), True)
+chk("F1c 固定時鐘下 equity_age_s=0.0(剛抓的)", on["heartbeat"].get("equity_age_s"), 0.0)
+chk("F1d state 同步記下取得時刻(跨重啟仍知道是何時抓的)", bool(on["state"].get("equity_ts")), True)
+
+chk("F2 refresh 失敗 → 權益沿用舊值", bad["heartbeat"]["equity"], 1000.0)
+chk("F2b refresh 失敗 → src 仍是上次成功那次的 api(沒有謊稱新鮮的第二種來源)",
+    bad["heartbeat"].get("equity_src"), "api")
+
+chk("F3 paper → src 標為 paper_sim(模擬累加,非交易所讀值)",
+    paper["heartbeat"].get("equity_src"), "paper_sim")
+
+_probe = {}
+lt._stamp_equity(_probe, 123.45, "api")
+chk("F4 _stamp_equity 寫入 值/時刻/來源 三件",
+    (_probe["equity"], bool(_probe["equity_ts"]), _probe["equity_src"]), (123.45, True, "api"))
+_2h_ago = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+chk("F5 _iso_age_s 算得出年齡(2 小時前 → 7200s±5)",
+    abs((lt._iso_age_s(_2h_ago) or 0) - 7200.0) < 5.0, True)
+chk("F6 _iso_age_s(None) → None(從未抓到就說不知道,不編一個 0)", lt._iso_age_s(None), None)
+chk("F6b _iso_age_s(壞字串) → None", lt._iso_age_s("not-a-timestamp"), None)
 
 
 _orig = lt._refresh_equity
