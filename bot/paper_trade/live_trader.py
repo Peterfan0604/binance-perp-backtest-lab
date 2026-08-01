@@ -879,7 +879,7 @@ def _md5_file(path):
         return None
 
 
-def _load_config_and_lanes(specs):
+def _load_config_and_lanes(specs, mode=None):
     guards, guard_warns = pt_guards.load_guards(os.path.join(HERE, "guards.json"))
     if pt_guards.us_holiday_calendar_stale(datetime.now(timezone.utc), guards):
         _hs = (f"us_holiday_no_new=ON 但 {datetime.now(timezone.utc).year} 不在硬編假日表 "
@@ -903,7 +903,9 @@ def _load_config_and_lanes(specs):
         if _added:
             print(f"  [extra_lanes] loaded {len(_added)} extra lane(s): {', '.join(_added)}")
 
-    if guards.get("research_lanes"):
+    _res_on = bool(guards.get("research_lanes")) or (
+        bool(guards.get("research_lanes_paper")) and mode == "paper")
+    if _res_on:
         _res_specs, _res_warns = pt_guards.load_research_lane_specs(
             os.path.join(HERE, "research_lanes.json"), assert_spec_keys=qr_core.assert_spec_keys)
         for _w in _res_warns:
@@ -1185,7 +1187,7 @@ def _bootstrap(specs, mode, webhook, key, secret, portfolio_path):
     hb_path = os.path.join(LOG_DIR, f"live_{mode}_heartbeat.json")
     st = load_state(state_path)
 
-    specs, guards, guard_warns, weekend_lane_ids = _load_config_and_lanes(specs)
+    specs, guards, guard_warns, weekend_lane_ids = _load_config_and_lanes(specs, mode=mode)
 
     if mode == "paper":
         if not guards.get("paper_push", False):

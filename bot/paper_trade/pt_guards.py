@@ -37,6 +37,7 @@ DEFAULTS = {
     "extra_lanes": False,
     "weekend_crypto_lanes": False,
     "research_lanes": False,
+    "research_lanes_paper": False,
     "paper_push": False,
     "paper_webhook": "",
     "startup_reconcile": False,
