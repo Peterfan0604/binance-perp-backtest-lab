@@ -903,6 +903,22 @@ def _load_config_and_lanes(specs):
         if _added:
             print(f"  [extra_lanes] loaded {len(_added)} extra lane(s): {', '.join(_added)}")
 
+    if guards.get("research_lanes"):
+        _res_specs, _res_warns = pt_guards.load_research_lane_specs(
+            os.path.join(HERE, "research_lanes.json"), assert_spec_keys=qr_core.assert_spec_keys)
+        for _w in _res_warns:
+            print(f"  [research_lanes] {_w}")
+            guard_warns = list(guard_warns) + [f"research_lanes: {_w}"]
+        _existing_ids = {s.get("id") for s in specs}
+        _added = []
+        for _s in _res_specs:
+            if _s.get("id") in _existing_ids:
+                continue
+            specs = list(specs) + [_s]
+            _added.append(_s.get("id"))
+        if _added:
+            print(f"  [research_lanes] loaded {len(_added)} research lane(s): {', '.join(_added)}")
+
     weekend_lane_ids = set()
     if guards.get("weekend_crypto_lanes"):
         _wknd_specs, _wknd_warns = pt_guards.load_weekend_lane_specs(
@@ -970,6 +986,7 @@ def _init_equity_baseline(bx, st, mode, emit, webhook):
     else:
         st.setdefault("start_equity", PAPER_EQUITY)
         st.setdefault("equity", st["start_equity"])
+        st.setdefault("realized_equity", st["equity"])
     st.setdefault("pos", {})
     st.setdefault("stats", {})
 
@@ -1170,6 +1187,12 @@ def _bootstrap(specs, mode, webhook, key, secret, portfolio_path):
 
     specs, guards, guard_warns, weekend_lane_ids = _load_config_and_lanes(specs)
 
+    if mode == "paper":
+        if not guards.get("paper_push", False):
+            webhook = ""
+        elif guards.get("paper_webhook"):
+            webhook = guards["paper_webhook"]
+
     filt = symbol_filters()
     bx = Binance(key, secret) if mode == "real" else None
 
@@ -1335,6 +1358,26 @@ def _refresh_equity(ctx):
         _stamp_equity(ctx.st, ctx.bx.account_equity(), "api")
     except Exception as e:
         ctx.emit({"type": "equity_refresh_err", "err": str(e)[:120]})
+
+
+def _refresh_equity_paper(ctx, diag):
+    if ctx.mode != "paper":
+        return
+    st = ctx.st
+    realized = st.get("realized_equity", st.get("equity", st.get("start_equity", 0)))
+    upnl = 0.0
+    for sid, pos in list(st["pos"].items()):
+        if not isinstance(pos, dict):
+            continue
+        d_lane = diag.get(sid) or {}
+        cur = d_lane.get("cur_close") or d_lane.get("close")
+        if cur is None:
+            continue
+        try:
+            upnl += (float(cur) - float(pos["entry"])) * float(pos["qty"]) * (1.0 if int(pos["dir"]) == 1 else -1.0)
+        except (KeyError, TypeError, ValueError):
+            pass
+    _stamp_equity(st, realized + upnl, "paper_sim")
 
 
 def _check_kill_switch(ctx):
@@ -1825,7 +1868,9 @@ def _settle_close(ctx, sid, sym, pos, pos_ps, exit_px, reason):
         except Exception:
             _stamp_equity(st, st.get("equity", st["start_equity"]) + pnl, "estimate")
     else:
-        _stamp_equity(st, st.get("equity", st["start_equity"]) + pnl, "paper_sim")
+        new_realized = st.get("realized_equity", st.get("start_equity", 0)) + pnl
+        st["realized_equity"] = new_realized
+        _stamp_equity(st, new_realized, "paper_sim")
     queued = (mode == "real" and not pnl_actual and guards.get("settle_pending_queue")
               and _queue_pending(ctx, sid, sym, pos, pos_ps, reason, fund_usdt, pnl))
     if not queued:
@@ -2129,6 +2174,7 @@ def _run_lane(ctx, sid, spec, diag, close_hints):
     sig_txt = "funding_unavailable" if not funding_ok else \
               ("LONG" if d == 1 else "SHORT" if d == -1 else "flat")
     diag[sid] = {"bar": bar_t, "close": round(last_close, 6),
+                 "cur_close": round(float(df["close"].iloc[-1]), 6),
                  "signal": sig_txt, "atr_ok": av is not None, "in_pos": bool(pos)}
 
     if pos:
@@ -2175,7 +2221,14 @@ def _print_proof_of_life(ctx, diag):
         active = [k for k, v in diag.items() if isinstance(v, dict) and v.get("signal") in ("LONG", "SHORT")]
         errs = [k for k, v in diag.items() if isinstance(v, dict) and "error" in v]
         nopen = len([k for k, v in st["pos"].items() if isinstance(v, dict)])
-        line = f"[{now_iso()[11:19]}] {ctx.mode}: {len(ctx.lanes)} lanes evaluated, {nopen} open, eq={st.get('equity', 0):.2f}"
+        eq = st.get("equity", 0)
+        if ctx.mode == "paper" and nopen:
+            realized = st.get("realized_equity", eq)
+            upnl = eq - realized
+            sign = "+" if upnl >= 0 else ""
+            line = f"[{now_iso()[11:19]}] {ctx.mode}: {len(ctx.lanes)} lanes evaluated, {nopen} open, eq={eq:.2f}(unreal {sign}{upnl:.2f})"
+        else:
+            line = f"[{now_iso()[11:19]}] {ctx.mode}: {len(ctx.lanes)} lanes evaluated, {nopen} open, eq={eq:.2f}"
         if ctx.mode == "real":
             age = _iso_age_s(st.get("equity_ts"))
             if st.get("equity_src") != "api" or age is None or age > EQUITY_FRESH_S:
@@ -2208,6 +2261,7 @@ def _tick(ctx):
             diag[sid] = {"error": f"{type(e).__name__}: {e}"}
             ctx.emit({"type": "error", "lane": sid, "err": f"{type(e).__name__}: {e}"})
             print(f"[{sid}] err {type(e).__name__}: {e}")
+    _refresh_equity_paper(ctx, diag)
     _write_heartbeat(ctx, diag)
     save_state(ctx.state_path, ctx.st)
     _print_proof_of_life(ctx, diag)

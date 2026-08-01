@@ -610,6 +610,10 @@ def load_extra_lane_specs(path, assert_spec_keys=None):
     return _load_lane_specs(path, assert_spec_keys, "extra_lanes.json", "額外 lane")
 
 
+def load_research_lane_specs(path, assert_spec_keys=None):
+    return _load_lane_specs(path, assert_spec_keys, "research_lanes.json", "研究 lane")
+
+
 def trail_replace_decision(direction, new_sl, cur_px, policy):
     if cur_px is None or cur_px <= 0:
         return "PROCEED"
