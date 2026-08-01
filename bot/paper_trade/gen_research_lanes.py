@@ -259,7 +259,7 @@ def write_output(output_path, lanes, args_meta, overwrite, existing_lanes):
     obj = {
         "_readme": (
             f"研究 lane({datetime.now(timezone.utc).strftime('%Y-%m-%d')},"
-            "由 tmp/gen_research_lanes.py 生成)。"
+            "由 paper_trade/gen_research_lanes.py 生成)。"
             "獨立 additive 來源,**絕不寫入 Champion stock_portfolio.json**。"
             f"僅在 guards.json `research_lanes: true` 時載入。"
             f"risk_pct={args_meta['risk_pct']}(低於 Champion 0.01,定位為觀察期)。"
