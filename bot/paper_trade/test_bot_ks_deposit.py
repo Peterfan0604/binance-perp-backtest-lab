@@ -213,8 +213,10 @@ _orig_push = lt.discord_push
 lt.discord_push = lambda w, c: _pushes.append(c)
 try:
     _bx15.transfers = [T("500")]
+    lt._bump_tick_seq()
     lt._check_bot_kill_switch(_ctx15)
     _st15["bot_day"]["realized"] = -30.0
+    lt._bump_tick_seq()
     lt._check_bot_kill_switch(_ctx15)
 finally:
     lt.discord_push = _orig_push

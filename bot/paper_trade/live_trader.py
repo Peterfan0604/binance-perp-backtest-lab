@@ -6,6 +6,7 @@ import hmac
 import json
 import math
 import os
+import re
 import sys
 import time
 import types
@@ -74,6 +75,54 @@ def load_creds():
         except Exception:
             pass
     return key, secret, webhook
+
+
+def load_accounts():
+    key, secret, webhook = load_creds()
+    accounts = [{"tag": "main", "key": key, "secret": secret,
+                 "webhook": webhook, "risk_scale": 1.0}]
+    seen_tags = {"main"}
+    seen_keys = {key} if key else set()
+    if os.path.exists(CONFIG_INI):
+        cp = configparser.ConfigParser()
+        try:
+            cp.read(CONFIG_INI, encoding="utf-8")
+        except Exception:
+            return accounts, webhook
+        for sec in cp.sections():
+            if not sec.startswith("account:"):
+                continue
+            tag = sec.split(":", 1)[1].strip()
+            if not tag or not re.fullmatch(r"[A-Za-z0-9_-]+", tag) or tag.lower() == "main":
+                print(f"  [accounts] 區段 [{sec}] tag 非法(限 A-Za-z0-9_-,且不可為 main)→ 跳過")
+                continue
+            if tag.lower() in seen_tags:
+                print(f"  [accounts] [{sec}] tag 重複(不分大小寫;state 檔會互相覆寫)→ 跳過")
+                continue
+            if not cp.getboolean(sec, "enabled", fallback=True):
+                print(f"  [accounts] [{sec}] enabled=false → 跳過")
+                continue
+            a_key = cp.get(sec, "api_key", fallback="").strip()
+            a_secret = cp.get(sec, "api_secret", fallback="").strip()
+            if not a_key or not a_secret:
+                print(f"  [accounts] [{sec}] 缺 api_key/api_secret → 跳過")
+                continue
+            if a_key in seen_keys:
+                print(f"  [accounts] [{sec}] api_key 與其他帳戶重複(兩個 ctx 打同一帳戶=錯帳)→ 跳過")
+                continue
+            try:
+                a_scale = float(cp.get(sec, "risk_scale", fallback="1.0"))
+                if not (a_scale > 0):
+                    raise ValueError(a_scale)
+            except (TypeError, ValueError):
+                print(f"  [accounts] [{sec}] risk_scale 非法 → 跳過(不套 1.0 靜默放行,部位大小是風險決策)")
+                continue
+            seen_tags.add(tag.lower())
+            seen_keys.add(a_key)
+            accounts.append({"tag": tag, "key": a_key, "secret": a_secret,
+                             "webhook": cp.get(sec, "webhook", fallback="").strip() or webhook,
+                             "risk_scale": a_scale})
+    return accounts, webhook
 
 
 def discord_push(webhook, content):
@@ -1181,10 +1230,11 @@ def _cleanup_stale_state(ctx):
             print(f"  [cleanup] dropped stale entry {key}")
 
 
-def _bootstrap(specs, mode, webhook, key, secret, portfolio_path):
-    state_path = os.path.join(LOG_DIR, f"live_{mode}_state.json")
-    log_path = os.path.join(LOG_DIR, f"live_{mode}_log.jsonl")
-    hb_path = os.path.join(LOG_DIR, f"live_{mode}_heartbeat.json")
+def _bootstrap(specs, mode, webhook, key, secret, portfolio_path, acct_tag="", risk_scale=1.0, shared=None):
+    _seg = f"_{acct_tag}" if acct_tag else ""
+    state_path = os.path.join(LOG_DIR, f"live_{mode}{_seg}_state.json")
+    log_path = os.path.join(LOG_DIR, f"live_{mode}{_seg}_log.jsonl")
+    hb_path = os.path.join(LOG_DIR, f"live_{mode}{_seg}_heartbeat.json")
     st = load_state(state_path)
 
     specs, guards, guard_warns, weekend_lane_ids = _load_config_and_lanes(specs, mode=mode)
@@ -1195,7 +1245,7 @@ def _bootstrap(specs, mode, webhook, key, secret, portfolio_path):
         elif guards.get("paper_webhook"):
             webhook = guards["paper_webhook"]
 
-    filt = symbol_filters()
+    filt = shared.filt if shared is not None else symbol_filters()
     bx = Binance(key, secret) if mode == "real" else None
 
     if filt:
@@ -1223,10 +1273,11 @@ def _bootstrap(specs, mode, webhook, key, secret, portfolio_path):
         open(log_path, "a", encoding="utf-8").write(
             json.dumps({"ts": now_iso(), **obj}, ensure_ascii=False) + "\n")
 
-    global _PUBLIC_RL_CFG, _PUBLIC_EMIT
     _rl_cfg = {k: guards.get(k, pt_rategate.RL_DEFAULTS[k]) for k in pt_rategate.RL_DEFAULTS}
-    _PUBLIC_RL_CFG = _rl_cfg
-    _PUBLIC_EMIT = emit
+    if not acct_tag:
+        global _PUBLIC_RL_CFG, _PUBLIC_EMIT
+        _PUBLIC_RL_CFG = _rl_cfg
+        _PUBLIC_EMIT = emit
     if bx is not None:
         bx.rl_cfg = _rl_cfg
         bx.emit = emit
@@ -1287,16 +1338,18 @@ def _bootstrap(specs, mode, webhook, key, secret, portfolio_path):
           "portfolio_md5": _md5_file(portfolio_path) if portfolio_path else None,
           "portfolio_path": portfolio_path,
           "pid": os.getpid(), "started_utc": now_iso(),
+          "acct": acct_tag or "main",
           "guards_enabled": pt_guards.enabled_flags(guards)}
     emit({"type": "fingerprint", **fp})
-    print(f"live_trader [{mode}] {len(specs)} lanes; start_equity={st['start_equity']}")
+    _mode_tag = f"{mode}:{acct_tag}" if acct_tag else mode
+    print(f"live_trader [{_mode_tag}] {len(specs)} lanes; start_equity={st['start_equity']}")
     if guards.get("mask_equity_push"):
-        discord_push(webhook, f"🟢 live_trader 啟動 [{mode}] — {len(specs)} 條")
+        discord_push(webhook, f"🟢 live_trader 啟動 [{_mode_tag}] — {len(specs)} 條")
     else:
-        discord_push(webhook, f"🟢 live_trader 啟動 [{mode}] — {len(specs)} 條,起始權益 {st['start_equity']:.2f} USDT")
+        discord_push(webhook, f"🟢 live_trader 啟動 [{_mode_tag}] — {len(specs)} 條,起始權益 {st['start_equity']:.2f} USDT")
     lanes = {s["id"]: s for s in specs}
 
-    wsk = _start_wsklines(specs, guards, emit, webhook)
+    wsk = shared.wsk if shared is not None else _start_wsklines(specs, guards, emit, webhook)
 
     ctx = types.SimpleNamespace(
         mode=mode, webhook=webhook, specs=specs, lanes=lanes, guards=guards,
@@ -1307,21 +1360,26 @@ def _bootstrap(specs, mode, webhook, key, secret, portfolio_path):
         ks_pushed_day=None, day_pnl=None, ks_tripped=False,
         reserved_symbols=reserved_symbols, reserved_sides=reserved_sides,
         bot_ks_pushed_day=None, bot_ks_tripped=False, bot_day_pnl=None, bot_day_limit=None,
-        cmd_path=os.path.join(LOG_DIR, "bot_cmd.json"), entries_paused=False)
+        cmd_path=os.path.join(LOG_DIR, "bot_cmd.json"), entries_paused=False,
+        acct_tag=acct_tag, risk_scale=float(risk_scale or 1.0))
     _cleanup_stale_state(ctx)
     return ctx
 
 
 def _drain_bot_commands(ctx):
-    p = ctx.cmd_path
-    if not os.path.exists(p):
-        return
-    try:
-        with open(p, encoding="utf-8") as f:
-            obj = json.load(f)
-        os.remove(p)
-    except Exception:
-        return
+    obj = ctx.__dict__.pop("pending_cmd", None)
+    if obj is None:
+        if getattr(ctx, "cmd_broadcast_only", False):
+            return
+        p = ctx.cmd_path
+        if not os.path.exists(p):
+            return
+        try:
+            with open(p, encoding="utf-8") as f:
+                obj = json.load(f)
+            os.remove(p)
+        except Exception:
+            return
     cmd = obj.get("cmd", "")
     user = obj.get("user", "?")
     if cmd == "pause":
@@ -1499,6 +1557,23 @@ def _refresh_bot_day_transfers(ctx, bd, dk, urgent):
     return False
 
 
+_TICK_SEQ = 0
+_MARKS_CACHE = {"seq": None, "data": None}
+
+
+def _bump_tick_seq():
+    global _TICK_SEQ
+    _TICK_SEQ += 1
+
+
+def _cached_mark_prices(bx):
+    if _MARKS_CACHE["seq"] == _TICK_SEQ and _MARKS_CACHE["data"] is not None:
+        return _MARKS_CACHE["data"]
+    data = bx.mark_prices()
+    _MARKS_CACHE["seq"], _MARKS_CACHE["data"] = _TICK_SEQ, data
+    return data
+
+
 def _check_bot_kill_switch(ctx):
     ctx.bot_ks_tripped = False
     ctx.bot_day_pnl = None
@@ -1514,7 +1589,7 @@ def _check_bot_kill_switch(ctx):
     if not (ctx.mode == "real" and bx and (pct > 0 or usdt > 0)):
         return
     try:
-        marks = bx.mark_prices()
+        marks = _cached_mark_prices(bx)
     except Exception as e:
         emit({"type": "bot_ks_marks_err", "err": str(e)[:120]})
         return
@@ -1882,7 +1957,8 @@ def _settle_close(ctx, sid, sym, pos, pos_ps, exit_px, reason):
                   pending=(mode == "real" and not pnl_actual),
                   masked=guards.get("mask_equity_push", False),
                   notional=pos.get("notional", 0.0),
-                  tid=(pos.get("_tid") if queued else None), booked=(not queued))
+                  tid=(pos.get("_tid") if queued else None), booked=(not queued),
+                  acct=getattr(ctx, "acct_tag", ""))
 
 
 def _book_close(ctx, sid, pnl, fund_usdt, day_key=None):
@@ -2098,7 +2174,11 @@ def _try_entry(ctx, sid, spec, d, av, bar_t, last_close, filt_row):
     sl = round_tick(sl, tick)
     tp = round_tick(tp, tick) if tp is not None else None
     eq = st["equity"] if mode != "real" else (bx.usdt_balance() if bx else st["equity"])
-    qty, why = size_qty(eq, entry, sl, float(spec.get("risk_pct", 0.005)),
+    _rp = float(spec.get("risk_pct", 0.005)) * float(getattr(ctx, "risk_scale", 1.0) or 1.0)
+    if _rp > MAX_RISK_PCT:
+        emit({"type": "risk_scale_clamped", "lane": sid, "requested": round(_rp, 4),
+              "applied": MAX_RISK_PCT, "risk_scale": getattr(ctx, "risk_scale", 1.0)})
+    qty, why = size_qty(eq, entry, sl, min(_rp, MAX_RISK_PCT),
                         step, min_qty, min_notional, ctx.lev_map.get(sym, LEVERAGE))
     if qty <= 0:
         emit({"type": "skip", "lane": sid, "reason": why, "equity": round(eq, 4)})
@@ -2198,7 +2278,8 @@ def _write_heartbeat(ctx, diag):
               for sid, s in st.get("stats", {}).items()}
         eq_ts = st.get("equity_ts")
         eq_src = st.get("equity_src") or ("paper_sim" if ctx.mode != "real" else None)
-        hb = {"ts": now_iso(), "mode": ctx.mode, "equity": round(st.get("equity", 0), 2),
+        hb = {"ts": now_iso(), "mode": ctx.mode, "acct": getattr(ctx, "acct_tag", "") or "main",
+              "equity": round(st.get("equity", 0), 2),
               "equity_ts": eq_ts, "equity_src": eq_src, "equity_age_s": _iso_age_s(eq_ts),
               "day_start_equity": st.get("day_start_equity"),
               "day_pnl_pct": (round(ctx.day_pnl, 3) if ctx.day_pnl is not None else None),
@@ -2224,13 +2305,14 @@ def _print_proof_of_life(ctx, diag):
         errs = [k for k, v in diag.items() if isinstance(v, dict) and "error" in v]
         nopen = len([k for k, v in st["pos"].items() if isinstance(v, dict)])
         eq = st.get("equity", 0)
+        _pt = ctx.mode + (f":{ctx.acct_tag}" if getattr(ctx, "acct_tag", "") else "")
         if ctx.mode == "paper" and nopen:
             realized = st.get("realized_equity", eq)
             upnl = eq - realized
             sign = "+" if upnl >= 0 else ""
-            line = f"[{now_iso()[11:19]}] {ctx.mode}: {len(ctx.lanes)} lanes evaluated, {nopen} open, eq={eq:.2f}(unreal {sign}{upnl:.2f})"
+            line = f"[{now_iso()[11:19]}] {_pt}: {len(ctx.lanes)} lanes evaluated, {nopen} open, eq={eq:.2f}(unreal {sign}{upnl:.2f})"
         else:
-            line = f"[{now_iso()[11:19]}] {ctx.mode}: {len(ctx.lanes)} lanes evaluated, {nopen} open, eq={eq:.2f}"
+            line = f"[{now_iso()[11:19]}] {_pt}: {len(ctx.lanes)} lanes evaluated, {nopen} open, eq={eq:.2f}"
         if ctx.mode == "real":
             age = _iso_age_s(st.get("equity_ts"))
             if st.get("equity_src") != "api" or age is None or age > EQUITY_FRESH_S:
@@ -2269,17 +2351,81 @@ def _tick(ctx):
     _print_proof_of_life(ctx, diag)
 
 
-def run(specs, mode, webhook, key, secret, interval_s=60, portfolio_path=None):
-    ctx = _bootstrap(specs, mode, webhook, key, secret, portfolio_path)
+def run(specs, mode, webhook, key, secret, interval_s=60, portfolio_path=None, accounts=None):
+    if not accounts:
+        ctxs = [_bootstrap(specs, mode, webhook, key, secret, portfolio_path)]
+    else:
+        ctxs, shared = [], None
+        for i, a in enumerate(accounts):
+            try:
+                ctx = _bootstrap(specs, mode, a.get("webhook") or webhook, a["key"], a["secret"],
+                                 portfolio_path, acct_tag=("" if i == 0 else a["tag"]),
+                                 risk_scale=a.get("risk_scale", 1.0), shared=shared)
+            except Exception as e:
+                if i == 0:
+                    raise
+                msg = f"🛑 帳戶 [{a['tag']}] bootstrap 失敗({type(e).__name__}: {str(e)[:120]})→ 本次啟動跳過該帳戶,其餘照跑"
+                print(f"  [accounts] {msg}")
+                discord_push(a.get("webhook") or webhook, msg)
+                if ctxs:
+                    try:
+                        ctxs[0].emit({"type": "acct_bootstrap_error", "acct": a["tag"],
+                                      "err": f"{type(e).__name__}: {str(e)[:200]}"})
+                    except Exception:
+                        pass
+                continue
+            if shared is None:
+                shared = types.SimpleNamespace(filt=ctx.filt, wsk=ctx.wsk)
+            ctxs.append(ctx)
+    multi = len(ctxs) > 1
+    if multi:
+        for ctx in ctxs:
+            ctx.cmd_broadcast_only = True
     while True:
-        _tick(ctx)
+        _bump_tick_seq()
+        cmd_obj = _read_bot_command(ctxs[0].cmd_path) if multi else None
+        for ctx in ctxs:
+            if cmd_obj is not None:
+                ctx.pending_cmd = cmd_obj
+            try:
+                _tick(ctx)
+            except Exception as e:
+                if not multi:
+                    raise
+                _atag = ctx.acct_tag or "main"
+                print(f"[{_atag}] tick err {type(e).__name__}: {e}")
+                try:
+                    ctx.emit({"type": "tick_error", "acct": _atag,
+                              "err": f"{type(e).__name__}: {e}"})
+                except Exception:
+                    pass
+                if not getattr(ctx, "tick_err_pushed", False):
+                    ctx.tick_err_pushed = True
+                    discord_push(ctx.webhook, f"🛑 [{_atag}] tick 連續失敗中(首報):{type(e).__name__}: {str(e)[:120]}")
+                continue
+            if getattr(ctx, "tick_err_pushed", False):
+                ctx.tick_err_pushed = False
+                discord_push(ctx.webhook, f"🟢 [{ctx.acct_tag or 'main'}] tick 已恢復")
         time.sleep(interval_s)
 
 
+def _read_bot_command(cmd_path):
+    if not os.path.exists(cmd_path):
+        return None
+    try:
+        with open(cmd_path, encoding="utf-8") as f:
+            obj = json.load(f)
+        os.remove(cmd_path)
+        return obj
+    except Exception:
+        return None
+
+
 def _close_notify(emit, webhook, st, sid, sym, pos, reason, pnl, fund=0.0, actual=False, pending=False, masked=False, notional=0.0,
-                  tid=None, booked=True):
+                  tid=None, booked=True, acct=""):
     roi = (st["equity"] / st["start_equity"] - 1.0) * 100 if st.get("start_equity") else 0.0
     side_txt = "LONG" if pos["dir"] == 1 else "SHORT"
+    _atag = f"[{acct}]" if acct else ""
     label = "已實現損益" if actual else ("估計損益(待對帳)" if pending else "估計損益")
     extra = {} if booked else {"booked": False}
     if tid:
@@ -2288,11 +2434,11 @@ def _close_notify(emit, webhook, st, sid, sym, pos, reason, pnl, fund=0.0, actua
           ("pnl" if actual else "pnl_est"): round(pnl, 4), "funding": round(fund, 4), "equity": round(st["equity"], 2),
           "notional": round(float(notional), 2), **extra})
     if masked:
-        discord_push(webhook, pt_guards.mask_close_push(sym, side_txt, reason, pnl, pos.get("notional") or 0.0, roi, True))
-        discord_push(webhook, f"💰 ROI {roi:+.2f}%(自起始)")
+        discord_push(webhook, _atag + pt_guards.mask_close_push(sym, side_txt, reason, pnl, pos.get("notional") or 0.0, roi, True))
+        discord_push(webhook, f"{_atag}💰 ROI {roi:+.2f}%(自起始)")
     else:
-        discord_push(webhook, f"📕 [CLOSE] {sym} {side_txt} {reason} | {label} {pnl:+.2f} USDT(含資費 {fund:+.3f})")
-        discord_push(webhook, f"💰 帳戶總權益 {st['equity']:.2f} USDT | ROI {roi:+.2f}%(自起始)")
+        discord_push(webhook, f"{_atag}📕 [CLOSE] {sym} {side_txt} {reason} | {label} {pnl:+.2f} USDT(含資費 {fund:+.3f})")
+        discord_push(webhook, f"{_atag}💰 帳戶總權益 {st['equity']:.2f} USDT | ROI {roi:+.2f}%(自起始)")
 
 
 def load_specs(path):
@@ -2342,11 +2488,17 @@ def main():
     ap.add_argument("--mode", choices=["paper", "real"], default="paper")
     ap.add_argument("--interval", type=int, default=60)
     args = ap.parse_args()
-    key, secret, webhook = load_creds()
+    accounts, webhook = load_accounts()
+    key, secret = accounts[0]["key"], accounts[0]["secret"]
     if args.mode == "real" and (not key or not secret):
         print("real mode needs config.ini api_key/api_secret; abort."); sys.exit(1)
     specs = load_specs(args.portfolio)
-    run(specs, args.mode, webhook, key, secret, args.interval, portfolio_path=args.portfolio)
+    multi = accounts if (args.mode == "real" and len(accounts) > 1) else None
+    if multi:
+        _parts = [a["tag"] + (f"(x{a['risk_scale']})" if a["risk_scale"] != 1.0 else "") for a in multi]
+        print(f"[accounts] 多帳戶鏡像:{', '.join(_parts)}")
+    run(specs, args.mode, webhook, key, secret, args.interval, portfolio_path=args.portfolio,
+        accounts=multi)
 
 
 if __name__ == "__main__":
