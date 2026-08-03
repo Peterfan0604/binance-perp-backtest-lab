@@ -233,6 +233,94 @@ def parse_selection(s, max_rank):
     return selected
 
 
+_CHECKLIST_FALLBACK = "_fallback_"
+
+
+def _checklist_select(visible, existing_ids):
+    if not visible:
+        return _CHECKLIST_FALLBACK
+
+    _cleanup = None
+    try:
+        import msvcrt as _m
+        def _read_key():
+            ch = _m.getwch()
+            if ch in ('\xe0', '\x00'):
+                ch2 = _m.getwch()
+                if ch2 == 'H': return 'up'
+                if ch2 == 'P': return 'down'
+                return None
+            return ch
+    except ImportError:
+        try:
+            import tty as _tty, termios as _termios
+            _fd = sys.stdin.fileno()
+            _old = _termios.tcgetattr(_fd)
+            _tty.setraw(_fd)
+            _cleanup = lambda: _termios.tcsetattr(_fd, _termios.TCSADRAIN, _old)
+            def _read_key():
+                ch = sys.stdin.read(1)
+                if ch == '\x1b':
+                    ch2 = sys.stdin.read(1)
+                    if ch2 == '[':
+                        ch3 = sys.stdin.read(1)
+                        if ch3 == 'A': return 'up'
+                        if ch3 == 'B': return 'down'
+                return ch
+        except Exception:
+            return _CHECKLIST_FALLBACK
+
+    def _render(cursor, checked):
+        lines = []
+        lines.append(BOLD("  選擇要加入的 Lane（↑↓ 移動，Space 勾選，Enter 確認，A 全選，N 清除，Q 取消）"))
+        lines.append("")
+        for i, (rank, r) in enumerate(visible):
+            lane_id = make_lane_id(r["symbol"], r["interval"], r["strategy"])
+            already = lane_id in existing_ids
+            oos_pct = r["oos"].get("total", 0.0) * 100
+            ptr = "►" if i == cursor else " "
+            box = "[x]" if rank in checked else "[ ]"
+            pct_str = f"{'+' if oos_pct >= 0 else ''}{oos_pct:.1f}%"
+            line = f"  {ptr} {box}  #{rank:>2}  {lane_id:<40}  {pct_str:>7}"
+            if already:
+                line = GRAY(line + "  [已有]")
+            lines.append(line)
+        lines.append("")
+        lines.append(GRAY(f"  已選 {len(checked)} / {len(visible)} 筆"))
+        return lines
+
+    cursor, checked = 0, set()
+    init = _render(cursor, checked)
+    n = len(init)
+    print("\n".join(init), flush=True)
+
+    try:
+        while True:
+            key = _read_key()
+            if key == 'up':
+                cursor = (cursor - 1) % len(visible)
+            elif key == 'down':
+                cursor = (cursor + 1) % len(visible)
+            elif key == ' ':
+                rank = visible[cursor][0]
+                checked.discard(rank) if rank in checked else checked.add(rank)
+            elif key in ('a', 'A'):
+                checked = {rank for rank, _ in visible}
+            elif key in ('n', 'N', 'c', 'C'):
+                checked = set()
+            elif key in ('\r', '\n'):
+                return checked
+            elif key in ('q', 'Q', '\x1b'):
+                return None
+            else:
+                continue
+            sys.stdout.write(f"\x1b[{n}A" + "\n".join(_render(cursor, checked)) + "\n")
+            sys.stdout.flush()
+    finally:
+        if _cleanup:
+            _cleanup()
+
+
 def load_existing(output_path):
     if not os.path.exists(output_path):
         return [], set()
@@ -349,6 +437,24 @@ def main():
     if args.auto is not None:
         sel_str = args.auto
         print(f"[auto] 選取: {sel_str!r}")
+        selected_ranks = parse_selection(sel_str, len(candidates))
+    elif sys.stdin.isatty():
+        result = _checklist_select(candidates[:show_n], existing_ids)
+        if result == _CHECKLIST_FALLBACK:
+            try:
+                sel_str = input(
+                    f"選擇要加入的策略 "
+                    f"(範例: 1-3,5,8 | all | q 取消) [{len(candidates)} 筆可選]: "
+                ).strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\n[取消]")
+                return
+            selected_ranks = parse_selection(sel_str, len(candidates))
+        elif result is None:
+            print("[取消]")
+            return
+        else:
+            selected_ranks = result
     else:
         try:
             sel_str = input(
@@ -358,8 +464,8 @@ def main():
         except (EOFError, KeyboardInterrupt):
             print("\n[取消]")
             return
+        selected_ranks = parse_selection(sel_str, len(candidates))
 
-    selected_ranks = parse_selection(sel_str, len(candidates))
     if selected_ranks is None:
         print("[取消]")
         return
