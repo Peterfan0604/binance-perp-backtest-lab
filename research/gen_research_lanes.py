@@ -158,27 +158,13 @@ def result_to_lane(r, rank, risk_pct, suffix=""):
     }
 
 
-def _fmt_pct(v, warn_threshold=None, bad_threshold=None, higher_is_bad=False):
-    s = f"{'+' if v >= 0 else ''}{v:.1f}%"
-    if warn_threshold is not None and bad_threshold is not None:
-        if higher_is_bad:
-            if v >= bad_threshold:
-                return RED(s)
-            elif v >= warn_threshold:
-                return YELLOW(s)
-        else:
-            if v <= bad_threshold:
-                return RED(s)
-            elif v <= warn_threshold:
-                return YELLOW(s)
-    return s
+def _mdd_color(v):
+    return RED if v >= 25 else YELLOW if v >= 15 else None
 
 
 def print_table(candidates, existing_ids, show_n):
-    header = (
-        f"  {'#':>3}  {'策略 ID':<38}  {'OOS%':>7}  {'n':>4}  "
-        f"{'tstat':>6}  {'robust':>7}  {'ev_lcb':>8}  {'MDD':>6}  CI"
-    )
+    header = (f"  {'#':>3}  {'Lane ID':<38}  {'OOS%':>7}  {'n':>4}  "
+              f"{'tstat':>6}  {'robust':>6}  {'ev_lcb':>8}  {'MDD%':>6}  CI  note")
     print()
     print(BOLD(header))
     print("  " + "─" * (len(header) - 2))
@@ -196,19 +182,32 @@ def print_table(candidates, existing_ids, show_n):
         mdd_pct   = oos.get("maxdd", 0.0) * 100
         ci        = "✓" if oos.get("ci_excludes_zero") else "·"
 
-        total_s  = _fmt_pct(total_pct)
-        n_s      = YELLOW(f"{n:4d}") if n < 15 else f"{n:4d}"
-        tstat_s  = (RED if tstat < 1.0 else YELLOW if tstat < 1.6 else GREEN)(f"{tstat:6.2f}")
-        robust_s = (RED if robust < 0.1 else YELLOW if robust < 0.3 else str)(f"{robust:7.2f}")
-        ev_lcb_s = (GREEN if ev_lcb > 0 else GRAY)(f"{ev_lcb:+8.4f}")
-        mdd_s    = _fmt_pct(mdd_pct, warn_threshold=15, bad_threshold=25, higher_is_bad=True)
-        ci_s     = GREEN(ci) if ci == "✓" else GRAY(ci)
+        cols = {
+            "rank":   f"{rank:>3}",
+            "id":     f"{lane_id:<38}",
+            "total":  f"{'+' if total_pct >= 0 else ''}{total_pct:.1f}%".rjust(7),
+            "n":      f"{n:>4}",
+            "tstat":  f"{tstat:>6.2f}",
+            "robust": f"{robust:>6.2f}",
+            "ev_lcb": f"{ev_lcb:>+8.4f}",
+            "mdd":    f"{mdd_pct:.1f}%".rjust(6),
+            "ci":     ci,
+        }
 
-        id_str = GRAY(f"{lane_id:<38} [已有]") if already else f"{lane_id:<38}"
-        rank_s = GRAY(f"{rank:3d}") if already else f"{rank:3d}"
-
-        print(f"  {rank_s}  {id_str}  {total_s:>7}  {n_s}  "
-              f"{tstat_s}  {robust_s}  {ev_lcb_s}  {mdd_s:>6}  {ci_s}")
+        if already:
+            line = "  " + "  ".join(cols[k] for k in
+                                    ("rank", "id", "total", "n", "tstat", "robust", "ev_lcb", "mdd", "ci"))
+            print(GRAY(line + "  [已有]"))
+            continue
+        n_c      = YELLOW(cols["n"]) if n < 15 else cols["n"]
+        tstat_c  = (RED if tstat < 1.0 else YELLOW if tstat < 1.6 else GREEN)(cols["tstat"])
+        robust_c = (RED if robust < 0.1 else YELLOW if robust < 0.3 else str)(cols["robust"])
+        ev_lcb_c = (GREEN if ev_lcb > 0 else GRAY)(cols["ev_lcb"])
+        _mc      = _mdd_color(mdd_pct)
+        mdd_c    = _mc(cols["mdd"]) if _mc else cols["mdd"]
+        ci_c     = GREEN(ci) if ci == "✓" else GRAY(ci)
+        print(f"  {cols['rank']}  {cols['id']}  {cols['total']}  {n_c}  "
+              f"{tstat_c}  {robust_c}  {ev_lcb_c}  {mdd_c}  {ci_c}")
 
     if len(candidates) > show_n:
         print(GRAY(f"\n  … 另有 {len(candidates) - show_n} 筆未顯示（用 --show all 展開）"))
