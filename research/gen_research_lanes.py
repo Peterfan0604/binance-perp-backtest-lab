@@ -13,6 +13,12 @@ DEFAULT_OUTPUT = os.path.join(
     "source", "repos", "CryptoTrade", "CryptoTrade_papertrade",
     "paper_trade", "research_lanes.json",
 )
+_BOT_ROOT = os.path.join(
+    os.path.expanduser("~"),
+    "source", "repos", "CryptoTrade", "CryptoTrade_papertrade",
+)
+DEFAULT_STATE_PATH  = os.path.join(_BOT_ROOT, "logs", "live_paper_state.json")
+DEFAULT_LIVE_OUTPUT = os.path.join(HERE, "research_out", "stock_portfolio.json")
 
 def _ansi(code, text):
     return f"\033[{code}m{text}\033[0m"
@@ -236,7 +242,7 @@ def parse_selection(s, max_rank):
 _CHECKLIST_FALLBACK = "_fallback_"
 
 
-def _checklist_select(visible, existing_ids):
+def _checklist_select(visible, existing_ids, _get_id=None, _fmt_score=None):
     if not visible:
         return _CHECKLIST_FALLBACK
 
@@ -275,13 +281,19 @@ def _checklist_select(visible, existing_ids):
         lines.append(BOLD("  選擇要加入的 Lane（↑↓ 移動，Space 勾選，Enter 確認，A 全選，N 清除，Q 取消）"))
         lines.append("")
         for i, (rank, r) in enumerate(visible):
-            lane_id = make_lane_id(r["symbol"], r["interval"], r["strategy"])
-            already = lane_id in existing_ids
-            oos_pct = r["oos"].get("total", 0.0) * 100
+            if _get_id:
+                lane_id = _get_id(r)
+            else:
+                lane_id = make_lane_id(r["symbol"], r["interval"], r["strategy"])
+            already = lane_id in existing_ids or lane_id.lower() in {e.lower() for e in existing_ids}
+            if _fmt_score:
+                score_str = _fmt_score(r).rjust(10)
+            else:
+                oos_pct = r["oos"].get("total", 0.0) * 100
+                score_str = f"{'+' if oos_pct >= 0 else ''}{oos_pct:.1f}%".rjust(7)
             ptr = "►" if i == cursor else " "
             box = "[x]" if rank in checked else "[ ]"
-            pct_str = f"{'+' if oos_pct >= 0 else ''}{oos_pct:.1f}%"
-            line = f"  {ptr} {box}  #{rank:>2}  {lane_id:<40}  {pct_str:>7}"
+            line = f"  {ptr} {box}  #{rank:>2}  {lane_id:<40}  {score_str}"
             if already:
                 line = GRAY(line + "  [已有]")
             lines.append(line)
@@ -359,6 +371,227 @@ def write_output(output_path, lanes, args_meta, overwrite, existing_lanes):
     return merged, added
 
 
+def load_paper_state(path):
+    obj = json.load(open(path, encoding="utf-8"))
+    return obj.get("stats", obj.get("scoreboard", {}))
+
+
+def load_research_lane_specs(path):
+    obj = json.load(open(path, encoding="utf-8"))
+    portfolio = obj.get("portfolio", []) if isinstance(obj, dict) else obj
+    return {s["id"].lower(): s for s in portfolio if isinstance(s, dict) and "id" in s}
+
+
+def filter_paper_candidates(scoreboard, specs_by_id, min_trades, min_wr, min_realized):
+    out = []
+    for lane_id, sb in scoreboard.items():
+        spec = specs_by_id.get(lane_id.lower())
+        if spec is None:
+            continue
+        closed   = sb.get("closed", 0)
+        wins     = sb.get("wins", 0)
+        losses   = sb.get("losses", 0)
+        wr       = sb.get("win_rate", wins / closed if closed else 0.0)
+        realized = sb.get("realized", 0.0)
+        ev       = sb.get("ev_per_trade", realized / closed if closed else 0.0)
+        if closed < min_trades or wr < min_wr or realized < min_realized:
+            continue
+        out.append({"id": lane_id, "spec": spec, "closed": closed,
+                    "wins": wins, "losses": losses, "win_rate": wr,
+                    "realized": realized, "ev_per_trade": ev})
+    out.sort(key=lambda c: c["realized"], reverse=True)
+    return [(i + 1, c) for i, c in enumerate(out)]
+
+
+def print_paper_table(candidates, existing_live_ids, show_n):
+    header = (f"  {'#':>3}  {'Lane ID':<40}  {'Closed':>6}  {'W':>3}  {'L':>3}  "
+              f"{'WR%':>5}  {'Realized':>10}  {'EV/trade':>9}")
+    print()
+    print(BOLD(header))
+    print("  " + "─" * (len(header) - 2))
+    _existing_lower = {e.lower() for e in existing_live_ids}
+    for rank, c in candidates[:show_n]:
+        lane_id  = c["id"]
+        already  = lane_id in existing_live_ids or lane_id.lower() in _existing_lower
+        cols = {
+            "rank":     f"{rank:>3}",
+            "id":       f"{lane_id:<40}",
+            "closed":   f"{c['closed']:>6}",
+            "wins":     f"{c['wins']:>3}",
+            "losses":   f"{c['losses']:>3}",
+            "wr":       f"{c['win_rate']*100:.0f}%".rjust(5),
+            "realized": f"{'+' if c['realized'] >= 0 else ''}{c['realized']:.2f}".rjust(10),
+            "ev":       f"{'+' if c['ev_per_trade'] >= 0 else ''}{c['ev_per_trade']:.2f}".rjust(9),
+        }
+        if already:
+            line = "  " + "  ".join(cols[k] for k in ("rank","id","closed","wins","losses","wr","realized","ev"))
+            print(GRAY(line + "  [已有]"))
+            continue
+        wr_pct = c["win_rate"] * 100
+        wr_c   = (GREEN if wr_pct >= 60 else YELLOW if wr_pct >= 40 else RED)(cols["wr"])
+        rea_c  = (GREEN if c["realized"] > 0 else RED)(cols["realized"])
+        ev_c   = (GREEN if c["ev_per_trade"] > 0 else RED)(cols["ev"])
+        print(f"  {cols['rank']}  {cols['id']}  {cols['closed']}  {cols['wins']}  "
+              f"{cols['losses']}  {wr_c}  {rea_c}  {ev_c}")
+    if len(candidates) > show_n:
+        print(GRAY(f"\n  … 另有 {len(candidates) - show_n} 筆未顯示（用 --show all 展開）"))
+    print()
+
+
+def load_live_portfolio(path):
+    if not os.path.exists(path):
+        return [], set(), {}
+    try:
+        obj = json.load(open(path, encoding="utf-8"))
+        if isinstance(obj, list):
+            return obj, {s.get("id") for s in obj if isinstance(s, dict)}, {}
+        portfolio = obj.get("portfolio", [])
+        other = {k: v for k, v in obj.items() if k not in ("portfolio", "_generated")}
+        ids = {s.get("id") for s in portfolio if isinstance(s, dict)}
+        return portfolio, ids, other
+    except Exception:
+        return [], set(), {}
+
+
+def promote_lane(spec, risk_pct):
+    promoted = dict(spec)
+    promoted["risk_pct"] = risk_pct
+    promoted["source"] = (
+        f"paper2live_{datetime.now(timezone.utc).strftime('%Y-%m-%d')} "
+        f"| orig: {spec.get('source', '?')}"
+    )
+    return promoted
+
+
+def write_live_output(output_path, lanes, overwrite, existing_lanes, extra_keys):
+    merged = [] if overwrite else list(existing_lanes)
+    existing_ids_lower = {s.get("id", "").lower() for s in merged}
+    added = []
+    for lane in lanes:
+        if lane["id"].lower() not in existing_ids_lower:
+            merged.append(lane)
+            added.append(lane["id"])
+    obj = dict(extra_keys)
+    obj["_generated"] = {
+        "tool": "gen_research_lanes.py --to live",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    obj["portfolio"] = merged
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2, ensure_ascii=False)
+    return merged, added
+
+
+def _run_paper2live(args):
+    if not os.path.exists(args.state):
+        print(RED(f"[錯誤] 找不到 state: {args.state}"), file=sys.stderr); sys.exit(1)
+    if not os.path.exists(args.lanes):
+        print(RED(f"[錯誤] 找不到 lanes: {args.lanes}"), file=sys.stderr); sys.exit(1)
+
+    scoreboard   = load_paper_state(args.state)
+    specs_by_id  = load_research_lane_specs(args.lanes)
+    min_trades   = args.min_trades
+    min_wr       = args.min_wr or 0.0
+    min_realized = args.min_realized
+    candidates   = filter_paper_candidates(scoreboard, specs_by_id, min_trades, min_wr, min_realized)
+    show_n       = len(candidates) if args.show.lower() == "all" else int(args.show)
+
+    existing_lanes, existing_live_ids, extra_keys = load_live_portfolio(args.live_output)
+
+    print()
+    print(BOLD(f"[paper2live] scoreboard {len(scoreboard)} 條 → 符合條件 {len(candidates)} 條"))
+    print(GRAY(f"  篩選條件: min_trades={min_trades}  min_wr={min_wr*100:.0f}%  min_realized={min_realized:+.2f}"))
+    if existing_lanes:
+        print(GRAY(f"  [現有 live] {args.live_output} 已有 {len(existing_lanes)} 條"))
+    if args.risk_pct == 0.0025:
+        print(YELLOW("  [提示] risk_pct=0.0025（paper 觀察期值），live 通常 0.01+，請加 --risk-pct 0.01"))
+
+    print_paper_table(candidates, existing_live_ids, show_n)
+
+    if not candidates:
+        print(YELLOW("[提示] 沒有符合條件的候選")); return
+
+    def _get_id(r):    return r["id"]
+    def _fmt_score(r):
+        v = r["realized"]
+        return f"{'+' if v >= 0 else ''}{v:.2f}"
+
+    if args.auto is not None:
+        sel_str = args.auto
+        print(f"[auto] 選取: {sel_str!r}")
+        selected_ranks = parse_selection(sel_str, len(candidates))
+    elif sys.stdin.isatty():
+        result = _checklist_select(candidates[:show_n], existing_live_ids,
+                                   _get_id=_get_id, _fmt_score=_fmt_score)
+        if result == _CHECKLIST_FALLBACK:
+            try:
+                sel_str = input(f"選取排名 (1-3,5 | all | q): ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\n[取消]"); return
+            selected_ranks = parse_selection(sel_str, len(candidates))
+        elif result is None:
+            print("[取消]"); return
+        else:
+            selected_ranks = result
+    else:
+        try:
+            sel_str = input(f"選取排名 (1-3,5 | all | q): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n[取消]"); return
+        selected_ranks = parse_selection(sel_str, len(candidates))
+
+    if selected_ranks is None:
+        print("[取消]"); return
+    if not selected_ranks:
+        print(YELLOW("[提示] 未選任何項目")); return
+
+    chosen = [(rank, c) for rank, c in candidates if rank in selected_ranks]
+    if not chosen:
+        print(YELLOW("[提示] 選取範圍超出候選清單")); return
+
+    live_risk = args.risk_pct
+    lanes_to_add = [promote_lane(c["spec"], live_risk) for _, c in chosen]
+    _existing_lower = {e.lower() for e in existing_live_ids}
+    new_lanes, dup_lanes = [], []
+    for l in lanes_to_add:
+        (dup_lanes if l["id"].lower() in _existing_lower else new_lanes).append(l)
+
+    print(BOLD(f"\n[預覽] 選取 {len(lanes_to_add)} 條 lane（risk_pct={live_risk}）："))
+    for lane in new_lanes:
+        print(f"  {GREEN('✓')} {lane['id']:<42}  risk_pct={lane['risk_pct']}")
+    for lane in dup_lanes:
+        print(f"  {GRAY('–')} {GRAY(lane['id']+'  [已有，跳過]')}")
+
+    if not new_lanes:
+        print(YELLOW("[提示] 所選項目已全部存在於 live portfolio")); return
+
+    mode_str = "覆寫" if args.mode == "overwrite" else f"append（保留 {len(existing_lanes)} 條，再加 {len(new_lanes)} 條）"
+    print(f"\n寫入模式：{mode_str}\n輸出路徑：{args.live_output}")
+
+    if args.dry_run:
+        print(YELLOW("\n[dry-run] 不寫檔")); return
+
+    if args.auto is None:
+        try:
+            confirm = input("確認? [y/N]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\n[取消]"); return
+        if confirm != "y":
+            print("[取消]"); return
+    else:
+        print("[auto] 直接寫入")
+
+    merged, added = write_live_output(
+        args.live_output, new_lanes,
+        overwrite=(args.mode == "overwrite"),
+        existing_lanes=existing_lanes,
+        extra_keys=extra_keys,
+    )
+    print(GREEN(f"\n[完成] {args.live_output} 現有 {len(merged)} 條 lane（本次新增 {len(added)} 條）"))
+    print(GRAY("[提示] 重啟 bot 生效（--portfolio 指向此檔或確認預設路徑）"))
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         description="互動式選取 research 結果，遷移進 paper_trade/research_lanes.json",
@@ -387,6 +620,18 @@ def build_parser():
     p.add_argument("--auto",      default=None,             metavar="SEL",
                    help="跳過互動，直接套用選取（如 '1-3,5' 或 'all'）")
     p.add_argument("--dry-run",   action="store_true",      help="只印預覽，不寫檔")
+    p.add_argument("--to", choices=["paper", "live"], default="paper",
+                   help="目標：paper=research_lanes.json（預設）；live=stock_portfolio.json（paper 畢業）")
+    p.add_argument("--state",        default=DEFAULT_STATE_PATH,  metavar="PATH",
+                   help="live_paper_state.json 路徑（--to live）")
+    p.add_argument("--lanes",        default=DEFAULT_OUTPUT,       metavar="PATH",
+                   help="research_lanes.json 路徑，提供 lane spec（--to live）")
+    p.add_argument("--live-output",  default=DEFAULT_LIVE_OUTPUT,  metavar="PATH",
+                   help="stock_portfolio.json 路徑（--to live）")
+    p.add_argument("--min-trades",   type=int,   default=1,   metavar="N",
+                   help="最少平倉筆數篩選（--to live，預設 1）")
+    p.add_argument("--min-realized", type=float, default=0.0, metavar="F",
+                   help="最低已實現 P&L 篩選（--to live，預設 0）")
     return p
 
 
@@ -404,6 +649,10 @@ def resolve_filters(args):
 def main():
     _enable_ansi_windows()
     args = build_parser().parse_args()
+
+    if args.to == "live":
+        _run_paper2live(args)
+        return
 
     if not os.path.exists(args.source):
         print(RED(f"[錯誤] 找不到 source: {args.source}"), file=sys.stderr)
