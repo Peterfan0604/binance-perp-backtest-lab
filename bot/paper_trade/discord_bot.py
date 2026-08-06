@@ -185,9 +185,13 @@ def main():
         ch = client.get_channel(channel_id)
         guild = ch.guild if ch else None
         try:
-            synced = await tree.sync(guild=guild)
-            scope = f"guild {guild.id}" if guild else "global"
-            print(f"[discord_bot] 同步 {len(synced)} 個斜線指令 → {scope}")
+            if guild:
+                tree.copy_global_to(guild=guild)
+                synced = await tree.sync(guild=guild)
+                print(f"[discord_bot] 同步 {len(synced)} 個斜線指令 → guild {guild.id}（即時生效）")
+            else:
+                synced = await tree.sync()
+                print(f"[discord_bot] 同步 {len(synced)} 個斜線指令 → global（最長 1 小時生效）")
         except Exception as e:
             print(f"[discord_bot] ⚠️ 斜線指令同步失敗：{e}")
 
