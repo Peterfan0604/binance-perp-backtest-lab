@@ -1,15 +1,13 @@
 
-import asyncio
 import configparser
 import json
 import os
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
 
 import discord
-from discord.ext import commands
+from discord import app_commands
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_INI = os.path.join(ROOT, "config.ini")
@@ -173,65 +171,63 @@ def main():
         sys.exit(1)
 
     intents = discord.Intents.default()
-    intents.message_content = True
-    bot = commands.Bot(command_prefix="!", intents=intents)
+    client = discord.Client(intents=intents)
+    tree = app_commands.CommandTree(client)
 
-    def _guard(ctx_msg):
-        return (ctx_msg.channel.id == channel_id and
-                ctx_msg.author.id in allowed_users)
+    def _guard(interaction: discord.Interaction) -> bool:
+        return (interaction.channel_id == channel_id and
+                interaction.user.id in allowed_users)
 
-    @bot.event
+    @client.event
     async def on_ready():
-        print(f"[discord_bot] ✅ 已登入：{bot.user} (channel={channel_id}, mode={mode})")
+        print(f"[discord_bot] ✅ 已登入：{client.user} (channel={channel_id}, mode={mode})")
         print(f"[discord_bot] allowed_users={allowed_users}")
+        ch = client.get_channel(channel_id)
+        guild = ch.guild if ch else None
+        try:
+            synced = await tree.sync(guild=guild)
+            scope = f"guild {guild.id}" if guild else "global"
+            print(f"[discord_bot] 同步 {len(synced)} 個斜線指令 → {scope}")
+        except Exception as e:
+            print(f"[discord_bot] ⚠️ 斜線指令同步失敗：{e}")
 
-    @bot.event
-    async def on_message(message):
-        if message.author.bot:
-            return
-        print(f"[discord_bot] on_message ch={message.channel.id} user={message.author.id} content={message.content!r}")
-        await bot.process_commands(message)
-
-    @bot.event
-    async def on_command_error(ctx, error):
-        print(f"[discord_bot] command_error: {type(error).__name__}: {error}")
-
-    @bot.command(name="status")
-    async def cmd_status(ctx):
-        print(f"[discord_bot] !status from ch={ctx.channel.id} user={ctx.author.id}")
-        if not _guard(ctx):
+    @tree.command(name="status", description="回報 live_trader 目前狀態（權益、P&L、持倉、kill-switch）")
+    async def cmd_status(interaction: discord.Interaction):
+        print(f"[discord_bot] /status from ch={interaction.channel_id} user={interaction.user.id}")
+        if not _guard(interaction):
             print(f"[discord_bot] guard BLOCKED (allowed_ch={channel_id}, allowed_users={allowed_users})")
+            await interaction.response.send_message("❌ 無權限", ephemeral=True)
             return
         hb = read_heartbeat(mode)
-        await ctx.reply(format_status(hb))
+        await interaction.response.send_message(format_status(hb))
 
-    @bot.command(name="pause")
-    async def cmd_pause(ctx):
-        print(f"[discord_bot] !pause from ch={ctx.channel.id} user={ctx.author.id}")
-        if not _guard(ctx):
-            print(f"[discord_bot] guard BLOCKED")
+    @tree.command(name="pause", description="要求 live_trader 暫停新進場（下個 tick 生效）")
+    async def cmd_pause(interaction: discord.Interaction):
+        print(f"[discord_bot] /pause from ch={interaction.channel_id} user={interaction.user.id}")
+        if not _guard(interaction):
+            await interaction.response.send_message("❌ 無權限", ephemeral=True)
             return
-        username = str(ctx.author)
+        username = str(interaction.user)
         try:
             write_cmd("pause", username)
-            await ctx.reply("⏸ 指令已送出（**pause**），live_trader 下個 tick 生效。")
+            await interaction.response.send_message("⏸ 指令已送出（**pause**），live_trader 下個 tick 生效。")
         except Exception as e:
-            await ctx.reply(f"❌ 寫入失敗：{e}")
+            await interaction.response.send_message(f"❌ 寫入失敗：{e}")
 
-    @bot.command(name="resume")
-    async def cmd_resume(ctx):
-        print(f"[discord_bot] !resume from ch={ctx.channel.id} user={ctx.author.id}")
-        if not _guard(ctx):
-            print(f"[discord_bot] guard BLOCKED")
+    @tree.command(name="resume", description="要求 live_trader 恢復進場（下個 tick 生效）")
+    async def cmd_resume(interaction: discord.Interaction):
+        print(f"[discord_bot] /resume from ch={interaction.channel_id} user={interaction.user.id}")
+        if not _guard(interaction):
+            await interaction.response.send_message("❌ 無權限", ephemeral=True)
             return
-        username = str(ctx.author)
+        username = str(interaction.user)
         try:
             write_cmd("resume", username)
-            await ctx.reply("▶️ 指令已送出（**resume**），live_trader 下個 tick 生效。")
+            await interaction.response.send_message("▶️ 指令已送出（**resume**），live_trader 下個 tick 生效。")
         except Exception as e:
-            await ctx.reply(f"❌ 寫入失敗：{e}")
+            await interaction.response.send_message(f"❌ 寫入失敗：{e}")
 
-    bot.run(bot_token)
+    client.run(bot_token)
 
 
 if __name__ == "__main__":
