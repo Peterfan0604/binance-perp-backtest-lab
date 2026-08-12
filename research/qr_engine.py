@@ -406,6 +406,21 @@ def _load_slippage_table(cfg):
         return {}
 
 
+def prepare_lane_df(kl, ft, fr, oi, symbol, interval, cfg):
+    kqa = qr_dataqa.check_klines(kl, interval)
+    if kqa["severity"] == "FAIL":
+        return None, None, dict(skip=True, warn=False,
+                                msg=f"{symbol} {interval} K 線 QA={kqa['code']}:{kqa.get('detail', '')}")
+    warn = (kqa["severity"] == "WARN")
+    if ft is not None and len(ft) > 0 and cfg["use_funding"]:
+        fqa = qr_dataqa.check_funding(pd.DataFrame({"fundingTime": ft, "fundingRate": fr}))
+        if fqa["severity"] == "FAIL":
+            return None, None, dict(skip=True, warn=warn, msg=f"{symbol} funding QA={fqa['code']}")
+    df = attach_funding_oi(kl, ft, fr, oi)
+    fund_lookup = make_fund_lookup(ft, fr) if cfg["use_funding"] else None
+    return df, fund_lookup, dict(skip=False, warn=warn, msg=None)
+
+
 def run_live(cfg):
     os.makedirs(cfg["out_dir"], exist_ok=True)
     slip_table = _load_slippage_table(cfg)
@@ -432,20 +447,12 @@ def run_live(cfg):
     _qa_skip, _qa_warn = 0, 0
     for j, (symbol, interval) in enumerate(todo, 1):
         kl, ft, fr, oi = store[(symbol, interval)]
-        _kqa = qr_dataqa.check_klines(kl, interval)
-        if _kqa["severity"] == "FAIL":
-            print(f"\n  [DATA_DEGRADED] {symbol} {interval} K 線 QA={_kqa['code']}:{_kqa.get('detail', '')} → 跳過回測")
-            _qa_skip += 1; continue
-        if _kqa["severity"] == "WARN":
+        df, fund_lookup, _qa = prepare_lane_df(kl, ft, fr, oi, symbol, interval, cfg)
+        if _qa["warn"]:
             _qa_warn += 1
-        if ft is not None and len(ft) > 0 and cfg["use_funding"]:
-            _fdf = pd.DataFrame({"fundingTime": ft, "fundingRate": fr})
-            _fqa = qr_dataqa.check_funding(_fdf)
-            if _fqa["severity"] == "FAIL":
-                print(f"\n  [DATA_DEGRADED] {symbol} funding QA={_fqa['code']} → 跳過回測")
-                _qa_skip += 1; continue
-        df = attach_funding_oi(kl, ft, fr, oi)
-        fund_lookup = make_fund_lookup(ft, fr) if cfg["use_funding"] else None
+        if _qa["skip"]:
+            print(f"\n  [DATA_DEGRADED] {_qa['msg']} → 跳過回測")
+            _qa_skip += 1; continue
         cfg_sym = dict(cfg, slippage=slip_table[symbol]) if symbol in slip_table else cfg
         _slip_note = (f" | slip={slip_table[symbol]*1e4:.1f}bps(實測)" if symbol in slip_table else "")
         fcov = float(np.isfinite(df["funding"]).mean()) if "funding" in df else 0.0
@@ -508,7 +515,7 @@ def run_live(cfg):
             "note": r["note"],
         } for i, r in enumerate(all_rows, 1)])
         _tmp_csv = out_csv + ".tmp.%d" % os.getpid()
-        _res_df.to_csv(_tmp_csv, index=False)
+        _res_df.to_csv(_tmp_csv, index=False, encoding="utf-8-sig")
         os.replace(_tmp_csv, out_csv)
         _out_json = os.path.join(cfg["out_dir"], "results.json")
         _tmp_json = _out_json + ".tmp.%d" % os.getpid()
