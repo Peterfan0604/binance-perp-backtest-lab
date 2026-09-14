@@ -281,11 +281,21 @@ def _checklist_select(visible, existing_ids, _get_id=None, _fmt_score=None,
         except Exception:
             return _CHECKLIST_FALLBACK
 
-    def _render(cursor, checked):
+    import shutil
+    try:
+        _term_rows = shutil.get_terminal_size().lines
+    except Exception:
+        _term_rows = 25
+    view_h = max(3, min(_term_rows - 7, len(visible)))
+
+    def _render(cursor, checked, offset):
         lines = []
         lines.append(BOLD(f"  {_title}（↑↓ 移動，Space 勾選，Enter 確認，A 全選，N 清除，Q 取消）"))
-        lines.append("")
-        for i, (rank, r) in enumerate(visible):
+        above = offset
+        below = max(0, len(visible) - (offset + view_h))
+        lines.append(GRAY(f"  ▲ 上面還有 {above} 條") if above else "")
+        for i in range(offset, min(offset + view_h, len(visible))):
+            rank, r = visible[i]
             if _get_id:
                 lane_id = _get_id(r)
             else:
@@ -302,14 +312,19 @@ def _checklist_select(visible, existing_ids, _get_id=None, _fmt_score=None,
             if already:
                 line = GRAY(line + "  [已有]")
             lines.append(line)
-        lines.append("")
+        for _ in range(view_h - (min(offset + view_h, len(visible)) - offset)):
+            lines.append("")
+        lines.append(GRAY(f"  ▼ 下面還有 {below} 條") if below else "")
         lines.append(GRAY(f"  已選 {len(checked)} / {len(visible)} 筆"))
         return lines
 
-    cursor, checked = 0, set()
-    init = _render(cursor, checked)
-    n = len(init)
-    print("\n".join(init), flush=True)
+    def _draw(lines, first=False):
+        prefix = "" if first else f"\x1b[{len(lines)}A"
+        sys.stdout.write(prefix + "".join(l + "\x1b[K\n" for l in lines))
+        sys.stdout.flush()
+
+    cursor, checked, offset = 0, set(), 0
+    _draw(_render(cursor, checked, offset), first=True)
 
     try:
         while True:
@@ -331,8 +346,11 @@ def _checklist_select(visible, existing_ids, _get_id=None, _fmt_score=None,
                 return None
             else:
                 continue
-            sys.stdout.write(f"\x1b[{n}A" + "\n".join(_render(cursor, checked)) + "\n")
-            sys.stdout.flush()
+            if cursor < offset:
+                offset = cursor
+            elif cursor >= offset + view_h:
+                offset = cursor - view_h + 1
+            _draw(_render(cursor, checked, offset))
     finally:
         if _cleanup:
             _cleanup()
