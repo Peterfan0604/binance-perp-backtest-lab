@@ -221,21 +221,25 @@ def print_table(candidates, existing_ids, show_n):
 
 
 def parse_selection(s, max_rank):
-    s = s.strip()
+    s = s.lstrip("﻿").strip()
     if s.lower() == "q":
         return None
     if s.lower() == "all":
         return set(range(1, max_rank + 1))
     selected = set()
-    for part in s.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            lo, hi = part.split("-", 1)
-            selected.update(range(int(lo), int(hi) + 1))
-        else:
-            selected.add(int(part))
+    try:
+        for part in s.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                lo, hi = part.split("-", 1)
+                selected.update(range(int(lo), int(hi) + 1))
+            else:
+                selected.add(int(part))
+    except ValueError:
+        print(YELLOW(f"[?] 無法解析選取: {s!r}"))
+        return None
     return selected
 
 
@@ -494,7 +498,7 @@ def _run_paper2live(args):
     specs_by_id  = load_research_lane_specs(args.lanes)
     min_trades   = args.min_trades
     min_wr       = args.min_wr or 0.0
-    min_realized = args.min_realized
+    min_realized = args.min_realized if args.min_realized is not None else float("-inf")
     candidates   = filter_paper_candidates(scoreboard, specs_by_id, min_trades, min_wr, min_realized)
     show_n       = len(candidates) if args.show.lower() == "all" else int(args.show)
 
@@ -502,7 +506,11 @@ def _run_paper2live(args):
 
     print()
     print(BOLD(f"[paper2live] scoreboard {len(scoreboard)} 條 → 符合條件 {len(candidates)} 條"))
-    print(GRAY(f"  篩選條件: min_trades={min_trades}  min_wr={min_wr*100:.0f}%  min_realized={min_realized:+.2f}"))
+    mr_str = f"{min_realized:+.2f}" if args.min_realized is not None else "不限（虧損 lane 也全列）"
+    print(GRAY(f"  篩選條件: min_trades={min_trades}  min_wr={min_wr*100:.0f}%  min_realized={mr_str}"))
+    no_spec = sorted(lid for lid in scoreboard if lid.lower() not in specs_by_id)
+    if no_spec:
+        print(GRAY(f"  [略過] {len(no_spec)} 條已無 spec（已從 research_lanes.json 移除，無法晉升）: {', '.join(no_spec)}"))
     if existing_lanes:
         print(GRAY(f"  [現有 live] {args.live_output} 已有 {len(existing_lanes)} 條"))
     if args.risk_pct == 0.0025:
@@ -738,8 +746,8 @@ def build_parser():
                    help="stock_portfolio.json 路徑（--to live）")
     p.add_argument("--min-trades",   type=int,   default=1,   metavar="N",
                    help="最少平倉筆數篩選（--to live，預設 1）")
-    p.add_argument("--min-realized", type=float, default=0.0, metavar="F",
-                   help="最低已實現 P&L 篩選（--to live，預設 0）")
+    p.add_argument("--min-realized", type=float, default=None, metavar="F",
+                   help="最低已實現 P&L 篩選（--to live，預設不過濾、虧損 lane 也全列）")
     return p
 
 

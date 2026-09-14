@@ -58,9 +58,9 @@ def _aggregate_closes(path, active=None):
                     pnl = ev["pnl_est"]
                 else:
                     pnl = 0.0
-                total = pnl + (ev.get("funding", 0.0) or 0.0)
-                lane_trades[lane].append(total)
-                all_trades.append((ts, total))
+                fund = ev.get("funding", 0.0) or 0.0
+                lane_trades[lane].append((pnl, fund))
+                all_trades.append((ts, pnl + fund))
 
     all_trades.sort(key=lambda x: x[0])
     return lane_trades, all_trades, lane_first, first_ts, last_ts, eq_start, eq_end
@@ -91,35 +91,44 @@ def _print_pnl_table(title, path, active=None, note=""):
     if note:
         print(GRAY(note))
     print()
-    hdr = "{:<36} {:>10} {:>6} {:>8} {:>5} {:>10} {:>10}".format(
-        "Lane", "Start", "trades", "W/L", "WR%", "Net", "MaxDD")
+    hdr = "{:<36} {:>10} {:>6} {:>8} {:>5} {:>10} {:>7} {:>10} {:>9}".format(
+        "Lane", "Start", "trades", "W/L", "WR%", "Realized", "Fund", "Net", "MaxDD")
     print(BOLD(hdr))
     print("-" * len(hdr))
 
     rows = []
     for lane in lanes:
-        pnls = trades.get(lane, [])
-        wins = sum(1 for p in pnls if p >= 0)
-        rows.append((sum(pnls), lane, len(pnls), wins, len(pnls) - wins,
-                     _max_drawdown(pnls), firsts.get(lane, "")[:10]))
+        pf = trades.get(lane, [])
+        wins = sum(1 for p, _ in pf if p > 0)
+        realized = sum(p for p, _ in pf)
+        fund = sum(f for _, f in pf)
+        rows.append((realized, fund, lane, len(pf), wins, len(pf) - wins,
+                     _max_drawdown([p + f for p, f in pf]), firsts.get(lane, "")[:10]))
     rows.sort(key=lambda x: -x[0])
 
     tot_c = tot_w = tot_l = 0
-    tot_net = 0.0
-    for net, lane, closed, wins, losses, mdd, first in rows:
+    tot_rea = tot_fund = 0.0
+    for realized, fund, lane, closed, wins, losses, mdd, first in rows:
         wr = wins / closed * 100 if closed else 0
-        line = "{:<36} {:>10} {:>6} {:>8} {:>4}% {:>10} {:>10}".format(
+        net = realized + fund
+        line = "{:<36} {:>10} {:>6} {:>8} {:>4}% {:>10} {:>7} {:>10} {:>9}".format(
             lane[:36], first, closed, f"{wins}/{losses}", round(wr),
-            ("+" if net >= 0 else "") + str(round(net, 1)), str(round(mdd, 1)))
-        print(GREEN(line) if net >= 0 else line)
-        tot_c += closed; tot_w += wins; tot_l += losses; tot_net += net
+            ("+" if realized >= 0 else "") + str(round(realized, 2)),
+            ("+" if fund >= 0 else "") + str(round(fund, 2)),
+            ("+" if net >= 0 else "") + str(round(net, 2)), str(round(mdd, 1)))
+        print(GREEN(line) if realized >= 0 else line)
+        tot_c += closed; tot_w += wins; tot_l += losses
+        tot_rea += realized; tot_fund += fund
 
     print("-" * len(hdr))
     twr = tot_w / tot_c * 100 if tot_c else 0
     tdd = _max_drawdown([p for _, p in all_trades])
-    print(BOLD("{:<36} {:>10} {:>6} {:>8} {:>4}% {:>10} {:>10}".format(
+    tot_net = tot_rea + tot_fund
+    print(BOLD("{:<36} {:>10} {:>6} {:>8} {:>4}% {:>10} {:>7} {:>10} {:>9}".format(
         "TOTAL", "", tot_c, f"{tot_w}/{tot_l}", round(twr),
-        ("+" if tot_net >= 0 else "") + str(round(tot_net, 1)), str(round(tdd, 1)))))
+        ("+" if tot_rea >= 0 else "") + str(round(tot_rea, 2)),
+        ("+" if tot_fund >= 0 else "") + str(round(tot_fund, 2)),
+        ("+" if tot_net >= 0 else "") + str(round(tot_net, 2)), str(round(tdd, 1)))))
 
 
 def _load_active_lanes():
@@ -160,8 +169,8 @@ def _run_gen(extra_args):
 MENU = [
     ("1", "回測 → Paper  加入 lane（research_lanes.json）",
      lambda: _run_gen([])),
-    ("2", "Paper → Live  畢業上實盤（stock_portfolio.json，risk 0.01）",
-     lambda: _run_gen(["--to", "live", "--risk-pct", "0.01"])),
+    ("2", "Paper → Live  畢業上實盤（stock_portfolio.json，risk 0.01，全列）",
+     lambda: _run_gen(["--to", "live", "--risk-pct", "0.01", "--show", "all"])),
     ("3", "Paper 移除 lane（寫檔前自動備份）",
      lambda: _run_gen(["--remove"])),
     ("4", "Live  移除 lane（寫檔前自動備份）",
