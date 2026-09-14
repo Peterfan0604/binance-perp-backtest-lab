@@ -156,8 +156,14 @@ def show_live_stats():
             note="[注] Equity change 含入金/出金，非純交易損益")
 
 
-def _run_gen(extra_args, script=None):
-    cmd = [sys.executable, script or GEN_SCRIPT] + extra_args
+def launch_dashboard():
+    subprocess.Popen([sys.executable, os.path.join(HERE, "pnl_web.py")],
+                     creationflags=subprocess.CREATE_NEW_CONSOLE)
+    print(GRAY("[Dashboard] http://127.0.0.1:8787/ （服務在新視窗，關掉該視窗即停止）"))
+
+
+def _run_gen(extra_args):
+    cmd = [sys.executable, GEN_SCRIPT] + extra_args
     print(GRAY("$ " + " ".join(os.path.basename(c) if i < 2 else c
                                for i, c in enumerate(cmd))))
     try:
@@ -177,8 +183,7 @@ MENU = [
      lambda: _run_gen(["--remove", "--to", "live"])),
     ("5", "Paper 損益統計", show_paper_stats),
     ("6", "Live  損益統計（只算啟用中 lane）", show_live_stats),
-    ("7", "產生並開啟損益 Dashboard 網頁（pnl_dashboard.html）",
-     lambda: _run_gen([], script=os.path.join(HERE, "pnl_dashboard.py"))),
+    ("7", "損益 Dashboard 網頁（常駐服務，log 更新自動刷新）", launch_dashboard),
 ]
 
 

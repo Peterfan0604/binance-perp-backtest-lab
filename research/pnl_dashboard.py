@@ -342,6 +342,19 @@ document.querySelectorAll('table.sortable').forEach(function(tbl){
 """
 
 
+REFRESH_JS = """
+(function(){
+  var STAMP = __STAMP__;
+  setInterval(function(){
+    fetch('/api/stamp', {cache: 'no-store'})
+      .then(function(r){ return r.json(); })
+      .then(function(j){ if (j.stamp !== STAMP) location.reload(); })
+      .catch(function(){});   // 服務暫時斷線就下一輪再試
+  }, 15000);
+})();
+"""
+
+
 def build_section(key, title, color, note, trades, hb_extras):
     rows, total = lane_stats(trades)
     if not trades:
@@ -360,9 +373,18 @@ def build_section(key, title, color, note, trades, hb_extras):
 </section>"""
 
 
-def main():
-    no_open = "--no-open" in sys.argv
+def log_stamp():
+    def m(p):
+        try:
+            return f"{os.path.getmtime(p):.0f}"
+        except OSError:
+            return "0"
+    hb = load_heartbeat()
+    lanes = ",".join(hb["lanes"]) if hb else ""
+    return f"{m(PAPER_LOG)}-{m(LIVE_LOG)}-{lanes}"
 
+
+def build_html(serve=False):
     hb = load_heartbeat()
     active = set(hb["lanes"]) if hb and hb["lanes"] else None
 
@@ -388,7 +410,13 @@ def main():
                                "全部 lane　·　pnl_est 估計值", paper_trades, [])
 
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
-    html_doc = f"""<!DOCTYPE html>
+    if serve:
+        ts_line = f'更新於 <b id="upd-ts">{now}</b>　·　log 一有新平倉自動刷新'
+        refresh_js = REFRESH_JS.replace("__STAMP__", json.dumps(log_stamp()))
+    else:
+        ts_line = f"產生於 {now}（重跑 run_pnl_dashboard.bat 更新）"
+        refresh_js = ""
+    return f"""<!DOCTYPE html>
 <html lang="zh-Hant"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -398,19 +426,23 @@ def main():
 <style>{CSS}</style>
 </head><body><div class="wrap">
 <header class="page"><h1>損益 Dashboard</h1>
-  <span class="gen-ts">產生於 {now}（重跑 run_pnl_dashboard.bat 更新）</span></header>
+  <span class="gen-ts">{ts_line}</span></header>
 <div class="chips">{"".join(chips)}</div>
 {live_html}
 {paper_html}
 <footer>記法對齊 bot scoreboard：W = pnl&gt;0；Realized = 純 pnl；Net = Realized + Funding；
 MaxDD = 淨值序列峰谷回撤（TOTAL 用全體時間序）。paper 為 pnl_est 估計值。</footer>
-</div><script>{SORT_JS}</script></body></html>"""
+</div><script>{SORT_JS}{refresh_js}</script></body></html>"""
+
+
+def main():
+    no_open = "--no-open" in sys.argv
+    html_doc = build_html()
 
     os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
     with open(OUT_PATH, "w", encoding="utf-8") as f:
         f.write(html_doc)
     print(f"[完成] {OUT_PATH}")
-    print(f"  live  {len(live_trades)} 筆 close / paper {len(paper_trades)} 筆 close")
 
     if not no_open:
         os.startfile(OUT_PATH)
