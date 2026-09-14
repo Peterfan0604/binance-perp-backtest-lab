@@ -45,6 +45,39 @@ def collect_closes(path, active=None):
     return out
 
 
+def collect_equity(path, max_pts=900):
+    pts = []
+    if not os.path.exists(path):
+        return pts
+    with open(path, encoding="utf-8-sig") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            if ev.get("equity") is not None and ev.get("ts"):
+                pts.append((ev["ts"], ev["equity"]))
+    pts.sort(key=lambda p: p[0])
+    if len(pts) <= max_pts:
+        return pts
+    n_bucket = max_pts // 2
+    step = len(pts) / n_bucket
+    out = [pts[0]]
+    for b in range(n_bucket):
+        seg = pts[int(b * step):int((b + 1) * step)]
+        if not seg:
+            continue
+        lo = min(seg, key=lambda p: p[1])
+        hi = max(seg, key=lambda p: p[1])
+        out.extend(sorted({lo, hi}, key=lambda p: p[0]))
+    if out[-1] != pts[-1]:
+        out.append(pts[-1])
+    return out
+
+
 def max_drawdown(nets):
     cum = peak = mdd = 0.0
     for n in nets:
@@ -112,11 +145,26 @@ def _parse_ts(ts):
         return None
 
 
+def _time_xlabels(time_axis, xs_raw, ts_list, x0, x1, sx, H):
+    out = []
+    for i in range(5):
+        if time_axis:
+            fx = x0 + (x1 - x0) * i / 4
+            lbl = datetime.fromtimestamp(fx).strftime("%Y-%m-%d")
+        else:
+            idx = round(i * (len(ts_list) - 1) / 4)
+            fx = xs_raw[idx]
+            lbl = ts_list[idx][:10]
+        anchor = "start" if i == 0 else ("end" if i == 4 else "middle")
+        out.append(f'<text x="{sx(fx):.1f}" y="{H - 12}" class="ax" text-anchor="{anchor}">{lbl}</text>')
+    return out
+
 def line_chart_svg(trades, color, label):
     if len(trades) < 2:
         return '<p class="note">資料點不足，尚無曲線。</p>'
     xs_raw = [_parse_ts(t["ts"]) for t in trades]
-    if any(x is None for x in xs_raw):
+    time_axis = not any(x is None for x in xs_raw)
+    if not time_axis:
         xs_raw = list(range(len(trades)))
     cums, cum = [], 0.0
     for t in trades:
@@ -140,12 +188,7 @@ def line_chart_svg(trades, color, label):
     zero_y = sy(0.0)
     zero = f'<line x1="{L}" y1="{zero_y:.1f}" x2="{W - R}" y2="{zero_y:.1f}" class="zero"/>'
 
-    xlabels = []
-    for i in range(5):
-        idx = round(i * (len(trades) - 1) / 4)
-        px = sx(xs_raw[idx])
-        anchor = "start" if i == 0 else ("end" if i == 4 else "middle")
-        xlabels.append(f'<text x="{px:.1f}" y="{H - 12}" class="ax" text-anchor="{anchor}">{trades[idx]["ts"][:10]}</text>')
+    xlabels = _time_xlabels(time_axis, xs_raw, [t["ts"] for t in trades], x0, x1, sx, H)
 
     pts = [(sx(x), sy(c)) for x, c in zip(xs_raw, cums)]
     path = "M" + " L".join(f"{x:.1f},{y:.1f}" for x, y in pts)
@@ -161,6 +204,55 @@ def line_chart_svg(trades, color, label):
     return (f'<svg viewBox="0 0 {W} {H}" role="img" preserveAspectRatio="xMidYMid meet" '
             f'aria-label="{label}累積淨損益曲線，最終 {fmt(cums[-1])}">'
             f'{"".join(grid)}{zero}{"".join(ylabels)}{"".join(xlabels)}'
+            f'<path d="{area}" fill="{color}" fill-opacity="0.16"/>'
+            f'<path d="{path}" fill="none" stroke="{color}" stroke-width="2.5" '
+            f'stroke-linejoin="round" stroke-linecap="round"/>'
+            f'{dots}{final}</svg>')
+
+
+def equity_chart_svg(series, color, label):
+    if len(series) < 2:
+        return '<p class="note">資料點不足，尚無曲線。</p>'
+    xs_raw = [_parse_ts(ts) for ts, _ in series]
+    time_axis = not any(x is None for x in xs_raw)
+    if not time_axis:
+        xs_raw = list(range(len(series)))
+    ys = [v for _, v in series]
+
+    W, H, L, R, T, B = 1000, 280, 74, 24, 18, 40
+    x0, x1 = min(xs_raw), max(xs_raw)
+    y0, y1 = min(ys), max(ys)
+    ypad = (y1 - y0) * 0.08 or 1.0
+    y0, y1 = y0 - ypad, y1 + ypad
+    sx = lambda x: L + (x - x0) / ((x1 - x0) or 1) * (W - L - R)
+    sy = lambda y: T + (y1 - y) / ((y1 - y0) or 1) * (H - T - B)
+
+    grid, ylabels = [], []
+    for i in range(5):
+        gy = y0 + (y1 - y0) * i / 4
+        py = sy(gy)
+        grid.append(f'<line x1="{L}" y1="{py:.1f}" x2="{W - R}" y2="{py:.1f}" class="grid"/>')
+        ylabels.append(f'<text x="{L - 8}" y="{py + 4:.1f}" class="ax" text-anchor="end">{gy:,.0f}</text>')
+    base_y = sy(ys[0])
+    base = (f'<line x1="{L}" y1="{base_y:.1f}" x2="{W - R}" y2="{base_y:.1f}" class="zero"/>'
+            f'<text x="{W - R - 4}" y="{base_y - 5:.1f}" class="ax" text-anchor="end">起 {ys[0]:,.2f}</text>')
+
+    xlabels = _time_xlabels(time_axis, xs_raw, [ts for ts, _ in series], x0, x1, sx, H)
+
+    pts = [(sx(x), sy(v)) for x, v in zip(xs_raw, ys)]
+    path = "M" + " L".join(f"{x:.1f},{y:.1f}" for x, y in pts)
+    floor_y = sy(y0)
+    area = path + f" L{pts[-1][0]:.1f},{floor_y:.1f} L{pts[0][0]:.1f},{floor_y:.1f} Z"
+    dots = "".join(
+        f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3" fill="{color}" fill-opacity="0">'
+        f'<title>{ts[:16].replace("T", " ")}\n權益 {v:,.2f}（相對起始 {fmt(v - ys[0])}）</title></circle>'
+        for (x, y), (ts, v) in zip(pts, series))
+    final = (f'<text x="{pts[-1][0] - 6:.1f}" y="{pts[-1][1] - 10:.1f}" class="final" fill="{color}"'
+             f' text-anchor="end">{ys[-1]:,.2f}</text>')
+
+    return (f'<svg viewBox="0 0 {W} {H}" role="img" preserveAspectRatio="xMidYMid meet" '
+            f'aria-label="{label}資金曲線，{ys[0]:,.2f} 至 {ys[-1]:,.2f}">'
+            f'{"".join(grid)}{base}{"".join(ylabels)}{"".join(xlabels)}'
             f'<path d="{area}" fill="{color}" fill-opacity="0.16"/>'
             f'<path d="{path}" fill="none" stroke="{color}" stroke-width="2.5" '
             f'stroke-linejoin="round" stroke-linecap="round"/>'
@@ -355,7 +447,17 @@ REFRESH_JS = """
 """
 
 
-def build_section(key, title, color, note, trades, hb_extras):
+def equity_panel_html(series, color, title, caveat):
+    if len(series) < 2:
+        return ""
+    chg = series[-1][1] - series[0][1]
+    return (f'<div class="panel"><h3>資金曲線（帳戶權益）'
+            f'　{series[0][1]:,.2f} → {series[-1][1]:,.2f}（{fmt(chg)}）'
+            f'{"　·　" + caveat if caveat else ""}</h3>'
+            f'{equity_chart_svg(series, color, title)}</div>')
+
+
+def build_section(key, title, color, note, trades, hb_extras, equity_html=""):
     rows, total = lane_stats(trades)
     if not trades:
         return (f'<section id="{key}"><h2><span class="dot" style="background:{color}"></span>'
@@ -366,6 +468,7 @@ def build_section(key, title, color, note, trades, hb_extras):
   <h2><span class="dot" style="background:{color}"></span>{title}</h2>
   <p class="sub">{period}　·　{note}</p>
   {summary_cards_html(total, hb_extras)}
+  {equity_html}
   <div class="panel"><h3>累積淨損益（含 funding，游標懸停看逐筆）</h3>
     {line_chart_svg(trades, color, title)}</div>
   <div class="panel"><h3>各 lane 淨損益</h3>{bar_chart_html(rows)}</div>
@@ -404,10 +507,16 @@ def build_html(serve=False):
 
     live_note = (f'只算啟用中 {len(active)} 條 lane（{", ".join(sorted(active))}）'
                  if active else "讀不到 heartbeat，列全部歷史 lane")
+    live_eq = equity_panel_html(collect_equity(LIVE_LOG), "#8B5CF6", "LIVE 實盤",
+                                "全帳戶所有歷史 lane，含入金/出金，非純交易損益")
+    paper_eq = equity_panel_html(collect_equity(PAPER_LOG), "#F59E0B", "PAPER 模擬",
+                                 "模擬帳戶")
     live_html = build_section("live", "LIVE 實盤", "#8B5CF6",
-                              live_note + "　·　實際成交 pnl", live_trades, [])
+                              live_note + "　·　實際成交 pnl", live_trades, [],
+                              equity_html=live_eq)
     paper_html = build_section("paper", "PAPER 模擬", "#F59E0B",
-                               "全部 lane　·　pnl_est 估計值", paper_trades, [])
+                               "全部 lane　·　pnl_est 估計值", paper_trades, [],
+                               equity_html=paper_eq)
 
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
     if serve:
