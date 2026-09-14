@@ -242,7 +242,8 @@ def parse_selection(s, max_rank):
 _CHECKLIST_FALLBACK = "_fallback_"
 
 
-def _checklist_select(visible, existing_ids, _get_id=None, _fmt_score=None):
+def _checklist_select(visible, existing_ids, _get_id=None, _fmt_score=None,
+                      _title="選擇要加入的 Lane"):
     if not visible:
         return _CHECKLIST_FALLBACK
 
@@ -278,7 +279,7 @@ def _checklist_select(visible, existing_ids, _get_id=None, _fmt_score=None):
 
     def _render(cursor, checked):
         lines = []
-        lines.append(BOLD("  選擇要加入的 Lane（↑↓ 移動，Space 勾選，Enter 確認，A 全選，N 清除，Q 取消）"))
+        lines.append(BOLD(f"  {_title}（↑↓ 移動，Space 勾選，Enter 確認，A 全選，N 清除，Q 取消）"))
         lines.append("")
         for i, (rank, r) in enumerate(visible):
             if _get_id:
@@ -592,6 +593,111 @@ def _run_paper2live(args):
     print(GRAY("[提示] 重啟 bot 生效（--portfolio 指向此檔或確認預設路徑）"))
 
 
+def _run_remove(args):
+    target = args.live_output if args.to == "live" else args.output
+    if not os.path.exists(target):
+        print(RED(f"[錯誤] 找不到目標檔: {target}"), file=sys.stderr)
+        sys.exit(1)
+
+    obj = json.load(open(target, encoding="utf-8"))
+    portfolio = obj if isinstance(obj, list) else obj.get("portfolio", [])
+    lanes = [s for s in portfolio if isinstance(s, dict) and s.get("id")]
+    if not lanes:
+        print(YELLOW(f"[提示] {target} 沒有任何 lane"))
+        return
+
+    candidates = [(i + 1, s) for i, s in enumerate(lanes)]
+    show_n = len(candidates) if args.show.lower() == "all" else max(int(args.show), len(candidates))
+
+    print()
+    print(BOLD(f"[移除模式] {target}"))
+    print(GRAY(f"  現有 {len(lanes)} 條 lane，勾選/輸入要**移除**的項目"))
+    header = f"  {'#':>3}  {'Lane ID':<42}  {'risk_pct':>8}  {'tf':>4}"
+    print()
+    print(BOLD(header))
+    print("  " + "─" * (len(header) - 2))
+    for rank, s in candidates:
+        print(f"  {rank:>3}  {s['id']:<42}  {str(s.get('risk_pct', '?')):>8}  {str(s.get('timeframe', '?')):>4}")
+    print()
+
+    def _get_id(r):
+        return r["id"]
+
+    def _fmt_score(r):
+        return f"rp={r.get('risk_pct', '?')}"
+
+    if args.auto is not None:
+        sel_str = args.auto
+        print(f"[auto] 選取: {sel_str!r}")
+        selected_ranks = parse_selection(sel_str, len(candidates))
+    elif sys.stdin.isatty():
+        result = _checklist_select(candidates[:show_n], set(),
+                                   _get_id=_get_id, _fmt_score=_fmt_score,
+                                   _title="選擇要移除的 Lane")
+        if result == _CHECKLIST_FALLBACK:
+            try:
+                sel_str = input("選取要移除的項目 (1-3,5 | all | q): ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\n[取消]"); return
+            selected_ranks = parse_selection(sel_str, len(candidates))
+        elif result is None:
+            print("[取消]"); return
+        else:
+            selected_ranks = result
+    else:
+        try:
+            sel_str = input("選取要移除的項目 (1-3,5 | all | q): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n[取消]"); return
+        selected_ranks = parse_selection(sel_str, len(candidates))
+
+    if selected_ranks is None:
+        print("[取消]"); return
+    if not selected_ranks:
+        print(YELLOW("[提示] 未選任何項目")); return
+
+    chosen = [(rank, s) for rank, s in candidates if rank in selected_ranks]
+    if not chosen:
+        print(YELLOW("[提示] 選取範圍超出清單")); return
+
+    remove_ids = {s["id"] for _, s in chosen}
+    print(BOLD(f"\n[預覽] 將移除 {len(chosen)} 條 lane："))
+    for _, s in chosen:
+        print(f"  {RED('✗')} {s['id']}")
+    remaining = [s for s in portfolio
+                 if not (isinstance(s, dict) and s.get("id") in remove_ids)]
+    print(f"\n目標檔：{target}\n移除後剩 {len(remaining)} 條")
+
+    if args.dry_run:
+        print(YELLOW("\n[dry-run] 不寫檔")); return
+
+    if args.auto is None:
+        try:
+            confirm = input("確認移除? [y/N]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\n[取消]"); return
+        if confirm != "y":
+            print("[取消]"); return
+    else:
+        print("[auto] 直接寫入")
+
+    bak = f"{target}.bak-remove-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
+    import shutil
+    shutil.copy2(target, bak)
+
+    if isinstance(obj, list):
+        out_obj = remaining
+    else:
+        out_obj = obj
+        out_obj["portfolio"] = remaining
+    with open(target, "w", encoding="utf-8") as f:
+        json.dump(out_obj, f, indent=2, ensure_ascii=False)
+
+    print(GREEN(f"\n[完成] 移除 {len(remove_ids)} 條，{target} 現有 {len(remaining)} 條 lane"))
+    print(GRAY(f"[備份] {bak}"))
+    print(GRAY("[提示] 重啟 bot 生效"))
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         description="互動式選取 research 結果，遷移進 paper_trade/research_lanes.json",
@@ -619,6 +725,8 @@ def build_parser():
     p.add_argument("--id-suffix", default="",               metavar="S")
     p.add_argument("--auto",      default=None,             metavar="SEL",
                    help="跳過互動，直接套用選取（如 '1-3,5' 或 'all'）")
+    p.add_argument("--remove",    action="store_true",
+                   help="移除模式：從輸出檔挑掉 lane（--to 決定目標檔；寫檔前自動備份）")
     p.add_argument("--dry-run",   action="store_true",      help="只印預覽，不寫檔")
     p.add_argument("--to", choices=["paper", "live"], default="paper",
                    help="目標：paper=research_lanes.json（預設）；live=stock_portfolio.json（paper 畢業）")
@@ -649,6 +757,10 @@ def resolve_filters(args):
 def main():
     _enable_ansi_windows()
     args = build_parser().parse_args()
+
+    if args.remove:
+        _run_remove(args)
+        return
 
     if args.to == "live":
         _run_paper2live(args)
