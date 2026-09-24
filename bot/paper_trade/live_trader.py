@@ -148,6 +148,7 @@ class Binance:
         self.key, self.secret = key, secret
         self.time_offset_ms = 0
         self.clock_offset_ms = 0
+        self.autofix_on = False
         self.gate = pt_rategate.RateGate()
         self.rl_cfg = dict(pt_rategate.RL_DEFAULTS)
         self.emit = None
@@ -170,6 +171,7 @@ class Binance:
         url = FAPI + path
         is_write = (method != "GET")
         attempt = 0
+        resynced = False
         while True:
             allowed, wait_rem = self.gate.precheck()
             if not allowed:
@@ -202,6 +204,12 @@ class Binance:
                 status = pt_rategate.parse_http_status(f"HTTP {e.code}") or e.code
                 headers = getattr(e, "headers", None)
                 self.gate.note_headers(headers)
+                _d = detail.replace(" ", "")
+                if (signed and not resynced and self.autofix_on and e.code == 400
+                        and ('"code":-1021,' in _d or '"code":-1021}' in _d)):
+                    resynced = True
+                    if self._resync_signature_clock():
+                        continue
                 action, wait_s, cooldown_s = pt_rategate.decide_error_action(
                     status, is_write, attempt, headers, self.rl_cfg)
                 if action == "COOLDOWN":
@@ -245,6 +253,26 @@ class Binance:
     def server_time(self):
         d = self._req("GET", "/fapi/v1/time", {}, signed=False)
         return int(d.get("serverTime", 0))
+
+    def _resync_signature_clock(self):
+        try:
+            t0 = time.time()
+            st = self.server_time()
+            t1 = time.time()
+        except Exception as ex:
+            self._rl_emit({"type": "clock_resync_err", "err": str(ex)[:120]})
+            return False
+        off = int(st - ((t0 + t1) / 2) * 1000)
+        if st <= 0 or abs(off) > MAX_CLOCK_OFFSET_MS:
+            self._rl_emit({"type": "clock_resync_rejected", "offset_ms": off,
+                           "kept_ms": int(self.time_offset_ms)})
+            return False
+        prev = int(self.time_offset_ms)
+        self.time_offset_ms = off
+        self.clock_offset_ms = off
+        self._rl_emit({"type": "clock_resync_1021", "offset_ms": off, "prev_ms": prev,
+                       "rtt_ms": int((t1 - t0) * 1000)})
+        return off != prev
 
     def query_order(self, symbol, orig_client_id):
         try:
@@ -467,6 +495,11 @@ def _refresh_clock_offset(ctx):
     prev = int(getattr(bx, "clock_offset_ms", 0) or 0)
     if not _adopt_clock_offset(bx, off, ctx.emit, "reprobe"):
         return
+    if getattr(bx, "autofix_on", False):
+        prev_sig = int(getattr(bx, "time_offset_ms", 0) or 0)
+        bx.time_offset_ms = int(off)
+        if abs(int(off) - prev_sig) >= 500:
+            ctx.emit({"type": "clock_autofix_reprobe", "offset_ms": int(off), "prev_ms": prev_sig})
     verdict = pt_guards.clock_decision(off)
     if verdict != "OK" or abs(off - prev) >= 500:
         ctx.emit({"type": "clock_reprobe", "offset_ms": off, "prev_ms": prev, "verdict": verdict})
@@ -1045,6 +1078,7 @@ def _init_equity_baseline(bx, st, mode, emit, webhook):
 def _startup_clock_check(bx, guards, mode, emit, webhook):
     if not (mode == "real" and guards.get("clock_check")):
         return
+    bx.autofix_on = bool(guards.get("clock_autofix"))
     try:
         off = bx.server_time() - int(time.time() * 1000)
         verdict = pt_guards.clock_decision(off)

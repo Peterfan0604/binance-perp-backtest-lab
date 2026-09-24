@@ -13,12 +13,15 @@ sys.path.insert(0, HERE)
 
 _d = types.ModuleType("discord")
 _d.Intents = type("Intents", (), {"default": staticmethod(lambda: types.SimpleNamespace(message_content=False))})
+_ac = types.ModuleType("discord.app_commands")
+_d.app_commands = _ac
 _ext = types.ModuleType("discord.ext")
 _cmds = types.ModuleType("discord.ext.commands")
 _cmds.Bot = object
 _ext.commands = _cmds
 _d.ext = _ext
-sys.modules["discord"], sys.modules["discord.ext"], sys.modules["discord.ext.commands"] = _d, _ext, _cmds
+sys.modules["discord"], sys.modules["discord.app_commands"] = _d, _ac
+sys.modules["discord.ext"], sys.modules["discord.ext.commands"] = _ext, _cmds
 
 import discord_bot as db
 
