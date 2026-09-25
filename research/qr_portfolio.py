@@ -6,8 +6,34 @@ import numpy as np
 import pandas as pd
 
 from qr_data import atr, CONFIG
-from qr_engine import _split_entry_params, metrics
+from qr_engine import _split_entry_params, metrics, rankable, HARD_REJECT
 import qr_core
+
+
+def numeric_gate_ok(oos, cfg, min_tstat):
+    o = oos or {}
+    return bool(o.get("n", 0) >= cfg["min_trades_oos"] and o.get("ev", 0) > 0
+                and o.get("tstat", 0) >= min_tstat and o.get("ci_excludes_zero", False))
+
+
+def candidate_ok(res, cfg, min_tstat, require_ci=True):
+    if not isinstance(res, dict):
+        return False, "NOT_A_RESULT"
+    if res.get("validation_status") == "INVALID":
+        return False, "INVALID"
+    if not rankable(res):
+        hard = sorted(set(res.get("rejection_reasons") or []) & HARD_REJECT)
+        return False, ("|".join(hard) if hard else "HARD_REJECT")
+    o = res.get("oos") or {}
+    if o.get("n", 0) < cfg["min_trades_oos"]:
+        return False, "INSUFFICIENT_OOS_TRADES"
+    if not o.get("ev", 0) > 0:
+        return False, "NON_POSITIVE_EV"
+    if o.get("tstat", 0) < min_tstat:
+        return False, "TSTAT_BELOW_MIN"
+    if require_ci and not o.get("ci_excludes_zero", False):
+        return False, "CI_INCLUDES_ZERO"
+    return True, "ok"
 
 
 def trade_records(df, long_sig, short_sig, atr_arr, atr_mult, rr, cfg, fund_lookup, exitp=None):
@@ -17,11 +43,11 @@ def trade_records(df, long_sig, short_sig, atr_arr, atr_mult, rr, cfg, fund_look
     return qr_core.backtest(df, long_sig, short_sig, atr_arr, full, cfg, fund_lookup, with_times=True)
 
 
-def strategy_trades(df, fn, params, cfg, fund_lookup):
+def strategy_trades(df, fn, params, cfg, fund_lookup, exitp=None):
     atr_arr = atr(df, 14).values
     long_sig, short_sig = fn(df, **_split_entry_params(fn, params))
     return trade_records(df, long_sig, short_sig, atr_arr,
-                         params["atr_mult"], params["rr"], cfg, fund_lookup)
+                         params["atr_mult"], params["rr"], cfg, fund_lookup, exitp)
 
 
 def daily_pnl(records):

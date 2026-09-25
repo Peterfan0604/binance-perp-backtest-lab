@@ -119,6 +119,7 @@ SPEC_KEYS_WHITELIST = frozenset({
     "exit_mode", "be_trigger", "trail_k", "atr_mult", "rr", "ma_len", "ma_kind",
     "id", "symbol", "timeframe", "max_hold_bars", "risk_pct", "regime_gate", "oos", "source",
     "hypothesis", "expected_regime", "failure_regime",
+    "dead_zone_calendar",
 })
 
 
@@ -134,6 +135,38 @@ def assert_spec_keys(spec, extra_allowed=None):
     if "strategy" not in keys:
         raise ValueError("spec key whitelist: spec is missing required key 'strategy'")
     return True
+
+
+_DAY_MS = 86_400_000
+_HOUR_MS = 3_600_000
+
+
+def is_weekend_dead_zone_ms(ts_ms):
+    ts = int(ts_ms)
+    wd = (ts // _DAY_MS + 3) % 7
+    hr = (ts % _DAY_MS) // _HOUR_MS
+    return (wd == 4 and hr >= 20) or wd in (5, 6)
+
+
+def weekend_dead_mask(ts_ms_arr):
+    ts = np.asarray(ts_ms_arr, dtype=np.int64)
+    wd = (ts // _DAY_MS + 3) % 7
+    hr = (ts % _DAY_MS) // _HOUR_MS
+    return ((wd == 4) & (hr >= 20)) | (wd == 5) | (wd == 6)
+
+
+def held_live_bars(entry_close_ms, bar_close_ms, period_ms):
+    try:
+        e, b, p = int(entry_close_ms), int(bar_close_ms), int(period_ms)
+    except (TypeError, ValueError):
+        return 0
+    if p <= 0 or b <= e:
+        return 0
+    held = 0
+    for m in range(1, (b - e) // p + 1):
+        if not is_weekend_dead_zone_ms(e + m * p):
+            held += 1
+    return held
 
 
 def signal_latest(spec, df, atr_period=14):
@@ -184,11 +217,20 @@ def _why(sl, sl0, entry):
 
 
 def simulate_exit(side, e_idx, entry, atr_v, h, l, c, o, n,
-                  atr_mult, rr, max_hold, exit_mode, be_trigger, trail_k, ma=None):
+                  atr_mult, rr, max_hold, exit_mode, be_trigger, trail_k, ma=None, dead=None):
     sl, tp = initial_sl_tp(side, entry, atr_v, atr_mult, rr, exit_mode)
     sl0 = sl
     ext = entry
-    jmax = min(n - 1, e_idx + max_hold)
+    if dead is None:
+        jmax = min(n - 1, e_idx + max_hold)
+    else:
+        lived, jmax = 0, n - 1
+        for j in range(e_idx, n):
+            if not dead[j]:
+                lived += 1
+                if lived >= max_hold:
+                    jmax = j
+                    break
     for j in range(e_idx, jmax + 1):
         hi, lo = h[j], l[j]
         if side == 1:
@@ -250,6 +292,12 @@ def backtest(df, long_sig, short_sig, atr_arr, exitp, cfg, fund_lookup, with_tim
         _mlen = int(exitp.get("ma_len", 20)); _mkind = str(exitp.get("ma_kind", "sma"))
         _ma = ema(df["close"], _mlen) if _mkind == "ema" else sma(df["close"], _mlen)
         ma_arr = np.asarray(_ma.values, dtype=float)
+    dz = cfg.get("dead_zone_calendar")
+    if dz not in (None, "", "us_weekend"):
+        raise ValueError("dead_zone_calendar: unknown value %r (supported: 'us_weekend'); "
+                         "refusing to run with unvalidated dead-zone semantics" % (dz,))
+    dead_c = weekend_dead_mask(ct) if dz else None
+    dead_o = weekend_dead_mask(ot) if dz else None
     out = []
     i = 0
     while i < n - 1:
@@ -262,6 +310,9 @@ def backtest(df, long_sig, short_sig, atr_arr, exitp, cfg, fund_lookup, with_tim
             i += 1
             continue
         e_idx = i + 1
+        if dead_o is not None and dead_o[e_idx]:
+            i += 1
+            continue
         if cfg.get("fill_model", "taker") == "maker":
             limit = c[i]
             if side == 1:
@@ -277,7 +328,7 @@ def backtest(df, long_sig, short_sig, atr_arr, exitp, cfg, fund_lookup, with_tim
         else:
             entry = o[e_idx]
         x_idx, x_px, reason = simulate_exit(side, e_idx, entry, a, h, l, c, o, n,
-                                            am, rr, mh, em, bt, tk, ma_arr)
+                                            am, rr, mh, em, bt, tk, ma_arr, dead_c)
         net = net_return(side, e_idx, x_idx, entry, x_px, ot, ct, cost, fund_lookup)
         if with_times:
             out.append(dict(entry_time=int(ot[e_idx]), exit_time=int(ct[x_idx]),

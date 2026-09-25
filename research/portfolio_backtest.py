@@ -66,6 +66,11 @@ def lane_equity_records(sp, cfg):
     if df is None:
         return None
     spec = dict(sp)
+    cfg = dict(cfg)
+    if sp.get("max_hold_bars") is not None:
+        cfg["max_hold_bars"] = int(sp["max_hold_bars"])
+    if sp.get("dead_zone_calendar"):
+        cfg["dead_zone_calendar"] = str(sp["dead_zone_calendar"])
     L, Sx = C.signals_for_spec(spec, df)
     atr = D.atr(df, 14).values
     ep = dict(atr_mult=float(sp["atr_mult"]), rr=float(sp["rr"]), exit_mode=sp["exit_mode"],

@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 
 CONFIG = dict(
-    symbols=["BTCUSDT","ETHUSDT","NVDAUSDT","AMDUSDT","INTCUSDT","QCOMUSDT","AVGOUSDT","TSMUSDT","MUUSDT","SNDKUSDT","ASMLUSDT","LRCXUSDT","KLACUSDT","AMATUSDT","SMCIUSDT","ALABUSDT","COHRUSDT","CRDOUSDT","AAOIUSDT","CIENUSDT","GLWUSDT","STXXUSDT","WDCUSDT","LITEUSDT","AXTIUSDT","ARMUSDT","DRAMUSDT","KORUUSDT","SOXLUSDT","MSFTUSDT","GOOGLUSDT","AMZNUSDT","ORCLUSDT","DELLUSDT","HPEUSDT","IBMUSDT","CRWVUSDT","NBISUSDT","IRENUSDT","CRMUSDT","NOWUSDT","CRWDUSDT","ADBEUSDT","PAYPUSDT","HOODUSDT","COINUSDT","CRCLUSDT","MSTRUSDT","BMNRUSDT","JPMUSDT","BXUSDT","BRKBUSDT","VUSDT","ASTSUSDT","RKLBUSDT","SPCXUSDT","ONDSUSDT","TSLAUSDT","RIVNUSDT","CSCOUSDT","NOKUSDT","SONYUSDT","ZMUSDT","NFLXUSDT","METAUSDT","AAPLUSDT","BABAUSDT","PLTRUSDT","FLNCUSDT","QQQUSDT","TQQQUSDT","SQQQUSDT","SPYUSDT","XLEUSDT","EWTUSDT","XAUUSDT","XAGUSDT","XPTUSDT","XPDUSDT","COPPERUSDT","CLUSDT","BZUSDT","NATGASUSDT"],
+    symbols=["SKHYNIXUSDT","NVDAUSDT","AMDUSDT","INTCUSDT","TSMUSDT","MUUSDT","SNDKUSDT","ASMLUSDT","SMCIUSDT","STXXUSDT","ARMUSDT","DRAMUSDT","SOXLUSDT","MSFTUSDT","GOOGLUSDT","AMZNUSDT","ORCLUSDT","DELLUSDT","HPEUSDT","IBMUSDT","NBISUSDT","IRENUSDT","CRMUSDT","NOWUSDT","CRWDUSDT","ADBEUSDT","PAYPUSDT","HOODUSDT","COINUSDT","CRCLUSDT","MSTRUSDT","BMNRUSDT","JPMUSDT","BRKBUSDT","VUSDT","ASTSUSDT","RKLBUSDT","SPCXUSDT","ONDSUSDT","TSLAUSDT","RIVNUSDT","CSCOUSDT","NOKUSDT","SONYUSDT","ZMUSDT","NFLXUSDT","METAUSDT","AAPLUSDT","BABAUSDT","PLTRUSDT","FLNCUSDT","QQQUSDT","TQQQUSDT","SQQQUSDT","SPYUSDT","XAUUSDT","XAGUSDT","CLUSDT","BZUSDT"],
     intervals=["15m","1h","1d"],
     lookback_days=720,
     taker_fee=0.0005,
@@ -114,6 +114,39 @@ def _get(url, params, retries=5, pause=1.2):
     raise RuntimeError(f"請求失敗 {url} ({last})")
 
 
+def fetch_tradfi_symbols(cache_dir=None, max_age_h=24):
+    import json
+    cache_path = None
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+        cache_path = os.path.join(cache_dir, "tradfi_symbols.json")
+        if os.path.exists(cache_path):
+            try:
+                with open(cache_path, encoding="utf-8") as f:
+                    cached = json.load(f)
+                if time.time() - cached.get("ts", 0) < max_age_h * 3600:
+                    return cached["symbols"]
+            except Exception:
+                pass
+    try:
+        resp = _get(f"{BINANCE_FAPI}/fapi/v1/exchangeInfo", params=None)
+        syms = []
+        for s in resp.get("symbols", []):
+            if (s.get("status") == "TRADING"
+                    and s.get("quoteAsset") == "USDT"
+                    and (s.get("contractType") == "TRADIFI_PERPETUAL"
+                         or "TradFi" in (s.get("underlyingSubType") or []))):
+                syms.append(s["symbol"])
+        syms.sort()
+        if cache_path and syms:
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump({"ts": time.time(), "symbols": syms}, f, ensure_ascii=False, indent=2)
+        return syms or None
+    except Exception as e:
+        print(f"[fetch_tradfi_symbols] 失敗({type(e).__name__}: {e}) → 沿用靜態清單", flush=True)
+        return None
+
+
 def _atomic_to_csv(df, path):
     tmp = "%s.tmp.%d.%s" % (path, os.getpid(), uuid.uuid4().hex)
     try:
@@ -198,7 +231,7 @@ def fetch_klines(symbol, interval, days, cache_dir):
     if incremental and old is not None and rows:
         restated = _detect_restatement(old, _rows_to_kl_df(rows))
         if restated:
-            print(f"  [RESTATED] {symbol} {interval} {restated} → 舊快取不可信,全量重抓+記 provenance")
+            print(f"\r\n  [RESTATED] {symbol} {interval} {restated} → 舊快取不可信,全量重抓+記 provenance", flush=True)
             _log_restatement(cache_dir, symbol, interval, restated, now)
             rows = _fetch_kl_rows(url, symbol, interval, cold_start, now, step)
             incremental = False
@@ -229,6 +262,9 @@ def _detect_restatement(old_df, new_df):
         overlap = old_df.merge(new_df, on="open_time", suffixes=("_old", "_new"))
         if not len(overlap):
             return out
+        overlap = overlap[overlap["open_time"] < overlap["open_time"].max()]
+        if not len(overlap):
+            return out
         for col in ("open", "high", "low", "close"):
             old_v = overlap[f"{col}_old"].astype(float).values
             new_v = overlap[f"{col}_new"].astype(float).values
@@ -249,7 +285,7 @@ def _log_restatement(cache_dir, symbol, interval, restated, now):
             row = pd.concat([pd.read_csv(p), row], ignore_index=True)
         _atomic_to_csv(row, p)
     except Exception as e:
-        print(f"  [RESTATED] provenance 落盤失敗({type(e).__name__})——偵測結果僅存於 console")
+        print(f"\r\n  [RESTATED] provenance 落盤失敗({type(e).__name__})——偵測結果僅存於 console", flush=True)
 
 
 _FUND_COLS = ["fundingTime", "fundingRate"]
@@ -459,3 +495,15 @@ def cross_up(a, b):
 
 def cross_dn(a, b):
     return (a < b) & (a.shift(1) >= b.shift(1))
+
+
+try:
+    _live_syms = fetch_tradfi_symbols(
+        cache_dir=CONFIG.get("cache_dir", "data_cache"), max_age_h=24
+    )
+    if _live_syms:
+        CONFIG["symbols"] = _live_syms
+        print(f"[qr_data] TradFi 清單已更新：{len(_live_syms)} 個標的", flush=True)
+    del _live_syms
+except Exception:
+    pass

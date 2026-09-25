@@ -112,6 +112,10 @@ def main():
     steps.append(("Gate20 fetch_parallel", rc == 0,
                   _sentinel(out, r"fetch_parallel:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
 
+    rc, out, err, dt = _run(["test_promotion_rankable.py", "--selftest"])
+    steps.append(("Gate21 promotion_rankable", rc == 0,
+                  _sentinel(out, r"selftest:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
     rc, out, err, dt = _run(["verify_integrity.py"])
     steps.append(("Anchor verify_integrity", rc == 0,
                   _sentinel(out, r"(PASS|FAIL)") or ("rc=%d" % rc), dt))

@@ -56,6 +56,13 @@ def golden():
         4, 2.0, 2.0, 48, "fixed", 0.0, 0.0)
     q, qreason = qr_core.size_qty(10000.0, 100.0, 98.0, 0.01, 0.001, 0.001, 5.0, 10)
     L2, S2 = qr_core.signals_for_spec(dict(spec, close_only=True), df)
+    out_dz = qr_core.backtest(df, L, S, atr_arr, exitp, dict(cfg, dead_zone_calendar="us_weekend"), None)
+    _hh = np.full(12, 100.5); _ll = np.full(12, 99.5)
+    _cc = np.full(12, 100.0); _oo = np.full(12, 100.0)
+    _dead = np.zeros(12, dtype=bool); _dead[2:5] = True
+    dzi, dzp, dzr = qr_core.simulate_exit(1, 0, 100.0, 10.0, _hh, _ll, _cc, _oo, 12,
+                                          2.0, 2.0, 4, "fixed", 0.0, 0.0, None, _dead)
+    hlb = qr_core.held_live_bars(1784919599999, 1785121199999, 3_600_000)
     return {
         "bt_n_trades": len(out),
         "bt_sum_net": round(float(np.sum(out)), 10),
@@ -74,6 +81,13 @@ def golden():
         "sim_exit_idx": int(xi),
         "sim_exit_px": round(float(xp), 10),
         "sim_exit_reason": rsn,
+        "bt_dz_n_trades": len(out_dz),
+        "bt_dz_sum_net": round(float(np.sum(out_dz)), 10),
+        "dz_mask_n_dead": int(qr_core.weekend_dead_mask(ct).sum()),
+        "sim_exit_dz_idx": int(dzi),
+        "sim_exit_dz_px": round(float(dzp), 10),
+        "sim_exit_dz_reason": dzr,
+        "dz_held_cross_weekend": int(hlb),
     }
 
 
@@ -119,9 +133,19 @@ def rebaseline():
         qr_core_bytes=os.path.getsize(ANCHOR_FILE),
         golden=g,
         provenance=dict(
-            created='2026-07-06 iter134 interactive_user_approved',
-            note='iter134 rebaseline:使用者核准 R-3(機制 C 晉升閘)——SPEC_KEYS_WHITELIST 新增 3 選填 metadata 鍵(hypothesis/expected_regime/failure_regime),供 champion_promotion_gate 晉升閘讀取。純鍵名放行、additive:不進 signals_for_spec/backtest 熱路徑、不驗值、不影響訊號/部位/出場 → 17 項行為金標準逐項重算與前版完全相同(17/17 相符、無語意漂移),僅位元錨點 5b1b368a->(new)。現役 21-lane Champion(未帶這些選填鍵)照樣通過 assert_spec_keys(allowed-not-required)。前身 iter133 C-1 d-A(backtest 帳本 +entry_px/exit_px)為 5b1b368a;live_trader parity 不受影響、Champion 未變。',
-            supersedes='iter133 C-1 d-A md5 5b1b368a4326c69943128b80a61d24b1 (pre R-3 whitelist; kept as backups/qr_core.py.iter134bak)',
+            created='2026-07-26 deadzone interactive_user_approved',
+            note='2026-07-26 rebaseline:使用者核准週末死區日曆(dead_zone_calendar="us_weekend",政策 B)——'
+                 '動機=實盤 30 筆 time_stop 有 20 筆(67%)砍在週末薄流動性(標的停牌、成交量剩 ~1/10)。'
+                 'qr_core 變更:①三個研究↔live 共用純函式(is_weekend_dead_zone_ms/weekend_dead_mask/held_live_bars,'
+                 '邊界=Fri20:00Z–Mon00:00Z,與 bot 端 pt_guards.weekend_block 同式);②simulate_exit 新選填參數 dead='
+                 '(None=舊路徑位元不變;給定=hold 預算只在活棒消耗、time_stop 遞延出死區 emergent、'
+                 '計數採 live 語意=比舊路徑早 1 棒[F3 既有分歧,opt-in lane 由此取得真 parity]);'
+                 '③backtest() 讀 cfg.dead_zone_calendar(未知值 fail-closed raise)+死區進場閘(鏡像 live weekend_no_new);'
+                 '④SPEC_KEYS_WHITELIST +dead_zone_calendar(選填,per-lane opt-in)。'
+                 '舊 17 項行為金標準逐項重算與前版完全相同(dead=None 路徑無語意漂移);新增 7 項死區金標準'
+                 '(bt_dz_*/dz_mask/sim_exit_dz_*/dz_held)釘住新模式。錨點 fd0d9479->(new)。'
+                 'Champion 現役 lane 未帶此鍵 → 行為不變,採用與否由使用者看 A/B 報告逐 lane 拍板。',
+            supersedes='iter134 R-3 whitelist md5 fd0d9479886ea41ac6721104dbd0588b (kept as backups/qr_core.py.pre_deadzone_2026-07-26)',
         ),
     )
     _tmp = "%s.tmp.%d" % (MANIFEST, os.getpid())

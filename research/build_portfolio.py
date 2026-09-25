@@ -4,6 +4,7 @@ import argparse
 import math
 import os
 import sys
+import time
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -14,13 +15,12 @@ from itertools import product
 import numpy as np
 import pandas as pd
 
-from qr_data import (CONFIG, atr, INTERVAL_MS, fetch_klines, fetch_funding,
-                     fetch_oi, attach_funding_oi)
+from qr_data import CONFIG, atr, INTERVAL_MS
 from qr_strategies import STRATEGIES, s_donchian, s_bbands
 from qr_engine import walkforward, make_fund_lookup, run_backtest, _split_entry_params
 from qr_portfolio import (trade_records, strategy_trades, daily_pnl,
                           correlation_matrix, select_portfolio, make_spec, export_portfolio,
-                          factor_exposure_overlay)
+                          factor_exposure_overlay, candidate_ok, numeric_gate_ok)
 
 MAX_CORR = 0.5
 MAX_N = 5
@@ -90,7 +90,7 @@ def selftest():
         res = walkforward(df, name, spec, cfg, None)
         if not res:
             continue
-        recs = strategy_trades(df, spec["fn"], res["params"], cfg, None)
+        recs = strategy_trades(df, spec["fn"], res["params"], cfg, None, res.get("exit"))
         ser = daily_pnl(recs)
         if ser.empty:
             continue
@@ -98,11 +98,12 @@ def selftest():
         series_map[cid] = ser
         cands.append(dict(id=cid, family=spec["family"], score=res["oos"]["tstat"],
                           symbol="SYN", interval="1h", strategy=name,
-                          params=res["params"], oos=res["oos"], side="both"))
+                          params=res["params"], oos=res["oos"], side="both", exit=res.get("exit")))
     corr = correlation_matrix(series_map)
     chosen = select_portfolio(cands, corr, max_corr=MAX_CORR, max_n=MAX_N)
     specs = [make_spec(c["symbol"], c["interval"], c["strategy"], c["family"],
-                       c["params"], c["oos"], side=c["side"], max_hold_bars=cfg["max_hold_bars"])
+                       c["params"], c["oos"], side=c["side"], max_hold_bars=cfg["max_hold_bars"],
+                       exit=c.get("exit"))
              for c in chosen]
     path = export_portfolio(specs, os.path.join(cfg["out_dir"], "portfolio.json"),
                             meta=dict(note="selftest"))
@@ -131,44 +132,106 @@ def _infer_side(fn, df, params):
 
 def live(cfg):
     os.makedirs(cfg["out_dir"], exist_ok=True)
-    from qr_engine import _load_slippage_table
+    from qr_engine import (_load_slippage_table, _fetch_serial, _fetch_parallel,
+                           _pause_between_phases, prepare_lane_df, _progress)
     slip_table = _load_slippage_table(cfg)
+    combos = [(s, i) for s in cfg["symbols"] for i in cfg["intervals"]]
+
+    print("\n" + "=" * 66)
+    print(f"階段 1/2:抓取資料 — {len(combos)} 組(symbol×interval);唯一需連網的階段")
+    print("=" * 66)
+    _workers = int(cfg.get("fetch_workers", 1) or 1)
+    if _workers > 1:
+        store, ok = _fetch_parallel(cfg, combos, _workers)
+    else:
+        store, ok = _fetch_serial(cfg, combos)
+    print(f"階段 1/2 完成:{ok}/{len(combos)} 組資料就緒(已存快取)。")
+
+    _pause_between_phases(cfg)
+
+    print("\n" + "=" * 66)
+    print("階段 2/2:候選評估 + 組合挑選(離線,不需網路)")
+    print("=" * 66)
     candidates, series_map = [], {}
-    for symbol in cfg["symbols"]:
-        for interval in cfg["intervals"]:
-            print(f"\n###### {symbol} {interval} ######")
-            cfg_sym = dict(cfg, slippage=slip_table[symbol]) if symbol in slip_table else cfg
+    todo = [(s, i) for (s, i) in combos if store.get((s, i)) is not None]
+    t0_compute = time.time()
+    _prev2, _durs2 = t0_compute, []
+    _qa_skip, _qa_warn = 0, 0
+    _rej_hard = []
+
+    _tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+    _live_line = [False]
+
+    def _endline():
+        if _tty and _live_line[0]:
+            sys.stdout.write("\n"); sys.stdout.flush(); _live_line[0] = False
+
+    def _emit(msg):
+        _endline(); print(msg)
+
+    def _tick(j, tail):
+        line = _progress("候選評估", j, len(todo), t0_compute, _durs2) + f" | {tail}"
+        if _tty:
+            sys.stdout.write("\r" + line + " " * 4); sys.stdout.flush(); _live_line[0] = True
+        elif j % 20 == 0 or j == len(todo):
+            print(line)
+
+    for j, (symbol, interval) in enumerate(todo, 1):
+        kl, ft, fr, oi = store[(symbol, interval)]
+        _tick(j, f"{symbol} {interval}")
+        df, fund_lookup, _qa = prepare_lane_df(kl, ft, fr, oi, symbol, interval, cfg)
+        if _qa["warn"]:
+            _qa_warn += 1
+        if _qa["skip"]:
+            _emit(f"  [DATA_DEGRADED] {_qa['msg']} → 跳過候選評估")
+            _qa_skip += 1; continue
+        cfg_sym = dict(cfg, slippage=slip_table[symbol]) if symbol in slip_table else cfg
+        _slip_note = (f" | slip={slip_table[symbol]*1e4:.1f}bps(實測)" if symbol in slip_table else "")
+        _hdr = False
+        for name, spec in STRATEGIES.items():
             try:
-                kl = fetch_klines(symbol, interval, cfg["lookback_days"], cfg["cache_dir"])
+                res = walkforward(df, name, spec, cfg_sym, fund_lookup)
             except Exception as e:
-                print(f"  [跳過] {e}"); continue
-            ft, fr = (fetch_funding(symbol, cfg["lookback_days"], cfg["cache_dir"])
-                      if cfg["use_funding"] else (None, None))
-            oi = fetch_oi(symbol, interval, cfg["lookback_days"], cfg["cache_dir"])
-            df = attach_funding_oi(kl, ft, fr, oi)
-            fund_lookup = make_fund_lookup(ft, fr) if cfg["use_funding"] else None
-            for name, spec in STRATEGIES.items():
-                try:
-                    res = walkforward(df, name, spec, cfg_sym, fund_lookup)
-                except Exception as e:
-                    print(f"    {name} 失敗:{e}"); continue
-                if not res:
-                    continue
-                o = res["oos"]
-                if (o["n"] >= cfg["min_trades_oos"] and o["ev"] > 0 and o["tstat"] >= MIN_TSTAT
-                        and o.get("ci_excludes_zero", False)):
-                    recs = strategy_trades(df, spec["fn"], res["params"], cfg_sym, fund_lookup)
-                    ser = daily_pnl(recs)
-                    if ser.empty:
-                        continue
-                    cid = f"{name.upper()}_{symbol}_{interval}"
-                    side = _infer_side(spec["fn"], df, res["params"])
-                    series_map[cid] = ser
-                    candidates.append(dict(id=cid, family=spec["family"], score=o["tstat"],
-                                           symbol=symbol, interval=interval, strategy=name,
-                                           params=res["params"], oos=o, side=side, exit=res.get("exit")))
-                    print(f"    候選 {cid}: 投報率{o['total']*100:+.1f}% OOS n={o['n']} "
-                          f"ev={o['ev']*100:+.3f}% t={o['tstat']:.2f} 穩健{res['robust']*100:.0f}% side={side}")
+                if not _hdr:
+                    _emit(f"###### {symbol} {interval} — K線 {len(df)} 根{_slip_note} ######"); _hdr = True
+                _emit(f"    {name} 失敗:{e}"); continue
+            if not res:
+                continue
+            o = res["oos"]
+            _ok, _why = candidate_ok(res, cfg, MIN_TSTAT)
+            if not _ok:
+                if numeric_gate_ok(o, cfg, MIN_TSTAT):
+                    if not _hdr:
+                        _emit(f"###### {symbol} {interval} — K線 {len(df)} 根{_slip_note} ######"); _hdr = True
+                    _emit(f"    [拒絕] {name.upper()}_{symbol}_{interval} — {_why}"
+                          f"(數值漂亮但無真正樣本外:n={o['n']} ev={o['ev']*100:+.3f}% "
+                          f"t={o['tstat']:.2f} 投報率{o['total']*100:+.1f}%)")
+                    _rej_hard.append(f"{name.upper()}_{symbol}_{interval}({_why})")
+                continue
+            recs = strategy_trades(df, spec["fn"], res["params"], cfg_sym, fund_lookup, res.get("exit"))
+            ser = daily_pnl(recs)
+            if ser.empty:
+                continue
+            cid = f"{name.upper()}_{symbol}_{interval}"
+            side = _infer_side(spec["fn"], df, res["params"])
+            series_map[cid] = ser
+            candidates.append(dict(id=cid, family=spec["family"], score=o["tstat"],
+                                   symbol=symbol, interval=interval, strategy=name,
+                                   params=res["params"], oos=o, side=side, exit=res.get("exit")))
+            if not _hdr:
+                _emit(f"###### {symbol} {interval} — K線 {len(df)} 根{_slip_note} ######"); _hdr = True
+            _emit(f"    候選 {cid}: 投報率{o['total']*100:+.1f}% OOS n={o['n']} "
+                  f"ev={o['ev']*100:+.3f}% t={o['tstat']:.2f} 穩健{res['robust']*100:.0f}% side={side}")
+        _t2 = time.time(); _durs2.append(_t2 - _prev2); _prev2 = _t2
+    _endline()
+
+    if _qa_skip:
+        print(f"\n⚠ DD-5 品質閘:剔除 {_qa_skip} 組 FAIL 快取(不以壞資料挑組合);WARN {_qa_warn} 組(繼續但已計數)。")
+    if _rej_hard:
+        print(f"\n⚠ C-4 晉升閘:{len(_rej_hard)} 個候選數值門檻本會放行,但**無真正樣本外**(全段擬合等)→ 已擋下:")
+        for x in _rej_hard:
+            print(f"     - {x}")
+        print("   (這些 lane 的 oos_* 是樣本內數字;晉升它們等於把過擬合直接送上真錢。)")
 
     if not candidates:
         print("\n沒有任何『樣本外正EV且樣本足』的候選 → 無法組合。先回 research.py 換標的/週期/延長資料。")
@@ -207,7 +270,10 @@ def main():
     ap.add_argument("--symbols", nargs="+")
     ap.add_argument("--intervals", nargs="+")
     ap.add_argument("--days", type=int)
+    ap.add_argument("--workers", type=int, help="抓取階段平行度(預設吃 CONFIG.fetch_workers;1=序列,PF-4)")
     ap.add_argument("--no-funding", action="store_true")
+    ap.add_argument("--no-pause", action="store_true",
+                    help="階段1抓完資料後不暫停,直接進入候選評估(無人值守/管線用)")
     args = ap.parse_args()
     if args.selftest:
         sys.exit(0 if selftest() else 1)
@@ -218,11 +284,14 @@ def main():
         cfg["intervals"] = args.intervals
     if args.days:
         cfg["lookback_days"] = args.days
+    if args.workers:
+        cfg["fetch_workers"] = args.workers
     if args.no_funding:
         cfg["use_funding"] = False
-    print("build_portfolio — symbols=%s intervals=%s days=%s exit=%s" %
+    cfg["no_pause"] = args.no_pause
+    print("build_portfolio — symbols=%s intervals=%s days=%s workers=%s exit=%s" %
           (cfg["symbols"], cfg["intervals"], cfg["lookback_days"],
-           "TRAIL" if cfg.get("exit_trail") else "fixed"))
+           cfg.get("fetch_workers", 1), "TRAIL" if cfg.get("exit_trail") else "fixed"))
     live(cfg)
 
 

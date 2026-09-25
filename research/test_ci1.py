@@ -1295,6 +1295,136 @@ def test_supertrend_window_parity():
     assert C.signal_latest(SPEC, df_b)[0] == C.signal_latest(SPEC, tail_b)[0] == 0
 
 
+_DZ_H = 3_600_000
+_DZ_MON = 1784538000000
+
+
+def _dz_epoch(y, mo, d, hh, mm=0, ss=0, us=0):
+    import datetime
+    return int(datetime.datetime(y, mo, d, hh, mm, ss, us,
+                                 tzinfo=datetime.timezone.utc).timestamp() * 1000)
+
+
+def _dz_df(n, t0_ms, price=100.0, step=_DZ_H):
+    rows = [[t0_ms + i * step, price, price + 0.5, price - 0.5, price, 100.0,
+             t0_ms + i * step + step - 1] for i in range(n)]
+    df = pd.DataFrame(rows, columns=["open_time", "open", "high", "low", "close", "volume", "close_time"])
+    for c in ("open", "high", "low", "close", "volume"):
+        df[c] = df[c].astype(float)
+    df["open_time"] = df["open_time"].astype("int64")
+    df["close_time"] = df["close_time"].astype("int64")
+    return df
+
+
+def test_deadzone_boundary():
+    import datetime
+    for label, args, exp in [
+            ("fri_19:59:59.999", (2026, 7, 24, 19, 59, 59, 999000), False),
+            ("fri_20:00:00.000", (2026, 7, 24, 20, 0, 0, 0), True),
+            ("sat_noon", (2026, 7, 25, 12, 0, 0, 0), True),
+            ("sun_23:59:59.999", (2026, 7, 26, 23, 59, 59, 999000), True),
+            ("mon_00:00:00.000", (2026, 7, 27, 0, 0, 0, 0), False)]:
+        got = C.is_weekend_dead_zone_ms(_dz_epoch(*args))
+        assert got == exp, f"{label}: got {got} != {exp}"
+    for y, mo, d, hh in [(2024, 2, 29, 3), (2025, 12, 31, 23), (2026, 1, 1, 0), (2026, 3, 8, 12),
+                         (2026, 11, 1, 12), (2026, 7, 24, 20), (2020, 9, 13, 12)]:
+        ms = _dz_epoch(y, mo, d, hh)
+        dt = datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc)
+        exp = (dt.weekday() == 4 and dt.hour >= 20) or dt.weekday() >= 5
+        assert C.is_weekend_dead_zone_ms(ms) == exp, f"{y}-{mo}-{d} {hh}h"
+    ts = np.arange(_DZ_MON, _DZ_MON + 400 * _DZ_H, _DZ_H, dtype=np.int64)
+    mask = C.weekend_dead_mask(ts)
+    assert (mask == np.array([C.is_weekend_dead_zone_ms(int(t)) for t in ts])).all()
+    assert mask.any() and not mask.all()
+
+
+def test_deadzone_held_live_bars():
+    e = _DZ_MON + _DZ_H - 1
+    assert C.held_live_bars(e, e + 10 * _DZ_H, _DZ_H) == 10
+    fri = _dz_epoch(2026, 7, 24, 19) - 1
+    mon3 = _dz_epoch(2026, 7, 27, 3) - 1
+    assert C.held_live_bars(fri, mon3, _DZ_H) == 4
+    day = 86_400_000
+    thu = _dz_epoch(2026, 7, 24, 0) - 1
+    assert C.held_live_bars(thu, thu + 6 * day, day) == 3
+    assert C.held_live_bars(None, 1, _DZ_H) == 0
+    assert C.held_live_bars(100, 100, _DZ_H) == 0
+    assert C.held_live_bars(100, 200, 0) == 0
+    assert C.held_live_bars("x", 200, _DZ_H) == 0
+
+
+def test_deadzone_simulate_exit():
+    n, e_idx, mh = 200, 5, 10
+    h = np.full(n, 100.5); l = np.full(n, 99.5)
+    c = np.full(n, 100.0); o = np.full(n, 100.0)
+    args = (1, e_idx, 100.0, 10.0, h, l, c, o, n, 2.0, 2.0, mh, "fixed", 0.0, 0.0)
+    xi_leg, xp_leg, r_leg = C.simulate_exit(*args)
+    assert (xi_leg, r_leg) == (e_idx + mh, "time_stop")
+    dead0 = np.zeros(n, dtype=bool)
+    xi_dz, xp_dz, r_dz = C.simulate_exit(*args, None, dead0)
+    assert (xi_dz, r_dz) == (e_idx + mh - 1, "time_stop")
+    assert xi_leg - xi_dz == 1
+    dead3 = np.zeros(n, dtype=bool); dead3[7:10] = True
+    xi3, _, r3 = C.simulate_exit(*args, None, dead3)
+    assert (xi3, r3) == (e_idx + mh - 1 + 3, "time_stop")
+    deadW = np.zeros(n, dtype=bool); deadW[10:21] = True
+    xiW, _, rW = C.simulate_exit(*args, None, deadW)
+    assert rW == "time_stop" and not deadW[xiW] and xiW == 25
+    lS = l.copy(); lS[8] = 70.0
+    xiS, xpS, rS = C.simulate_exit(1, e_idx, 100.0, 10.0, h, lS, c, o, n,
+                                   2.0, 2.0, mh, "fixed", 0.0, 0.0, None, dead3)
+    assert (xiS, rS) == (8, "stop") and dead3[8]
+    xiT, _, rT = C.simulate_exit(1, e_idx, 100.0, 10.0, h, l, c, o, n,
+                                 2.0, 2.0, 10_000, "fixed", 0.0, 0.0, None, dead0)
+    assert (xiT, rT) == (n - 1, "time_stop")
+
+
+def test_deadzone_parity_property():
+    t0 = _dz_epoch(2026, 7, 23, 0)
+    df = _dz_df(200, t0)
+    ct = df["close_time"].values
+    dead = C.weekend_dead_mask(ct)
+    assert dead.any() and not dead.all()
+    n = len(df)
+    h = df["high"].values; l = df["low"].values; c = df["close"].values; o = df["open"].values
+    for e_idx, mh in [(10, 20), (30, 48), (44, 6), (60, 12)]:
+        xi, _, rsn = C.simulate_exit(1, e_idx, 100.0, 10.0, h, l, c, o, n,
+                                     2.0, 2.0, mh, "fixed", 0.0, 0.0, None, dead)
+        assert rsn == "time_stop" and not dead[xi], (e_idx, mh, xi)
+        held = C.held_live_bars(int(ct[e_idx - 1]), int(ct[xi]), _DZ_H)
+        assert held == mh, f"e_idx={e_idx} mh={mh} xi={xi}: held={held}"
+        prev_live = max(j for j in range(e_idx, xi) if not dead[j])
+        assert C.held_live_bars(int(ct[e_idx - 1]), int(ct[prev_live]), _DZ_H) == mh - 1
+
+
+def test_deadzone_backtest_entry_gate():
+    t0 = _dz_epoch(2026, 7, 23, 0)
+    df = _dz_df(300, t0)
+    n = len(df)
+    ls = np.ones(n, dtype=bool); ss = np.zeros(n, dtype=bool)
+    atr_arr = np.full(n, 1.0)
+    ep = dict(atr_mult=100.0, rr=1000.0, exit_mode="fixed", be_trigger=0.0, trail_k=0.0)
+    base_cfg = dict(taker_fee=0.0, slippage=0.0, max_hold_bars=3, fill_model="taker")
+    out_off = C.backtest(df, ls, ss, atr_arr, ep, base_cfg, None, with_times=True)
+    assert any(C.is_weekend_dead_zone_ms(r["entry_time"]) for r in out_off)
+    out_on = C.backtest(df, ls, ss, atr_arr, ep, dict(base_cfg, dead_zone_calendar="us_weekend"),
+                        None, with_times=True)
+    assert len(out_on) > 0
+    assert not any(C.is_weekend_dead_zone_ms(r["entry_time"]) for r in out_on)
+    assert not any(C.is_weekend_dead_zone_ms(r["exit_time"]) for r in out_on
+                   if r["reason"] == "time_stop")
+    try:
+        C.backtest(df, ls, ss, atr_arr, ep, dict(base_cfg, dead_zone_calendar="martian"), None)
+        raise AssertionError("unknown dead_zone_calendar should raise")
+    except ValueError:
+        pass
+
+
+def test_deadzone_spec_key_whitelist():
+    assert "dead_zone_calendar" in C.SPEC_KEYS_WHITELIST
+    assert C.assert_spec_keys({"strategy": "rsi2", "dead_zone_calendar": "us_weekend"}) is True
+
+
 def _run():
     import traceback
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

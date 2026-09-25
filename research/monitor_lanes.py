@@ -39,8 +39,15 @@ except Exception:
 
 
 def lane_cfg(sp):
+    cfg = dict(CFG)
     s = _SLIP.get(sp.get("symbol"))
-    return dict(CFG, slippage=s) if s else CFG
+    if s:
+        cfg["slippage"] = s
+    if sp.get("max_hold_bars") is not None:
+        cfg["max_hold_bars"] = int(sp["max_hold_bars"])
+    if sp.get("dead_zone_calendar"):
+        cfg["dead_zone_calendar"] = str(sp["dead_zone_calendar"])
+    return cfg
 N_UNIV = max(1, len(D.CONFIG.get("symbols", [])) * len(D.CONFIG.get("intervals", [])))
 PRIM = {"rsi2": "rsi_buy", "donchian": "dc_n", "funding_trend": "fund_thr", "roc_mom": "roc_thr",
         "ema_cross": "slow", "bbands": "bb_k", "supertrend": "st_mult", "squeeze": "sq_look",

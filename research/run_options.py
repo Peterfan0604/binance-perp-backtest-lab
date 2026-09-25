@@ -19,7 +19,7 @@ from qr_data import (CONFIG, atr, INTERVAL_MS, fetch_klines, fetch_funding,
 from qr_options import STRATEGIES_OPT, o_premium_fade, o_straddle_breakout
 from qr_engine import (walkforward, make_fund_lookup, run_backtest,
                        _split_entry_params, print_block, fmt_params)
-from qr_portfolio import (strategy_trades, daily_pnl, correlation_matrix,
+from qr_portfolio import (candidate_ok, strategy_trades, daily_pnl, correlation_matrix,
                           select_portfolio, make_spec, export_portfolio)
 
 US_STOCK = ["TSLAUSDT", "NVDAUSDT", "METAUSDT", "GOOGLUSDT", "AAPLUSDT",
@@ -66,18 +66,19 @@ def selftest():
         res = walkforward(df, name, spec, cfg, None)
         if res:
             rows.append(res)
-            recs = strategy_trades(df, spec["fn"], res["params"], cfg, None)
+            recs = strategy_trades(df, spec["fn"], res["params"], cfg, None, res.get("exit"))
             s = daily_pnl(recs)
             if not s.empty:
                 cid = f"{name.upper()}_SYN_1h"; series[cid] = s
                 cands.append(dict(id=cid, family=spec["family"], score=res["oos"]["tstat"],
                                   symbol="SYN", interval="1h", strategy=name,
-                                  params=res["params"], oos=res["oos"], side="both"))
+                                  params=res["params"], oos=res["oos"], side="both", exit=res.get("exit")))
     corr = correlation_matrix(series)
     chosen = select_portfolio(cands, corr, MAX_CORR, MAX_N)
     os.makedirs(OUT_DIR, exist_ok=True)
     specs = [make_spec(c["symbol"], c["interval"], c["strategy"], c["family"], c["params"],
-                       c["oos"], side=c["side"], max_hold_bars=cfg["max_hold_bars"]) for c in chosen]
+                       c["oos"], side=c["side"], max_hold_bars=cfg["max_hold_bars"],
+                       exit=c.get("exit")) for c in chosen]
     path = export_portfolio(specs, os.path.join(OUT_DIR, "options_portfolio.json"),
                             meta=dict(note="selftest"))
     ok_pipe = len(rows) == len(STRATEGIES_OPT) and os.path.exists(path)
@@ -120,8 +121,11 @@ def live(cfg):
                 res["symbol"], res["interval"] = symbol, interval
                 rows.append(res)
                 o = res["oos"]
-                if o["n"] >= cfg["min_trades_oos"] and o["ev"] > 0 and o["tstat"] >= MIN_TSTAT:
-                    recs = strategy_trades(df, spec["fn"], res["params"], cfg, fund_lookup)
+                _ok, _why = candidate_ok(res, cfg, MIN_TSTAT, require_ci=False)
+                if not _ok and o["n"] >= cfg["min_trades_oos"] and o["ev"] > 0 and o["tstat"] >= MIN_TSTAT:
+                    print(f"    [拒絕] {name.upper()}_{symbol}_{interval} — {_why}(數值漂亮但無真正樣本外)")
+                if _ok:
+                    recs = strategy_trades(df, spec["fn"], res["params"], cfg, fund_lookup, res.get("exit"))
                     s = daily_pnl(recs)
                     if not s.empty:
                         cid = f"{name.upper()}_{symbol}_{interval}"
@@ -129,7 +133,7 @@ def live(cfg):
                         series_map[cid] = s
                         candidates.append(dict(id=cid, family=spec["family"], score=o["tstat"],
                                                symbol=symbol, interval=interval, strategy=name,
-                                               params=res["params"], oos=o, side=side))
+                                               params=res["params"], oos=o, side=side, exit=res.get("exit")))
             rows.sort(key=lambda r: (r["oos"]["n"] >= cfg["min_trades_oos"], r["oos"]["ev"]), reverse=True)
             print_block(f"{symbol} {interval} — 選擇權策略排行(樣本外EV)", rows, cfg["min_trades_oos"])
             all_rows += rows
@@ -141,7 +145,8 @@ def live(cfg):
     corr = correlation_matrix(series_map)
     chosen = select_portfolio(candidates, corr, MAX_CORR, MAX_N)
     specs = [make_spec(c["symbol"], c["interval"], c["strategy"], c["family"], c["params"],
-                       c["oos"], side=c["side"], max_hold_bars=cfg["max_hold_bars"]) for c in chosen]
+                       c["oos"], side=c["side"], max_hold_bars=cfg["max_hold_bars"],
+                       exit=c.get("exit")) for c in chosen]
     path = export_portfolio(specs, os.path.join(cfg["out_dir"], "options_portfolio.json"),
                             meta=dict(approach="options-angle on US-stock perps", max_corr=MAX_CORR))
     print("\n" + "=" * 72)
