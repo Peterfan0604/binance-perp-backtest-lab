@@ -163,14 +163,35 @@ def main():
     ap.add_argument("--wf-mode", choices=["single", "anchored"],
                     help="walk-forward 模式覆寫:single=一刀切(舊行為,與舊 results 可比)/anchored=錨定式多折(預設,見 CONFIG.wf_mode)")
     ap.add_argument("--wf-folds", type=int, help="anchored 目標折數覆寫(CONFIG.wf_folds;測試區太短會自動減折)")
+    ap.add_argument("--universe", choices=["static", "dynamic"],
+                    help="universe 模式覆寫:static=CONFIG.symbols 靜態清單(預設,黃金/白金/原油)/dynamic=連網抓幣安全部 TradFi 永續(舊行為)。--symbols 顯式覆寫仍優先")
+    ap.add_argument("--no-universe-gate", action="store_true",
+                    help="停用 universe_gate(min_history_days / min_hourly_usdt_vol 硬閘;thin 仍寫進列)——印警告")
+    ap.add_argument("--all-strategies", action="store_true",
+                    help="停用策略適用性閘(契約 C3 asset_classes;資金費策略在 TradFi 永續上機制不成立)——印警告")
     args = ap.parse_args()
 
     if args.selftest:
         sys.exit(0 if selftest() else 1)
 
     cfg = dict(CONFIG)
+    if args.universe and args.universe != cfg.get("universe_mode", "dynamic"):
+        print(f"⚠ universe 模式覆寫:CONFIG.universe_mode={cfg.get('universe_mode')!r} → {args.universe!r}")
+        cfg["universe_mode"] = args.universe
+        if args.universe == "static":
+            import qr_data as _qd
+            cfg["symbols"] = list(_qd.STATIC_SYMBOLS)
+        if args.universe == "dynamic":
+            import qr_data as _qd
+            _mode, _ow = _qd._apply_universe_mode(cfg)
+            if not _ow:
+                print("⚠ --universe dynamic:動態清單取得失敗 → 沿用 CONFIG.symbols 靜態清單")
     if args.symbols:
-        cfg["symbols"] = [s.upper() for s in args.symbols]
+        _new = [s.upper() for s in args.symbols]
+        if _new != list(cfg["symbols"]):
+            print(f"⚠ universe 顯式覆寫(--symbols):{list(cfg['symbols'])} → {_new}"
+                  f"(placebo_null.json / results_prev 的 universe 比對將以此為準)")
+        cfg["symbols"] = _new
     if args.intervals:
         cfg["intervals"] = args.intervals
     if args.days:
@@ -188,6 +209,13 @@ def main():
             print("[錯誤] --wf-folds 必須 ≥1"); sys.exit(2)
         print(f"⚠ walk-forward 折數覆寫:CONFIG.wf_folds={cfg.get('wf_folds')} → {args.wf_folds}")
         cfg["wf_folds"] = args.wf_folds
+    if args.no_universe_gate:
+        print("⚠ --no-universe-gate:停用 universe_gate(歷史不足 / 成交額不足的 (symbol, interval) 也會照跑;"
+              "history_days / med_hourly_usdt_vol / liquidity_tier 仍寫進列)")
+        cfg["universe_gate"] = False
+    if args.all_strategies:
+        print("⚠ --all-strategies:停用策略適用性閘(資金費策略也會對 TradFi 永續跑;結果只灌多重檢定分母,不可當先驗)")
+        cfg["all_strategies"] = True
 
     print("Binance perp multi-strategy EV research")
     print("symbols=%s intervals=%s days=%s taker=%.3f%% slippage=%.3f%% funding=%s exit=%s" % (
@@ -196,6 +224,10 @@ def main():
         "TRAIL (trend/mom)" if cfg.get("exit_trail") else "fixed"))
     print("walk-forward=%s folds=%s min_test_bars=%s train_frac=%s" % (
         cfg.get("wf_mode", "single"), cfg.get("wf_folds"), cfg.get("wf_min_test_bars"), cfg.get("train_frac")))
+    print("universe_mode=%s universe_gate=%s(min_history_days=%s min_hourly_usdt_vol=%s thin<%s) applicability=%s max_hold_bars_by_interval=%s" % (
+        cfg.get("universe_mode", "dynamic"), "OFF" if cfg.get("universe_gate") is False else "ON",
+        cfg.get("min_history_days"), cfg.get("min_hourly_usdt_vol"), cfg.get("thin_liquidity_usdt"),
+        "OFF" if cfg.get("all_strategies") else "ON", cfg.get("max_hold_bars_by_interval")))
     try:
         run_live(cfg)
     except KeyboardInterrupt:

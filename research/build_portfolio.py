@@ -18,6 +18,7 @@ import pandas as pd
 from qr_data import CONFIG, atr, INTERVAL_MS
 from qr_strategies import STRATEGIES, s_donchian, s_bbands
 from qr_engine import walkforward, make_fund_lookup, run_backtest, _split_entry_params
+from qr_engine import lane_cfg, eligible_strategies
 from qr_portfolio import (trade_records, strategy_trades, daily_pnl,
                           correlation_matrix, select_portfolio, make_spec, export_portfolio,
                           factor_exposure_overlay, candidate_ok, numeric_gate_ok)
@@ -183,12 +184,16 @@ def live(cfg):
         if _qa["warn"]:
             _qa_warn += 1
         if _qa["skip"]:
-            _emit(f"  [DATA_DEGRADED] {_qa['msg']} → 跳過候選評估")
+            _tag = "UNIVERSE_GATE" if _qa.get("code") == "UNIVERSE_GATE" else "DATA_DEGRADED"
+            _emit(f"  [{_tag}] {_qa['msg']} → 跳過候選評估")
             _qa_skip += 1; continue
-        cfg_sym = dict(cfg, slippage=slip_table[symbol]) if symbol in slip_table else cfg
+        cfg_sym = lane_cfg(cfg, symbol, interval, slip_table)
         _slip_note = (f" | slip={slip_table[symbol]*1e4:.1f}bps(實測)" if symbol in slip_table else "")
         _hdr = False
-        for name, spec in STRATEGIES.items():
+        _elig, _na = eligible_strategies(cfg_sym, symbol, STRATEGIES)
+        if _na:
+            _emit(f"  [NOT_APPLICABLE] {symbol} {interval}: {', '.join(_na)}(資產類別不適用,同 run_live;--all-strategies 可關)")
+        for name, spec in _elig.items():
             try:
                 res = walkforward(df, name, spec, cfg_sym, fund_lookup)
             except Exception as e:
@@ -217,7 +222,8 @@ def live(cfg):
             series_map[cid] = ser
             candidates.append(dict(id=cid, family=spec["family"], score=o["tstat"],
                                    symbol=symbol, interval=interval, strategy=name,
-                                   params=res["params"], oos=o, side=side, exit=res.get("exit")))
+                                   params=res["params"], oos=o, side=side, exit=res.get("exit"),
+                                   max_hold_bars=int(cfg_sym["max_hold_bars"])))
             if not _hdr:
                 _emit(f"###### {symbol} {interval} — K線 {len(df)} 根{_slip_note} ######"); _hdr = True
             _emit(f"    候選 {cid}: 投報率{o['total']*100:+.1f}% OOS n={o['n']} "
@@ -243,7 +249,7 @@ def live(cfg):
     corr = factor_exposure_overlay(corr, series_map=series_map, cfg=cfg)
     chosen = select_portfolio(candidates, corr, max_corr=MAX_CORR, max_n=MAX_N)
     specs = [make_spec(c["symbol"], c["interval"], c["strategy"], c["family"], c["params"],
-                       c["oos"], side=c["side"], max_hold_bars=cfg["max_hold_bars"], exit=c.get("exit"))
+                       c["oos"], side=c["side"], max_hold_bars=int(c.get("max_hold_bars", cfg["max_hold_bars"])), exit=c.get("exit"))
              for c in chosen]
     path = export_portfolio(specs, os.path.join(cfg["out_dir"], "portfolio.json"),
                             meta=dict(max_corr=MAX_CORR, max_n=MAX_N, n_candidates=len(candidates)))
@@ -274,6 +280,8 @@ def main():
     ap.add_argument("--no-funding", action="store_true")
     ap.add_argument("--no-pause", action="store_true",
                     help="階段1抓完資料後不暫停,直接進入候選評估(無人值守/管線用)")
+    ap.add_argument("--no-universe-gate", action="store_true", help="關閉資料充足/流動性閘(顯式覆寫,印警告;同 research.py)")
+    ap.add_argument("--all-strategies", action="store_true", help="忽略 C3 資產類別適用性,全部策略都跑(顯式覆寫,印警告)")
     args = ap.parse_args()
     if args.selftest:
         sys.exit(0 if selftest() else 1)
@@ -289,6 +297,12 @@ def main():
     if args.no_funding:
         cfg["use_funding"] = False
     cfg["no_pause"] = args.no_pause
+    if args.no_universe_gate:
+        print("⚠ --no-universe-gate:資料充足/流動性閘已關(使用者裁決),候選可能含歷史不足或薄流動性標的")
+        cfg["universe_gate"] = False
+    if args.all_strategies:
+        print("⚠ --all-strategies:忽略 C3 資產類別適用性(使用者裁決),資金費家族會在 TradFi 永續上跑")
+        cfg["all_strategies"] = True
     print("build_portfolio — symbols=%s intervals=%s days=%s workers=%s exit=%s" %
           (cfg["symbols"], cfg["intervals"], cfg["lookback_days"],
            cfg.get("fetch_workers", 1), "TRAIL" if cfg.get("exit_trail") else "fixed"))

@@ -179,9 +179,11 @@ def _run_gen(extra_args):
 
 
 MENU = [
-    ("1", "回測 → Paper  加入 lane（research_lanes.json；strict 門檻、ev_lcb 排序、risk 0.0025）",
+    ("1", "回測 → Paper  加入 lane（research_lanes.json；strict 門檻 + placebo/CI 證據門檻、ev_lcb 排序、risk 0.0025；"
+          "表含 plc/liq/mh/exit/persist）",
      lambda: _run_gen([])),
-    ("2", "Paper → Live  畢業上實盤（stock_portfolio.json，risk 0.01；三門檻 n≥20/days≥14/lcb>0，全列）",
+    ("2", "Paper → Live  畢業上實盤（stock_portfolio.json，risk 0.01；三門檻 n≥20/days≥14/lcb>0，全列；"
+          "選定後印組合層檢查 advisory）",
      lambda: _run_gen(["--to", "live", "--risk-pct", str(grl.LIVE_RISK_PCT), "--show", "all"])),
     ("3", "Paper 移除 lane（寫檔前自動備份）",
      lambda: _run_gen(["--remove"])),
@@ -192,7 +194,8 @@ MENU = [
     ("7", "損益 Dashboard 網頁（常駐服務，log 更新自動刷新）", launch_dashboard),
     ("8", "Paper → Live  覆寫門檻晉升（--allow-fail；未過三門檻者亦可選，使用者裁決，會印 ⚠）",
      lambda: _run_gen(["--to", "live", "--risk-pct", str(grl.LIVE_RISK_PCT), "--show", "all", "--allow-fail"])),
-    ("9", "回測 → Paper  含硬排除列（--include-hard-rejected；VALID 但 n<20 / OOS 負者紅色列出、可選，會印 ⚠）",
+    ("9", "回測 → Paper  含硬排除列（--include-hard-rejected；VALID 但 n<20 / OOS 負者紅色列出、可選，會印 ⚠；"
+          "placebo/CI 證據門檻仍生效）",
      lambda: _run_gen(["--include-hard-rejected"])),
 ]
 

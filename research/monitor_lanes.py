@@ -48,7 +48,16 @@ def lane_cfg(sp):
     if sp.get("dead_zone_calendar"):
         cfg["dead_zone_calendar"] = str(sp["dead_zone_calendar"])
     return cfg
-N_UNIV = max(1, len(D.CONFIG.get("symbols", [])) * len(D.CONFIG.get("intervals", [])))
+N_UNIV_FLOOR = 600
+N_UNIV = max(1, len(D.CONFIG.get("symbols", [])) * len(D.CONFIG.get("intervals", [])), N_UNIV_FLOOR)
+
+
+def lane_n_univ(sp):
+    try:
+        v = int((sp.get("oos") or {}).get("n_univ") or 0)
+    except (TypeError, ValueError):
+        v = 0
+    return v if v >= 1 else N_UNIV
 PRIM = {"rsi2": "rsi_buy", "donchian": "dc_n", "funding_trend": "fund_thr", "roc_mom": "roc_thr",
         "ema_cross": "slow", "bbands": "bb_k", "supertrend": "st_mult", "squeeze": "sq_look",
         "wick_rsi": "rsi_max", "funding_fade": "fund_thr"}
@@ -210,7 +219,7 @@ def main():
         atr = D.atr(df, 14).values
         med_stop = float(np.nanmedian(sp["atr_mult"] * atr / df["close"].values))
         lev = (sp["risk_pct"] / med_stop) if med_stop > 0 else float("nan")
-        t = sp["oos"]["tstat"]; tuniv = math.sqrt(2 * math.log(grid_n(sp["strategy"]) * N_UNIV))
+        t = sp["oos"]["tstat"]; tuniv = math.sqrt(2 * math.log(grid_n(sp["strategy"]) * lane_n_univ(sp)))
         verdict = "PASS" if t > tuniv else "n.s."
         boot = _QS.bootstrap_ci(nets) if _QS is not None else None
         decomp = _QS.pnl_decomposition(nets, nets_g, C.trade_cost(cfgL)) if _QS is not None else None

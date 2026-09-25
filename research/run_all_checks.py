@@ -124,6 +124,18 @@ def main():
     steps.append(("Gate23 gen_research_lanes", rc == 0,
                   _sentinel(out, r"selftest:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
 
+    rc, out, err, dt = _run(["test_universe_gate.py"])
+    steps.append(("Gate24 universe_gate", rc == 0,
+                  _sentinel(out, r"universe_gate:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["test_placebo_gate.py"])
+    steps.append(("Gate25 placebo_gate", rc == 0,
+                  _sentinel(out, r"placebo_gate:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["test_promotion_portfolio_check.py"])
+    steps.append(("Gate26 promotion_portfolio_check", rc == 0,
+                  _sentinel(out, r"promotion_portfolio_check:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
     rc, out, err, dt = _run(["verify_integrity.py"])
     steps.append(("Anchor verify_integrity", rc == 0,
                   _sentinel(out, r"(PASS|FAIL)") or ("rc=%d" % rc), dt))

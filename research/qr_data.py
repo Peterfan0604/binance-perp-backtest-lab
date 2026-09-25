@@ -7,8 +7,8 @@ import numpy as np
 import pandas as pd
 
 CONFIG = dict(
-    symbols=["SKHYNIXUSDT","NVDAUSDT","AMDUSDT","INTCUSDT","TSMUSDT","MUUSDT","SNDKUSDT","ASMLUSDT","SMCIUSDT","STXXUSDT","ARMUSDT","DRAMUSDT","SOXLUSDT","MSFTUSDT","GOOGLUSDT","AMZNUSDT","ORCLUSDT","DELLUSDT","HPEUSDT","IBMUSDT","NBISUSDT","IRENUSDT","CRMUSDT","NOWUSDT","CRWDUSDT","ADBEUSDT","PAYPUSDT","HOODUSDT","COINUSDT","CRCLUSDT","MSTRUSDT","BMNRUSDT","JPMUSDT","BRKBUSDT","VUSDT","ASTSUSDT","RKLBUSDT","SPCXUSDT","ONDSUSDT","TSLAUSDT","RIVNUSDT","CSCOUSDT","NOKUSDT","SONYUSDT","ZMUSDT","NFLXUSDT","METAUSDT","AAPLUSDT","BABAUSDT","PLTRUSDT","FLNCUSDT","QQQUSDT","TQQQUSDT","SQQQUSDT","SPYUSDT","XAUUSDT","XAGUSDT","CLUSDT","BZUSDT"],
-    intervals=["15m","1h","1d"],
+    symbols=["XAUUSDT", "XPTUSDT", "CLUSDT", "BZUSDT"],
+    intervals=["15m", "1h"],
     lookback_days=720,
     taker_fee=0.0005,
     slippage=0.0002,
@@ -18,6 +18,11 @@ CONFIG = dict(
     mr_funding_veto_thr=0.0005,
     funding_fallback=0.0000,
     max_hold_bars=48,
+    max_hold_bars_by_interval={"15m": 192, "1h": 48},
+    universe_mode="static",
+    min_history_days=150,
+    min_hourly_usdt_vol=50_000,
+    thin_liquidity_usdt=1_000_000,
     exit_trail=True,
     trail_be=1.0,
     trail_k=3.0,
@@ -38,6 +43,8 @@ CONFIG = dict(
     cache_fresh_hours=36,
     out_dir="research_out",
 )
+
+STATIC_SYMBOLS = tuple(CONFIG["symbols"])
 
 BINANCE_FAPI = "https://fapi.binance.com"
 INTERVAL_MS = {
@@ -509,13 +516,25 @@ def cross_dn(a, b):
     return (a < b) & (a.shift(1) >= b.shift(1))
 
 
+def _apply_universe_mode(cfg, fetch=None, log=None):
+    log = log or (lambda s: print(s, flush=True))
+    mode = cfg.get("universe_mode", "dynamic")
+    if mode == "static":
+        return "static", False
+    if mode != "dynamic":
+        log(f"[qr_data] [WARN] universe_mode={mode!r} 不合法(static|dynamic)→ 視為 static,不覆寫 symbols")
+        return "static", False
+    if fetch is None:
+        fetch = lambda: fetch_tradfi_symbols(cache_dir=cfg.get("cache_dir", "data_cache"), max_age_h=24)
+    syms = fetch()
+    if syms:
+        cfg["symbols"] = list(syms)
+        log(f"[qr_data] TradFi 清單已更新(universe_mode=dynamic):{len(syms)} 個標的")
+        return "dynamic", True
+    return "dynamic", False
+
+
 try:
-    _live_syms = fetch_tradfi_symbols(
-        cache_dir=CONFIG.get("cache_dir", "data_cache"), max_age_h=24
-    )
-    if _live_syms:
-        CONFIG["symbols"] = _live_syms
-        print(f"[qr_data] TradFi 清單已更新：{len(_live_syms)} 個標的", flush=True)
-    del _live_syms
+    _apply_universe_mode(CONFIG)
 except Exception:
     pass

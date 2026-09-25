@@ -12,6 +12,7 @@ RESEARCH_MODULES = (
     "qr_core.py", "qr_data.py", "qr_strategies.py", "qr_engine.py", "qr_portfolio.py",
     "qr_stats.py", "qr_dataqa.py", "qr_registry.py", "monitor_lanes.py",
     "portfolio_backtest.py", "research.py",
+    "placebo_gate.py", "promotion_portfolio_check.py", "gen_research_lanes.py",
 )
 
 

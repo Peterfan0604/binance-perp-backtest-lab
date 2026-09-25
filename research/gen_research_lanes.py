@@ -96,6 +96,90 @@ _DEFAULT_HYPOTHESIS = dict(
     failure_regime="unknown / 待人工填寫",
 )
 
+HYPO_KEYS = ("hypothesis", "expected_regime", "failure_regime")
+HYPO_PREFIXES = ("[strategy] ", "[family] ", "[auto] ")
+
+
+def _retag(text, prefix):
+    s = str(text or "").strip()
+    for p in HYPO_PREFIXES:
+        if s.startswith(p):
+            s = s[len(p):].lstrip()
+            break
+    return prefix + s
+
+
+def hypothesis_source(text):
+    s = str(text or "")
+    for p in HYPO_PREFIXES:
+        if s.startswith(p):
+            return p[1:-2]
+    return None
+
+
+def load_strategy_meta(path=None):
+    import ast
+    path = path or os.path.join(HERE, "qr_strategies.py")
+    out = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+    except Exception:
+        return out
+    for node in tree.body:
+        if not (isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "STRATEGIES" for t in node.targets)
+                and isinstance(node.value, ast.Dict)):
+            continue
+        for k, v in zip(node.value.keys, node.value.values):
+            if not (isinstance(k, ast.Constant) and isinstance(k.value, str)):
+                continue
+            if isinstance(v, ast.Call) and getattr(v.func, "id", None) == "dict":
+                pairs = [(kw.arg, kw.value) for kw in v.keywords if kw.arg]
+            elif isinstance(v, ast.Dict):
+                pairs = [(kk.value, vv) for kk, vv in zip(v.keys, v.values)
+                         if isinstance(kk, ast.Constant) and isinstance(kk.value, str)]
+            else:
+                continue
+            meta = {name: val.value.strip() for name, val in pairs
+                    if name in HYPO_KEYS and isinstance(val, ast.Constant)
+                    and isinstance(val.value, str) and val.value.strip()}
+            if meta:
+                out[k.value] = meta
+    return out
+
+
+_STRATEGY_META_CACHE = None
+
+
+def strategy_meta_cached():
+    global _STRATEGY_META_CACHE
+    if _STRATEGY_META_CACHE is None:
+        _STRATEGY_META_CACHE = load_strategy_meta()
+    return _STRATEGY_META_CACHE
+
+
+def resolve_hypothesis(r, strategy_meta=None):
+    if strategy_meta is None:
+        strategy_meta = strategy_meta_cached()
+    strategy = r.get("strategy")
+    smeta = strategy_meta.get(strategy) if isinstance(strategy_meta, dict) else None
+    smeta = smeta if isinstance(smeta, dict) else {}
+    family = FAMILY_MAP.get(strategy, strategy)
+    tmpl = FAMILY_HYPOTHESIS.get(family, _DEFAULT_HYPOTHESIS)
+    values, sources = {}, {}
+    for k in HYPO_KEYS:
+        rv, sv = r.get(k), smeta.get(k)
+        if isinstance(rv, str) and rv.strip():
+            values[k], sources[k] = rv.strip(), "row"
+        elif isinstance(sv, str) and sv.strip():
+            values[k], sources[k] = sv.strip(), "strategy"
+        else:
+            values[k], sources[k] = tmpl[k], "family"
+    prefix = "[family] " if sources["hypothesis"] == "family" else "[strategy] "
+    values["hypothesis"] = _retag(values["hypothesis"], prefix)
+    return values, sources
+
 _TOP_LEVEL_PARAM_KEYS = {"atr_mult", "rr"}
 
 PRESETS = {
@@ -114,6 +198,13 @@ PRESETS = {
 }
 DEFAULT_PRESET = "strict"
 DEFAULT_SORT   = "ev_lcb"
+
+PRESET_GATES = {
+    "strict":   dict(require_placebo=True,  require_ci=True),
+    "moderate": dict(require_placebo=False, require_ci=False),
+    "loose":    dict(require_placebo=False, require_ci=False),
+}
+_NO_GATES = dict(require_placebo=False, require_ci=False)
 
 
 def _num(v, default=0.0):
@@ -169,7 +260,8 @@ def reject_breakdown(data):
 
 
 def filter_and_sort(data, *, min_oos_n, min_tstat, min_robust,
-                    ev_lcb_positive, min_wr, max_mdd, sort_by, include_hard_rejected=False):
+                    ev_lcb_positive, min_wr, max_mdd, sort_by, include_hard_rejected=False,
+                    require_placebo=False, require_ci=False):
     sort_fn = SORT_FIELDS.get(sort_by, SORT_FIELDS[DEFAULT_SORT])
     valid = []
     for r in data:
@@ -191,9 +283,196 @@ def filter_and_sort(data, *, min_oos_n, min_tstat, min_robust,
             continue
         if ev_lcb_positive and _num(oos.get("ev_lcb"), 0.0) <= 0:
             continue
+        if require_placebo and placebo_state(r) is False:
+            continue
+        if require_ci and not ci_excludes_zero(r):
+            continue
         valid.append(r)
     valid.sort(key=lambda r: sort_fn(r["oos"]), reverse=True)
     return valid
+
+
+def placebo_state(r):
+    v = r.get("placebo_pass") if isinstance(r, dict) else None
+    return v if isinstance(v, bool) else None
+
+
+def placebo_mark(r):
+    v = placebo_state(r)
+    return "✓" if v is True else "✗" if v is False else "-"
+
+
+def liquidity_tier(r):
+    v = r.get("liquidity_tier") if isinstance(r, dict) else None
+    return v if v in ("liquid", "thin") else None
+
+
+def ci_excludes_zero(r):
+    oos = r.get("oos") if isinstance(r, dict) and isinstance(r.get("oos"), dict) else {}
+    return oos.get("ci_excludes_zero") is True
+
+
+def max_hold_of(r, default=48):
+    v = r.get("max_hold_bars") if isinstance(r, dict) else None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v <= 0:
+        return default
+    return int(v)
+
+
+def exit_mode_of(r):
+    ex = r.get("exit") if isinstance(r, dict) and isinstance(r.get("exit"), dict) else {}
+    return str(ex.get("exit_mode") or "-")
+
+
+def persist_key(r):
+    return (r.get("symbol"), r.get("interval"), r.get("strategy"))
+
+
+def _params_norm(p):
+    try:
+        return json.dumps(p or {}, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return repr(p)
+
+
+def persist_params_key(r):
+    return persist_key(r) + (_params_norm(r.get("params")),)
+
+
+def load_prev_valid_set(path):
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            prev = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(prev, list):
+        return None
+    out = set()
+    for r in prev:
+        if not isinstance(r, dict) or r.get("validation_status") != "VALID":
+            continue
+        oos = r.get("oos")
+        if isinstance(oos, dict) and _num(oos.get("total"), 0.0) > 0:
+            out.add(persist_params_key(r))
+    return out
+
+
+def fill_persistence(rows, prev_set):
+    n = n_same = 0
+    loose = {k[:3] for k in prev_set} if prev_set is not None else None
+    for r in rows:
+        if prev_set is None:
+            r["persist_prev"] = r["persist_prev_same_params"] = None
+            continue
+        hit = persist_key(r) in loose
+        r["persist_prev"] = hit
+        r["persist_prev_same_params"] = bool(hit and persist_params_key(r) in prev_set)
+        n += int(hit)
+        n_same += int(r["persist_prev_same_params"])
+    return n, n_same
+
+
+def persist_mark(r):
+    v = r.get("persist_prev") if isinstance(r, dict) else None
+    if v is True:
+        return "✓✓" if r.get("persist_prev_same_params") is True else "✓"
+    return "✗" if v is False else "-"
+
+
+def load_research_runs(path):
+    if not path or not os.path.exists(path):
+        return None
+    out = []
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(ev, dict):
+                    out.append(ev)
+    except Exception:
+        return None
+    return out
+
+
+def results_md5_of(path):
+    try:
+        import hashlib
+        with open(path, "rb") as f:
+            return hashlib.md5(f.read()).hexdigest()
+    except Exception:
+        return None
+
+
+def find_run_by_md5(runs, md5):
+    if not md5:
+        return None
+    best = None
+    for ev in runs or []:
+        if isinstance(ev, dict) and ev.get("results_md5") == md5:
+            ts = ev.get("run_utc") if isinstance(ev.get("run_utc"), str) else ""
+            if best is None or ts > best[0]:
+                best = (ts, ev)
+    return best[1] if best else None
+
+
+def resolve_reference_universe(runs, ref_md5, row_symbols, row_intervals):
+    rec = find_run_by_md5(runs, ref_md5)
+    if rec is not None:
+        s, i = _universe_sets(rec.get("universe"))
+        if s is not None:
+            return s, (i if i is not None else set(row_intervals or ())), "md5"
+    return set(row_symbols or ()), set(row_intervals or ()), "rows"
+
+
+def _universe_sets(u):
+    if isinstance(u, dict):
+        syms, ivs = u.get("symbols"), u.get("intervals")
+        return (set(syms) if isinstance(syms, (list, tuple, set)) else None,
+                set(ivs) if isinstance(ivs, (list, tuple, set)) else None)
+    if isinstance(u, (list, tuple, set)):
+        return set(u), None
+    return None, None
+
+
+def runs_summary(runs, symbols, intervals):
+    symbols, intervals = set(symbols or ()), set(intervals or ())
+    n_same = n_total = 0
+    last_same = last_total = None
+    for ev in runs or []:
+        if not isinstance(ev, dict):
+            continue
+        n_total += 1
+        ts = ev.get("run_utc")
+        ts = ts if isinstance(ts, str) else None
+        if ts and (last_total is None or ts > last_total):
+            last_total = ts
+        s, i = _universe_sets(ev.get("universe"))
+        if s is not None and s == symbols and (i is None or i == intervals):
+            n_same += 1
+            if ts and (last_same is None or ts > last_same):
+                last_same = ts
+    return n_same, last_same, n_total, last_total
+
+
+def runs_footer_line(runs, symbols, intervals, path="", ref_md5=None):
+    tail = "每次重跑重挑 = 新一次抽籤（多重比較次數 +1；門檻不因重跑而放鬆）"
+    if runs is None:
+        where = f"：{path}" if path else ""
+        return f"  本 universe 重跑次數(research_runs.jsonl) -（檔不存在{where}）；{tail}"
+    ref_s, ref_i, how = resolve_reference_universe(runs, ref_md5, symbols, intervals)
+    n_same, last_same, n_total, _ = runs_summary(runs, ref_s, ref_i)
+    basis = ("universe 依本批 md5 對上的 run 紀錄" if how == "md5"
+             else "本批 md5 未見於紀錄、universe 以 results 列集合近似（引擎整檔剔除的標的/週期不在列內時會低估）")
+    return (f"  本 universe 重跑次數(research_runs.jsonl) {n_same}（檔內共 {n_total} 次）、"
+            f"上次 {last_same or '-'}；{basis}；{tail}")
 
 
 def fmt_params(p):
@@ -303,7 +582,7 @@ def make_lane_id(symbol, timeframe, strategy, suffix=""):
     return f"{strategy.upper()}_{symbol}_{tf_upper}{suf}"
 
 
-def result_to_lane(r, rank, risk_pct, suffix=""):
+def result_to_lane(r, rank, risk_pct, suffix="", strategy_meta=None):
     symbol   = r["symbol"]
     tf       = r["interval"]
     strategy = r["strategy"]
@@ -313,6 +592,8 @@ def result_to_lane(r, rank, risk_pct, suffix=""):
 
     strat_params, atr_mult, rr = split_params(raw_p)
     family = FAMILY_MAP.get(strategy, strategy)
+    hypo, _hypo_src = resolve_hypothesis(r, strategy_meta)
+    liq = liquidity_tier(r)
 
     total_pct = _num(oos.get("total"), 0.0) * 100
     sign = "+" if total_pct >= 0 else ""
@@ -320,7 +601,7 @@ def result_to_lane(r, rank, risk_pct, suffix=""):
     source = (
         f"results.json rank={rank} | oos_total={sign}{total_pct:.1f}% "
         f"n={oos.get('n')} tstat={_num(oos.get('tstat'), 0):.2f} robust={_num(r.get('robust'), 0):.3f} "
-        f"mtU={mt_mark(r)} "
+        f"mtU={mt_mark(r)} plc={placebo_mark(r)} liq={liq or '-'} persist={persist_mark(r)} "
         + (f"hard_reject_override={hard} " if hard else "")
         + f"| generated {datetime.now(timezone.utc).strftime('%Y-%m-%d')}"
     )
@@ -333,6 +614,11 @@ def result_to_lane(r, rank, risk_pct, suffix=""):
         "total":  round(_num(oos.get("total"), 0.0), 4),
         "maxdd":  round(_num(oos.get("maxdd"), 0.0), 4),
         "mt_pass_universe": r.get("mt_pass_universe"),
+        "ci_excludes_zero": oos.get("ci_excludes_zero"),
+        "placebo_pass":     placebo_state(r),
+        "liquidity_tier":   liq,
+        "persist_prev":     r.get("persist_prev"),
+        "persist_prev_same_params": r.get("persist_prev_same_params"),
     }
     if hard:
         oos_out["hard_reject_override"] = hard
@@ -350,11 +636,14 @@ def result_to_lane(r, rank, risk_pct, suffix=""):
         "exit_mode":     exit_.get("exit_mode", "fixed"),
         "be_trigger":    float(exit_.get("be_trigger", 0.0)),
         "trail_k":       float(exit_.get("trail_k", 0.0)),
-        "max_hold_bars": 48,
+        "max_hold_bars": max_hold_of(r),
         "risk_pct":      risk_pct,
         "regime_gate":   {},
         "oos":           oos_out,
         "source":        source,
+        "hypothesis":      hypo["hypothesis"],
+        "expected_regime": hypo["expected_regime"],
+        "failure_regime":  hypo["failure_regime"],
     }
 
 
@@ -362,9 +651,10 @@ def _mdd_color(v):
     return RED if v >= 25 else YELLOW if v >= 15 else None
 
 
-def print_table(candidates, existing_ids, show_n):
+def print_table(candidates, existing_ids, show_n, runs_footer=None):
     header = (f"  {'#':>3}  {'Lane ID':<38}  {'OOS%':>7}  {'n':>4}  "
-              f"{'tstat':>6}  {'robust':>6}  {'ev_lcb':>8}  {'MDD%':>6}  CI  mtU  {'pstab':>5}  note")
+              f"{'tstat':>6}  {'robust':>6}  {'ev_lcb':>8}  {'MDD%':>6}  CI  mtU  plc  {'liq':<6}  {'pstab':>5}  "
+              f"{'mh':>3}  {'exit':<8}  persist  note")
     print()
     print(BOLD(header))
     print("  " + "─" * (len(header) - 2))
@@ -383,6 +673,9 @@ def print_table(candidates, existing_ids, show_n):
         ci        = "✓" if oos.get("ci_excludes_zero") else "·"
         mtu       = mt_mark(r)
         ps        = param_stability(r)
+        plc       = placebo_mark(r)
+        liq       = liquidity_tier(r) or "-"
+        pst       = persist_mark(r)
 
         cols = {
             "rank":   f"{rank:>3}",
@@ -393,11 +686,17 @@ def print_table(candidates, existing_ids, show_n):
             "robust": f"{robust:>6.2f}",
             "ev_lcb": f"{ev_lcb:>+8.4f}",
             "mdd":    f"{mdd_pct:.1f}%".rjust(6),
-            "ci":     ci,
+            "ci":     f"{ci:>2}",
             "mtu":    f" {mtu} ",
+            "plc":    f" {plc} ",
+            "liq":    f"{liq:<6}",
             "pstab":  (f"{float(ps):>5.2f}" if isinstance(ps, (int, float)) else f"{'-':>5}"),
+            "mh":     f"{max_hold_of(r):>3}",
+            "exit":   f"{exit_mode_of(r)[:8]:<8}",
+            "pst":    f"{pst:^7}",
         }
-        order = ("rank", "id", "total", "n", "tstat", "robust", "ev_lcb", "mdd", "ci", "mtu", "pstab")
+        order = ("rank", "id", "total", "n", "tstat", "robust", "ev_lcb", "mdd", "ci", "mtu", "plc", "liq",
+                 "pstab", "mh", "exit", "pst")
 
         if already:
             line = "  " + "  ".join(cols[k] for k in order)
@@ -413,10 +712,14 @@ def print_table(candidates, existing_ids, show_n):
         ev_lcb_c = (GREEN if ev_lcb > 0 else GRAY)(cols["ev_lcb"])
         _mc      = _mdd_color(mdd_pct)
         mdd_c    = _mc(cols["mdd"]) if _mc else cols["mdd"]
-        ci_c     = GREEN(ci) if ci == "✓" else GRAY(ci)
+        ci_c     = (GREEN if ci == "✓" else GRAY)(cols["ci"])
         mtu_c    = (GREEN if mtu == "✓" else GRAY)(cols["mtu"])
+        plc_c    = (GREEN if plc == "✓" else RED if plc == "✗" else GRAY)(cols["plc"])
+        liq_c    = (YELLOW if liq == "thin" else GRAY if liq == "-" else str)(cols["liq"])
+        pst_c    = (GREEN if pst.startswith("✓") else GRAY)(cols["pst"])
         print(f"  {cols['rank']}  {cols['id']}  {cols['total']}  {n_c}  "
-              f"{tstat_c}  {robust_c}  {ev_lcb_c}  {mdd_c}  {ci_c}  {mtu_c}  {cols['pstab']}")
+              f"{tstat_c}  {robust_c}  {ev_lcb_c}  {mdd_c}  {ci_c}  {mtu_c}  {plc_c}  {liq_c}  {cols['pstab']}  "
+              f"{cols['mh']}  {cols['exit']}  {pst_c}")
 
     if len(candidates) > show_n:
         print(GRAY(f"\n  … 另有 {len(candidates) - show_n} 筆未顯示（用 --show all 展開）"))
@@ -425,6 +728,21 @@ def print_table(candidates, existing_ids, show_n):
     if n_unk:
         tail += f"，{n_unk} 筆無 mtU 資料（?）"
     print((GREEN if n_pass else YELLOW)(tail))
+    rows = [r for _, r in candidates]
+    p_pass = sum(1 for r in rows if placebo_state(r) is True)
+    p_fail = sum(1 for r in rows if placebo_state(r) is False)
+    p_none = len(rows) - p_pass - p_fail
+    if rows and p_none:
+        print(YELLOW(f"  ⚠ 未跑 placebo：{p_none}/{len(rows)} 筆 placebo_pass=None（require_placebo 對其不擋；"
+                     f"先 python placebo_gate.py --runs 20 再重跑 research.py 才有 plc 欄）"))
+    elif rows:
+        print(GRAY(f"  placebo：✓ {p_pass} / ✗ {p_fail}（strict 預設拒 ✗；--no-require-placebo 可覆寫）"))
+    thin = [make_lane_id(r["symbol"], r["interval"], r["strategy"]) for r in rows if liquidity_tier(r) == "thin"]
+    if thin:
+        shown = ", ".join(thin[:8]) + (f" …等 {len(thin)} 筆" if len(thin) > 8 else "")
+        print(YELLOW(f"  [WARN] 薄流動性（thin）{len(thin)} 筆：{shown} → 上 paper 前先跑 tca_slippage 量滑價（不擋）"))
+    if runs_footer:
+        print(GRAY(runs_footer))
     print()
 
 
@@ -938,6 +1256,75 @@ def gate_advice(spec):
         return None
 
 
+def qr_data_universe_mode(path=None):
+    import ast
+    path = path or os.path.join(HERE, "qr_data.py")
+    try:
+        with open(path, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+    except Exception:
+        return None
+    for node in tree.body:
+        if not (isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "CONFIG" for t in node.targets)):
+            continue
+        v = node.value
+        if isinstance(v, ast.Call) and getattr(v.func, "id", None) == "dict":
+            pairs = [(kw.arg, kw.value) for kw in v.keywords if kw.arg]
+        elif isinstance(v, ast.Dict):
+            pairs = [(k.value, vv) for k, vv in zip(v.keys, v.values) if isinstance(k, ast.Constant)]
+        else:
+            continue
+        for name, val in pairs:
+            if name == "universe_mode":
+                return val.value if isinstance(val, ast.Constant) and isinstance(val.value, str) else None
+        return None
+    return None
+
+
+def portfolio_check_advice(spec, champion_path, qr_data_path=None):
+    try:
+        mode = qr_data_universe_mode(qr_data_path)
+        if mode != "static":
+            shown = "讀不到或鍵缺(=dynamic 舊行為)" if mode is None else repr(mode)
+            return {"ok": False, "skipped": True,
+                    "error": f"qr_data universe_mode={shown}≠static：import 期可能連網（離線鐵律）→ 略過組合層檢查"}
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import importlib
+        mod = importlib.import_module("promotion_portfolio_check")
+        res = mod.check(spec, champion_path)
+        if not isinstance(res, dict):
+            return {"ok": False, "error": f"check() 回傳 {type(res).__name__}，非 dict"}
+        return res
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:160]}"}
+
+
+def _fmt_num(v):
+    return f"{v:.4g}" if isinstance(v, (int, float)) and not isinstance(v, bool) else "-"
+
+
+def print_portfolio_check(lane_id, res):
+    if not isinstance(res, dict) or not res.get("ok"):
+        err = res.get("error") if isinstance(res, dict) else None
+        if isinstance(res, dict) and res.get("skipped"):
+            print(GRAY(f"      [組合層檢查] 略過（{err}）→ advisory，不擋"))
+        else:
+            print(YELLOW(f"      [組合層檢查] 未執行（{err or 'promotion_portfolio_check 不可用'}）→ advisory，不擋"))
+        return
+    print(f"      [組合層檢查] {lane_id}: "
+          f"maxdd {_fmt_num(res.get('maxdd_before'))} → {_fmt_num(res.get('maxdd_after'))}  "
+          f"sharpe {_fmt_num(res.get('sharpe_before'))} → {_fmt_num(res.get('sharpe_after'))}  "
+          f"heat_after={_fmt_num(res.get('heat_after'))}  corr_max={_fmt_num(res.get('corr_max_with_existing'))}")
+    capped = res.get("lev_capped_lanes") or []
+    if capped:
+        print(GRAY(f"        lev_capped_lanes: {', '.join(map(str, capped))}"))
+    for w in (res.get("warnings") or []):
+        print(YELLOW(f"        ⚠ {w}"))
+    print(GRAY("        （組合層離線回測，advisory：不擋晉升；多條同時晉升時逐條各自 vs 現役 Champion，未累計）"))
+
+
 def refresh_meta(meta, portfolio):
     now = datetime.now(timezone.utc)
     new = dict(meta or {})
@@ -1102,14 +1489,16 @@ def _run_paper2live(args):
             verdict, missing = advice
             adv_str = (GREEN(f"gate={verdict}") if verdict == "READY"
                        else YELLOW(f"gate={verdict} 缺:{','.join(missing)}"))
-        auto_keys = [k for k in ("hypothesis", "expected_regime", "failure_regime")
-                     if str(lane.get(k, "")).startswith("[auto] ")]
+        hsrc = hypothesis_source(lane.get("hypothesis"))
         print(f"  {GREEN('✓')} {lane['id']:<42}  risk_pct={lane['risk_pct']}  {adv_str}")
-        if auto_keys:
-            print(GRAY(f"      假設 metadata 自動填（{'/'.join(auto_keys)}，依 family={lane.get('family')}；請日後人工補寫）"))
+        if hsrc:
+            print(GRAY(f"      假設 metadata 自動填（來源 [{hsrc}]，family={lane.get('family')}；請日後人工補寫真正的經濟理由）"))
         rw = risk_jump_warning(live_risk, _spec_risk_of(chosen, lane["id"]))
         if rw:
             print(YELLOW(f"      [警告] {rw}（不擋；--risk-pct 可調）"))
+        if (lane.get("oos") or {}).get("liquidity_tier") == "thin":
+            print(YELLOW("      [WARN] 薄流動性（thin）：上實盤前先以 tca_slippage 量實測滑價（不擋）"))
+        print_portfolio_check(lane["id"], portfolio_check_advice(lane, args.live_output))
     for lane in dup_lanes:
         print(f"  {GRAY('–')} {GRAY(lane['id'] + '  [已有，跳過]')}")
 
@@ -1275,6 +1664,10 @@ def build_parser():
     p.add_argument("--include-hard-rejected", action="store_true",
                    help="覆寫硬排除：VALID 但帶 INSUFFICIENT_OOS_TRADES/NEGATIVE_OOS_TOTAL 的列紅色列出、可選"
                         "（使用者裁決，選到時印 ⚠ 並記進 spec）；INVALID/FULL_SAMPLE_FIT/無 oos 仍一律排除")
+    p.add_argument("--no-require-placebo", dest="no_require_placebo", action="store_true",
+                   help="strict 不要求 placebo_pass（預設 strict 拒 placebo_pass=False 的列；None=未跑不擋；覆寫印警告）")
+    p.add_argument("--no-require-ci", dest="no_require_ci", action="store_true",
+                   help="strict 不要求 oos.ci_excludes_zero=True（肥尾下 t 值高估顯著性、以 bootstrap CI 為準；覆寫印警告）")
     p.add_argument("--sort-by", "--sort", dest="sort_by", choices=list(SORT_FIELDS), default=DEFAULT_SORT,
                    help=f"排序欄位（預設 {DEFAULT_SORT}）")
     p.add_argument("--show",    default="30", metavar="N|all",
@@ -1313,12 +1706,15 @@ def build_parser():
 
 def resolve_filters(args):
     base = dict(PRESETS[args.preset])
+    base.update(PRESET_GATES.get(args.preset, _NO_GATES))
     if args.min_oos_n      is not None: base["min_oos_n"]       = args.min_oos_n
     if args.min_tstat      is not None: base["min_tstat"]       = args.min_tstat
     if args.min_robust     is not None: base["min_robust"]      = args.min_robust
     if args.min_wr         is not None: base["min_wr"]          = args.min_wr
     if args.max_mdd        is not None: base["max_mdd"]         = args.max_mdd
     if args.ev_lcb_positive:            base["ev_lcb_positive"] = True
+    if getattr(args, "no_require_placebo", False): base["require_placebo"] = False
+    if getattr(args, "no_require_ci", False):      base["require_ci"]      = False
     return base
 
 
@@ -1352,6 +1748,18 @@ def main():
     sidecar_path = os.path.join(os.path.dirname(os.path.abspath(args.source)), "results.csv")
     sidecar = load_mt_sidecar(sidecar_path)
     _mt_filled, mt_mismatch = fill_mt_universe(filtered, sidecar)
+    src_dir   = os.path.dirname(os.path.abspath(args.source))
+    prev_path = os.path.join(src_dir, "results_prev.json")
+    prev_set  = load_prev_valid_set(prev_path)
+    n_persist, n_persist_pp = fill_persistence(filtered, prev_set)
+    runs_path = os.path.join(src_dir, "research_runs.jsonl")
+    runs      = load_research_runs(runs_path)
+    universe_syms = {r.get("symbol") for r in data if isinstance(r, dict)}
+    universe_ivs  = {r.get("interval") for r in data if isinstance(r, dict)}
+    ref_md5       = results_md5_of(args.source) if runs else None
+    runs_footer   = runs_footer_line(runs, universe_syms, universe_ivs, runs_path, ref_md5=ref_md5)
+    n_plc_fail = sum(1 for r in data if hard_reject_reason(r) is None and placebo_state(r) is False)
+    n_ci_fail  = sum(1 for r in data if hard_reject_reason(r) is None and not ci_excludes_zero(r))
 
     show_n = len(filtered) if args.show.lower() == "all" else int(args.show)
 
@@ -1379,17 +1787,34 @@ def main():
     if mt_mismatch:
         print(YELLOW(f"  [WARN] results.csv 與 results.json 疑似不同批：{mt_mismatch} 筆 params/oos_n 不符 → "
                      f"這些列 mtU 顯示 ?（不填 sidecar 值；{sidecar_path}）"))
+    print(GRAY(f"  [證據門檻] require_placebo={filters['require_placebo']}（placebo_pass=False 共 {n_plc_fail} 筆"
+               f"{'，已剔除' if filters['require_placebo'] else ''}）  "
+               f"require_ci={filters['require_ci']}（ci_excludes_zero≠True 共 {n_ci_fail} 筆"
+               f"{'，已剔除' if filters['require_ci'] else ''}）"))
+    if args.no_require_placebo:
+        print(YELLOW("  [警告] --no-require-placebo：placebo_pass=False 的列亦列出、可選（使用者裁決；"
+                     "placebo 是同 universe 的雜訊對照，✗ = 與抽籤運氣無法區分）"))
+    if args.no_require_ci:
+        print(YELLOW("  [警告] --no-require-ci：oos.ci_excludes_zero≠True 的列亦列出、可選（使用者裁決；"
+                     "肥尾下 t 值高估顯著性，bootstrap CI 才是準的）"))
+    if prev_set is None:
+        print(GRAY(f"  [persist] 無 results_prev.json（{prev_path}）→ persist 欄顯示 -"))
+    else:
+        print(GRAY(f"  [persist] results_prev.json VALID 且 oos_total>0 共 {len(prev_set)} 組；"
+                   f"本次候選 {n_persist}/{len(filtered)} 筆也在其中（✓；其中 {n_persist_pp} 筆 params 亦相同 ✓✓；"
+                   f"鍵 = (symbol, interval, strategy)，格點移動不算 ✗）"))
     if existing_lanes:
         print(GRAY(f"[現有] {args.output} 已有 {len(existing_lanes)} 條 lane"))
     filter_line = (
         f"  min_oos_n={filters['min_oos_n']}  min_tstat={filters['min_tstat']}"
         f"  min_robust={filters['min_robust']}  ev_lcb_positive={filters['ev_lcb_positive']}"
         f"  include_hard_rejected={include_hr}"
+        f"  require_placebo={filters['require_placebo']}  require_ci={filters['require_ci']}"
     )
     print(GRAY(filter_line))
 
     candidates = [(i + 1, r) for i, r in enumerate(filtered)]
-    print_table(candidates, existing_ids, show_n)
+    print_table(candidates, existing_ids, show_n, runs_footer=runs_footer)
 
     if not candidates:
         print(YELLOW("[提示] 沒有符合條件的候選（strict = README 過關定義；--preset moderate 可放寬觀察，但低於門檻）"))
@@ -1448,9 +1873,15 @@ def main():
         oos = lane["oos"]
         total_pct = oos["total"] * 100
         mtu = "✓" if oos.get("mt_pass_universe") is True else "✗" if oos.get("mt_pass_universe") is False else "?"
+        plc = "✓" if oos.get("placebo_pass") is True else "✗" if oos.get("placebo_pass") is False else "-"
+        liq = oos.get("liquidity_tier") or "-"
         print(f"  {GREEN('✓')} {lane['id']:<40} "
               f"OOS {'+' if total_pct >= 0 else ''}{total_pct:.1f}%  "
-              f"tstat={oos['tstat']:.2f}  robust={oos['robust']:.2f}  mtU={mtu}")
+              f"tstat={oos['tstat']:.2f}  robust={oos['robust']:.2f}  mtU={mtu}  plc={plc}  liq={liq}  "
+              f"mh={lane['max_hold_bars']}  persist={persist_mark(oos)}  "
+              f"hypo=[{hypothesis_source(lane.get('hypothesis')) or 'row'}]")
+        if liq == "thin":
+            print(YELLOW("      [WARN] 薄流動性（thin）：上 paper 前先跑 tca_slippage 量滑價（不擋）"))
     overridden = [l for l in new_lanes if l["oos"].get("hard_reject_override")]
     if overridden:
         print(YELLOW("⚠ 覆寫硬排除（使用者裁決）: "
@@ -1487,7 +1918,8 @@ def main():
         "preset":    args.preset,
         "sort_by":   args.sort_by,
         "risk_pct":  risk_pct,
-        **{k: filters[k] for k in ("min_oos_n", "min_tstat", "min_robust", "ev_lcb_positive")},
+        **{k: filters[k] for k in ("min_oos_n", "min_tstat", "min_robust", "ev_lcb_positive",
+                                   "require_placebo", "require_ci")},
         "include_hard_rejected": include_hr,
     }
     merged, added = write_output(
