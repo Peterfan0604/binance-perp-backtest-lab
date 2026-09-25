@@ -975,13 +975,7 @@ def _load_config_and_lanes(specs, mode=None):
         for _w in _ex_warns:
             print(f"  [extra_lanes] {_w}")
             guard_warns = list(guard_warns) + [f"extra_lanes: {_w}"]
-        _existing_ids = {s.get("id") for s in specs}
-        _added = []
-        for _s in _ex_specs:
-            if _s.get("id") in _existing_ids:
-                continue
-            specs = list(specs) + [_s]
-            _added.append(_s.get("id"))
+        specs, _added, guard_warns = _merge_lanes(specs, _ex_specs, "extra_lanes", guard_warns)
         if _added:
             print(f"  [extra_lanes] loaded {len(_added)} extra lane(s): {', '.join(_added)}")
 
@@ -993,13 +987,7 @@ def _load_config_and_lanes(specs, mode=None):
         for _w in _res_warns:
             print(f"  [research_lanes] {_w}")
             guard_warns = list(guard_warns) + [f"research_lanes: {_w}"]
-        _existing_ids = {s.get("id") for s in specs}
-        _added = []
-        for _s in _res_specs:
-            if _s.get("id") in _existing_ids:
-                continue
-            specs = list(specs) + [_s]
-            _added.append(_s.get("id"))
+        specs, _added, guard_warns = _merge_lanes(specs, _res_specs, "research_lanes", guard_warns)
         if _added:
             print(f"  [research_lanes] loaded {len(_added)} research lane(s): {', '.join(_added)}")
 
@@ -1010,17 +998,18 @@ def _load_config_and_lanes(specs, mode=None):
         for _w in _wknd_warns:
             print(f"  [weekend_lanes] {_w}")
             guard_warns = list(guard_warns) + [f"weekend_lanes: {_w}"]
-        _existing_ids = {s.get("id") for s in specs}
-        _added = []
-        for _s in _wknd_specs:
-            if _s.get("id") in _existing_ids:
-                continue
-            specs = list(specs) + [_s]
-            weekend_lane_ids.add(_s.get("id"))
-            _added.append(_s.get("id"))
+        specs, _added, guard_warns = _merge_lanes(specs, _wknd_specs, "weekend_lanes", guard_warns)
+        weekend_lane_ids.update(_added)
         if _added:
             print(f"  [weekend_lanes] loaded {len(_added)} weekend-only lane(s): {', '.join(_added)}")
     return specs, guards, guard_warns, weekend_lane_ids
+
+
+def _merge_lanes(specs, new_specs, tag, guard_warns):
+    merged, added, warns = pt_guards.merge_additive_specs(specs, new_specs, tag)
+    for _w in warns:
+        print(f"  {_w}")
+    return merged, added, (list(guard_warns) + list(warns))
 
 
 EQUITY_FRESH_S = 180.0
@@ -1229,12 +1218,56 @@ def _make_klines_for(wsk, emit):
     return klines_for
 
 
+def _case_variant_of(lanes, base):
+    if not isinstance(base, str):
+        return None
+    for lid in lanes:
+        if isinstance(lid, str) and lid.lower() == base.lower():
+            return lid
+    return None
+
+
+def _adopt_case_variant(ctx, key, base, champ):
+    st, emit, webhook = ctx.st, ctx.emit, ctx.webhook
+    if key.endswith("_lastbar"):
+        v = st["pos"].pop(key)
+        ck = f"{champ}_lastbar"
+        if ck not in st["pos"]:
+            st["pos"][ck] = v
+            print(f"  [cleanup] rekeyed marker {key} -> {ck} (case variant)")
+        else:
+            print(f"  [cleanup] dropped stale marker {key} (case variant of {champ})")
+        return
+    v = st["pos"].get(key)
+    if not isinstance(v, dict):
+        st["pos"].pop(key, None)
+        print(f"  [cleanup] dropped stale marker {key} (case variant of {champ})")
+        return
+    ev = {"type": "cleanup_case_variant", "from": key, "to": champ,
+          "symbol": v.get("symbol"), "ps": v.get("ps"), "qty": v.get("qty")}
+    if not isinstance(st["pos"].get(champ), dict):
+        st["pos"][champ] = st["pos"].pop(key)
+        emit(dict(ev, action="adopted"))
+        print(f"  [cleanup] rekeyed position {key} -> {champ} (case variant; exchange untouched)")
+        discord_push(webhook, f"🔤 lane 大小寫變體 {key} 的持倉已改鍵到現役 {champ}"
+                              f"(同 symbol 同策略,由 {champ} 接手管理;未動交易所)")
+    else:
+        emit(dict(ev, action="kept"))
+        print(f"  [cleanup] KEPT position {key}: case variant of {champ} which also holds -> manual action needed")
+        discord_push(webhook, f"⚠️ lane 大小寫變體 {key} 與現役 {champ} 都有持倉(交易所端是同一顆合併部位)"
+                              f"→ 不自動平倉、保留於 state;請人工處理:平掉變體那份或改鍵合併")
+
+
 def _cleanup_stale_state(ctx):
     st, lanes, mode, bx = ctx.st, ctx.lanes, ctx.mode, ctx.bx
     filt, emit, webhook, guards = ctx.filt, ctx.emit, ctx.webhook, ctx.guards
     for key in list(st.get("pos", {}).keys()):
         base = key[:-8] if key.endswith("_lastbar") else key
         if base in lanes:
+            continue
+        champ = _case_variant_of(lanes, base)
+        if champ is not None:
+            _adopt_case_variant(ctx, key, base, champ)
             continue
         v = st["pos"].pop(key)
         if not isinstance(v, dict):
@@ -1340,6 +1373,13 @@ def _bootstrap(specs, mode, webhook, key, secret, portfolio_path, acct_tag="", r
             print("  [guards] real 模式拒絕啟動(fail-closed)。請修正 guards.json 後重啟。")
             sys.exit(1)
 
+    try:
+        _ets = float(guards.get("err_throttle_s") or 0)
+    except (TypeError, ValueError):
+        _ets = 0.0
+    err_throttle = pt_guards.ErrThrottle(_ets) if _ets > 0 else None
+    slip_map = _load_paper_slip_table(guards, mode, emit)
+
     _init_equity_baseline(bx, st, mode, emit, webhook)
     _startup_clock_check(bx, guards, mode, emit, webhook)
     _rec = _startup_reconcile(bx, st, specs, guards, mode, emit, webhook)
@@ -1362,6 +1402,8 @@ def _bootstrap(specs, mode, webhook, key, secret, portfolio_path, acct_tag="", r
         dk = pt_guards.day_key()
         if st.get("day_key") != dk:
             st["day_key"], st["day_start_equity"] = dk, st.get("equity", st.get("start_equity"))
+            if guards.get("kill_switch_transfer_aware"):
+                _stamp_acct_base_ts(st, bx, emit, dk, "boot")
 
     ustream = _start_userstream(bx, guards, mode, emit, webhook)
     hedge = _detect_hedge_mode(bx, mode, emit)
@@ -1395,9 +1437,34 @@ def _bootstrap(specs, mode, webhook, key, secret, portfolio_path, acct_tag="", r
         reserved_symbols=reserved_symbols, reserved_sides=reserved_sides,
         bot_ks_pushed_day=None, bot_ks_tripped=False, bot_day_pnl=None, bot_day_limit=None,
         cmd_path=os.path.join(LOG_DIR, "bot_cmd.json"), entries_paused=False,
-        acct_tag=acct_tag, risk_scale=float(risk_scale or 1.0))
+        acct_tag=acct_tag, risk_scale=float(risk_scale or 1.0),
+        err_throttle=err_throttle,
+        slip_map=slip_map,
+        ks_base_adj_key=None,
+        ks_trip_checked=False)
     _cleanup_stale_state(ctx)
     return ctx
+
+
+def _paper_slip_table_path():
+    return os.path.join(RESEARCH_DIR, "research_out", "tca_cost_table.json")
+
+
+def _load_paper_slip_table(guards, mode, emit):
+    if not (mode == "paper" and guards.get("paper_tca_slippage")):
+        return {}
+    path = _paper_slip_table_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            obj = json.load(f)
+        slip_map = pt_guards.parse_slip_table(obj, SLIP)
+    except Exception as e:
+        emit({"type": "paper_slip_table_err", "path": path, "err": f"{type(e).__name__}: {str(e)[:120]}"})
+        print(f"  [paper_tca] ⚠ 滑價表讀取失敗({type(e).__name__})→ 全部退回 SLIP={SLIP:g}:{path}")
+        return {}
+    emit({"type": "paper_slip_table_loaded", "n": len(slip_map), "path": path})
+    print(f"  [paper_tca] per-symbol 滑價表生效:{len(slip_map)} symbols(未列 symbol 用 SLIP={SLIP:g};只向保守方向覆蓋)")
+    return slip_map
 
 
 def _drain_bot_commands(ctx):
@@ -1430,11 +1497,26 @@ def _drain_bot_commands(ctx):
         discord_push(ctx.webhook, msg)
 
 
+def _notify_userstream_degraded(ctx):
+    degraded = bool(getattr(ctx.ustream, "keepalive_degraded", False))
+    pushed = bool(getattr(ctx, "us_degraded_pushed", False))
+    if degraded and not pushed:
+        ctx.us_degraded_pushed = True
+        n = getattr(ctx.ustream, "keepalive_fail_n", None)
+        ctx.emit({"type": "userstream_degraded", "retries": n})
+        discord_push(ctx.webhook, f"📡 userstream keepalive 連續失敗 {n} 次,平倉提示退回輪詢(出場/對帳照常);"
+                                  f"若持續請檢查 API key/IP 白名單")
+    elif not degraded and pushed:
+        ctx.us_degraded_pushed = False
+        ctx.emit({"type": "userstream_recovered"})
+
+
 def _drain_userstream(ctx):
     close_hints = set()
     if ctx.ustream is None:
         return close_hints
     ctx.ustream.maybe_keepalive()
+    _notify_userstream_degraded(ctx)
     for ev in ctx.ustream.drain():
         ctx.emit({"type": "userstream_event", **{k: v for k, v in ev.items() if k != "kind"}, "kind": ev.get("kind")})
         hint = pt_userstream.lane_close_hint(
@@ -1451,7 +1533,30 @@ def _refresh_equity(ctx):
     try:
         _stamp_equity(ctx.st, ctx.bx.account_equity(), "api")
     except Exception as e:
-        ctx.emit({"type": "equity_refresh_err", "err": str(e)[:120]})
+        _emit_throttled(ctx, {"type": "equity_refresh_err", "err": str(e)[:120]})
+
+
+_AUTH_FAIL_PUSH_KEY = ("discord_auth_fail", None, "")
+
+
+def _emit_throttled(ctx, ev):
+    th = getattr(ctx, "err_throttle", None)
+    if th is None:
+        ctx.emit(ev)
+        return True
+    err = str(ev.get("err", "") or "")
+    key = (ev.get("type"), ev.get("lane"), pt_guards.err_signature(err))
+    now = time.time()
+    emit_now, suppressed = th.check(key, now)
+    if not emit_now:
+        return False
+    if suppressed > 0:
+        ev = dict(ev, suppressed=suppressed)
+    ctx.emit(ev)
+    if pt_guards.is_auth_err(err) and th.check(_AUTH_FAIL_PUSH_KEY, now)[0]:
+        _atag = f"[{getattr(ctx, 'acct_tag', '') or ''}]" if getattr(ctx, "acct_tag", "") else ""
+        discord_push(ctx.webhook, f"{_atag}🔑 API 認證失敗(-2015)持續中,bot 對帳戶失明:{err[:80]}")
+    return True
 
 
 def _refresh_equity_paper(ctx, diag):
@@ -1479,16 +1584,64 @@ def _check_kill_switch(ctx):
     if not (ctx.mode == "real" and guards.get("pretrade_risk")):
         return
     dk = pt_guards.day_key()
+    xfer_on = bool(guards.get("kill_switch_transfer_aware"))
     if st.get("day_key") != dk:
         st["day_key"], st["day_start_equity"] = dk, st.get("equity", st.get("start_equity"))
-    tripped, ctx.day_pnl = pt_guards.kill_switch_state(st.get("day_start_equity"), st.get("equity"), guards)
+        if xfer_on:
+            _stamp_acct_base_ts(st, bx, emit, dk, "rollover")
+    elif xfer_on and not st.get("day_start_equity_ts") and st.get("equity_ts"):
+        st["day_start_equity"] = st.get("equity", st.get("start_equity"))
+        _stamp_acct_base_ts(st, bx, emit, dk, "rebase_on_enable")
+        print(f"  [kill_switch] transfer_aware 首次生效:今日基準重設為當下權益 {st.get('day_start_equity')}(錨到現在)")
+        discord_push(webhook, f"ℹ️ kill-switch 轉帳感知首次生效:今日基準重設為當下權益 {float(st.get('day_start_equity') or 0):.2f}"
+                              "(舊基準無轉帳錨點無法安全沿用;明日日切起完整)")
+    def _eval():
+        if xfer_on:
+            b, n = pt_guards.account_ks_base(st.get("day_start_equity"), st.get("day_transfer_net"))
+        else:
+            b, n = st.get("day_start_equity"), 0.0
+        t, p = pt_guards.kill_switch_state(b, st.get("equity"), guards)
+        return b, n, t, p
+    base, net, tripped, pnl = _eval()
+    tripped_pre = tripped
+    adj = False
+    if xfer_on:
+        _ck0 = st.get("day_transfer_ck_ts")
+        if _refresh_acct_day_transfers(ctx, dk, BOT_KS_TRANSFER_PERIODIC_S):
+            adj = True
+            base, net, tripped, pnl = _eval()
+        if tripped:
+            _queried_now = st.get("day_transfer_ck_ts") != _ck0
+            win = 0 if not (getattr(ctx, "ks_trip_checked", False) or _queried_now) else BOT_KS_TRANSFER_URGENT_S
+            ctx.ks_trip_checked = True
+            if _refresh_acct_day_transfers(ctx, dk, win):
+                adj = True
+                base, net, tripped, pnl = _eval()
+        if not tripped:
+            ctx.ks_trip_checked = False
+    ctx.day_pnl = pnl
     ctx.ks_tripped = bool(tripped)
+    if net and getattr(ctx, "ks_base_adj_key", None) != (dk, net):
+        ctx.ks_base_adj_key = (dk, net)
+        emit({"type": "kill_switch_base_adj", "day": dk, "transfer_net": round(net, 4),
+              "base": round(base, 4), "day_start_equity": st.get("day_start_equity")})
+    if tripped_pre and not tripped and adj and ctx.ks_pushed_day == dk:
+        ctx.ks_pushed_day = None
+        emit({"type": "kill_switch_release", "day": dk, "day_pnl_pct": round(pnl, 3),
+              "base": (round(base, 4) if isinstance(base, (int, float)) else base),
+              "transfer_net": round(net, 4), "reason": "transfer_adj"})
+        discord_push(webhook, f"🟢 kill-switch 解除(轉帳重算基準):今日 {pnl:+.2f}% > "
+                              f"-{guards['daily_loss_limit_pct']}% → 恢復開新倉(基準含當日轉帳 {net:+.2f})")
     if not (tripped and ctx.ks_pushed_day != dk):
         return
     ctx.ks_pushed_day = dk
-    emit({"type": "kill_switch", "day": dk, "day_pnl_pct": round(ctx.day_pnl, 3)})
+    ev = {"type": "kill_switch", "day": dk, "day_pnl_pct": round(ctx.day_pnl, 3)}
+    if net:
+        ev["base"], ev["transfer_net"] = round(base, 4), round(net, 4)
+    emit(ev)
     discord_push(webhook, f"🔴 kill-switch:今日虧損 {ctx.day_pnl:+.2f}% ≤ -{guards['daily_loss_limit_pct']}% → 停開新倉"
-                          + ("+清倉" if guards.get("kill_switch_flatten") else "(既有倉照常管理)"))
+                          + ("+清倉" if guards.get("kill_switch_flatten") else "(既有倉照常管理)")
+                          + (f"(基準含當日轉帳 {net:+.2f})" if net else ""))
     if not guards.get("kill_switch_flatten"):
         return
     for _sid, _v in list(st["pos"].items()):
@@ -1591,6 +1744,50 @@ def _refresh_bot_day_transfers(ctx, bd, dk, urgent):
     return False
 
 
+def _stamp_acct_base_ts(st, bx, emit, dk, reason):
+    st.pop("day_transfer_net", None)
+    st.pop("day_transfer_ck_ts", None)
+    ts = _iso_to_srv_ms(bx, st.get("equity_ts"))
+    if ts:
+        st["day_start_equity_ts"] = ts
+    else:
+        st.pop("day_start_equity_ts", None)
+    emit({"type": "kill_switch_day_anchor", "day": dk, "reason": reason,
+          "day_start_equity": st.get("day_start_equity"), "anchor_ms": ts})
+
+
+def _refresh_acct_day_transfers(ctx, dk, win_s):
+    st = ctx.st
+    now = time.time()
+    if win_s > 0:
+        try:
+            last = float(st.get("day_transfer_ck_ts"))
+            if 0 <= now - last < win_s:
+                return False
+        except (TypeError, ValueError):
+            pass
+    st["day_transfer_ck_ts"] = now
+    start_ms = st.get("day_start_equity_ts") or pt_guards.day_start_ms(dk)
+    if not start_ms:
+        return False
+    try:
+        rows = ctx.bx.transfers_since(start_ms)
+    except Exception as e:
+        ctx.emit({"type": "kill_switch_income_err", "err": str(e)[:120]})
+        return False
+    if len(rows) >= 1000:
+        ctx.emit({"type": "kill_switch_transfer_trunc", "day": dk, "rows": len(rows)})
+    net, skipped = pt_guards.net_usdt_transfers(rows)
+    if skipped:
+        ctx.emit({"type": "kill_switch_transfer_nonusdt", "day": dk, "assets": sorted(set(skipped))})
+    try:
+        old = float(st.get("day_transfer_net") or 0.0)
+    except (TypeError, ValueError):
+        old = 0.0
+    st["day_transfer_net"] = net
+    return net != old
+
+
 _TICK_SEQ = 0
 _MARKS_CACHE = {"seq": None, "data": None}
 
@@ -1625,7 +1822,7 @@ def _check_bot_kill_switch(ctx):
     try:
         marks = _cached_mark_prices(bx)
     except Exception as e:
-        emit({"type": "bot_ks_marks_err", "err": str(e)[:120]})
+        _emit_throttled(ctx, {"type": "bot_ks_marks_err", "err": str(e)[:120]})
         return
     unreal, missing = pt_guards.bot_unrealized(st.get("pos", {}), marks)
     if missing:
@@ -1963,7 +2160,8 @@ def _settle_close(ctx, sid, sym, pos, pos_ps, exit_px, reason):
         except Exception as e:
             emit({"type": "paper_funding_err", "lane": sid, "symbol": sym, "err": str(e)[:120]})
     fund_usdt = fund_ret * pos["notional"]
-    pnl = (gross - 2 * TAKER - 2 * SLIP + fund_ret) * pos["notional"]
+    slip = (getattr(ctx, "slip_map", None) or {}).get(sym, SLIP) if mode == "paper" else SLIP
+    pnl = (gross - 2 * TAKER - 2 * slip + fund_ret) * pos["notional"]
     pnl_actual = False
     ctx._last_window, ctx._last_settle = None, (None, {})
     if mode == "real" and bx:
@@ -1992,7 +2190,8 @@ def _settle_close(ctx, sid, sym, pos, pos_ps, exit_px, reason):
                   masked=guards.get("mask_equity_push", False),
                   notional=pos.get("notional", 0.0),
                   tid=(pos.get("_tid") if queued else None), booked=(not queued),
-                  acct=getattr(ctx, "acct_tag", ""))
+                  acct=getattr(ctx, "acct_tag", ""),
+                  slip_used=(slip if (mode == "paper" and guards.get("paper_tca_slippage")) else None))
 
 
 def _book_close(ctx, sid, pnl, fund_usdt, day_key=None):
@@ -2318,6 +2517,8 @@ def _write_heartbeat(ctx, diag):
               "day_start_equity": st.get("day_start_equity"),
               "day_pnl_pct": (round(ctx.day_pnl, 3) if ctx.day_pnl is not None else None),
               "kill_switch_tripped": bool(getattr(ctx, "ks_tripped", False)),
+              **({"day_transfer_net": st.get("day_transfer_net")}
+                 if ctx.guards.get("kill_switch_transfer_aware") else {}),
               "bot_day_pnl_usdt": (round(ctx.bot_day_pnl, 4) if ctx.bot_day_pnl is not None else None),
               "bot_day_limit_usdt": getattr(ctx, "bot_day_limit", None),
               "bot_kill_switch_tripped": bool(getattr(ctx, "bot_ks_tripped", False)),
@@ -2377,8 +2578,8 @@ def _tick(ctx):
             _run_lane(ctx, sid, spec, diag, close_hints)
         except Exception as e:
             diag[sid] = {"error": f"{type(e).__name__}: {e}"}
-            ctx.emit({"type": "error", "lane": sid, "err": f"{type(e).__name__}: {e}"})
-            print(f"[{sid}] err {type(e).__name__}: {e}")
+            if _emit_throttled(ctx, {"type": "error", "lane": sid, "err": f"{type(e).__name__}: {e}"}):
+                print(f"[{sid}] err {type(e).__name__}: {e}")
     _refresh_equity_paper(ctx, diag)
     _write_heartbeat(ctx, diag)
     save_state(ctx.state_path, ctx.st)
@@ -2456,7 +2657,7 @@ def _read_bot_command(cmd_path):
 
 
 def _close_notify(emit, webhook, st, sid, sym, pos, reason, pnl, fund=0.0, actual=False, pending=False, masked=False, notional=0.0,
-                  tid=None, booked=True, acct=""):
+                  tid=None, booked=True, acct="", slip_used=None):
     roi = (st["equity"] / st["start_equity"] - 1.0) * 100 if st.get("start_equity") else 0.0
     side_txt = "LONG" if pos["dir"] == 1 else "SHORT"
     _atag = f"[{acct}]" if acct else ""
@@ -2464,6 +2665,8 @@ def _close_notify(emit, webhook, st, sid, sym, pos, reason, pnl, fund=0.0, actua
     extra = {} if booked else {"booked": False}
     if tid:
         extra["tid"] = tid
+    if slip_used is not None:
+        extra["slip_used"] = slip_used
     emit({"type": "close", "lane": sid, "symbol": sym, "reason": reason, "pnl_actual": bool(actual),
           ("pnl" if actual else "pnl_est"): round(pnl, 4), "funding": round(fund, 4), "equity": round(st["equity"], 2),
           "notional": round(float(notional), 2), **extra})
@@ -2517,6 +2720,10 @@ def validate_champion_specs(specs, emit, guards=None, weekend_lane_ids=None):
 
 
 def main():
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     ap = argparse.ArgumentParser()
     ap.add_argument("--portfolio", default=os.path.join(RESEARCH_DIR, "research_out", "stock_portfolio.json"))
     ap.add_argument("--mode", choices=["paper", "real"], default="paper")

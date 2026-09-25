@@ -16,6 +16,7 @@ DEFAULTS = {
     "max_position_leverage": 10.0,
     "daily_loss_limit_pct": 5.0,
     "kill_switch_flatten": False,
+    "kill_switch_transfer_aware": False,
     "live_equity_refresh": False,
     "bot_daily_loss_limit_usdt": 0.0,
     "bot_daily_loss_limit_pct": 0.0,
@@ -40,6 +41,8 @@ DEFAULTS = {
     "research_lanes_paper": False,
     "paper_push": False,
     "paper_webhook": "",
+    "paper_tca_slippage": False,
+    "err_throttle_s": 0,
     "startup_reconcile": False,
     "reconcile_cancel_orphan_algos": False,
     "clock_check": False,
@@ -112,6 +115,8 @@ def enabled_flags(cfg):
             out.append(k)
         elif k == "log_rotate_mb" and v:
             out.append(f"log_rotate_mb={v}")
+        elif k == "err_throttle_s" and _pos_num(v):
+            out.append(f"err_throttle_s={v}")
         elif k == "bot_daily_loss_limit_pct" and _pos_num(v):
             shadowed = "(取代usdt)" if _pos_num(cfg.get("bot_daily_loss_limit_usdt")) else ""
             out.append(f"bot_daily_loss_limit_pct={v}%{shadowed}")
@@ -616,6 +621,139 @@ def load_extra_lane_specs(path, assert_spec_keys=None):
 
 def load_research_lane_specs(path, assert_spec_keys=None):
     return _load_lane_specs(path, assert_spec_keys, "research_lanes.json", "研究 lane")
+
+
+def _lane_id_key(sid):
+    return sid.lower() if isinstance(sid, str) else sid
+
+
+def merge_additive_specs(specs, new_specs, tag):
+    merged = list(specs or [])
+    existing = {}
+    for s in merged:
+        if isinstance(s, dict):
+            existing.setdefault(_lane_id_key(s.get("id")), s.get("id"))
+    added, warns = [], []
+    for s in new_specs or []:
+        if not isinstance(s, dict):
+            continue
+        nid = s.get("id")
+        key = _lane_id_key(nid)
+        if key in existing:
+            other = existing[key]
+            if other != nid:
+                warns.append(f"[{tag}] skip {nid}: id 與現役 {other} 大小寫不分相同"
+                             "(同 symbol 同策略雙載會互搶單)")
+            continue
+        merged.append(s)
+        existing[key] = nid
+        added.append(nid)
+    return merged, added, warns
+
+
+class ErrThrottle:
+
+    def __init__(self, window_s, max_keys=512):
+        try:
+            self.window_s = float(window_s or 0.0)
+        except (TypeError, ValueError):
+            self.window_s = 0.0
+        self.max_keys = int(max_keys)
+        self._last = {}
+        self._n = {}
+
+    def check(self, key, now_s):
+        if self.window_s <= 0:
+            return True, 0
+        try:
+            now = float(now_s)
+        except (TypeError, ValueError):
+            return True, 0
+        last = self._last.get(key)
+        if last is not None and 0 <= now - last < self.window_s:
+            self._n[key] = self._n.get(key, 0) + 1
+            return False, self._n[key]
+        suppressed = self._n.pop(key, 0)
+        if key not in self._last and len(self._last) >= self.max_keys:
+            self._prune(now)
+        self._last[key] = now
+        return True, suppressed
+
+    def _prune(self, now):
+        stale = [k for k, t in self._last.items() if not (0 <= now - t < self.window_s)]
+        for k in stale:
+            self._last.pop(k, None)
+            self._n.pop(k, None)
+
+
+_AUTH_ERR = re.compile(r"-2015\b|\bHTTP 401\b|\b401\b")
+
+
+def is_auth_err(err):
+    return bool(_AUTH_ERR.search(str(err or "")))
+
+
+_ERR_CODE_RE = re.compile(r'"code"\s*:\s*(-?\d+)')
+_ERR_HTTP_RE = re.compile(r"^(\w+: )?HTTP (\d+) \w+ \S+ -> ")
+_ERR_DIGITS_RE = re.compile(r"\d+")
+
+
+def err_signature(err, n=40):
+    s = str(err or "")
+    m = _ERR_CODE_RE.search(s)
+    if m:
+        return "code:" + m.group(1)
+    pm = _ERR_HTTP_RE.match(s)
+    if pm:
+        head, rest = f"{pm.group(1) or ''}HTTP {pm.group(2)} ", s[pm.end():]
+    else:
+        head, rest = "", s
+    return (head + _ERR_DIGITS_RE.sub("#", rest))[:n]
+
+
+def account_ks_base(day_start_equity, transfer_net):
+    try:
+        base = float(day_start_equity)
+    except (TypeError, ValueError):
+        return day_start_equity, 0.0
+    if not math.isfinite(base) or base <= 0:
+        return day_start_equity, 0.0
+    if transfer_net is None:
+        return day_start_equity, 0.0
+    try:
+        net = float(transfer_net)
+    except (TypeError, ValueError):
+        return day_start_equity, 0.0
+    if not math.isfinite(net) or net == 0.0:
+        return day_start_equity, 0.0
+    return base + net, net
+
+
+def parse_slip_table(obj, base_slip):
+    out = {}
+    if not isinstance(obj, dict):
+        return out
+    try:
+        base = float(base_slip)
+    except (TypeError, ValueError):
+        return out
+    syms = obj.get("symbols")
+    if not isinstance(syms, dict):
+        return out
+    for sym, row in syms.items():
+        if not isinstance(row, dict):
+            continue
+        v = row.get("slippage")
+        if v is None:
+            continue
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(f) or f < 0:
+            continue
+        out[str(sym)] = max(base, f)
+    return out
 
 
 def trail_replace_decision(direction, new_sl, cur_px, policy):
