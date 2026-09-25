@@ -386,7 +386,8 @@ def test_walkforward_valid_when_training_has_trades():
     assert r is not None
     assert r["validation_status"] == "VALID"
     assert "FULL_SAMPLE_FIT" not in r["rejection_reasons"]
-    assert r["note"] == "walk-forward OOS"
+    assert r["note"].startswith("walk-forward OOS"), r["note"]
+    assert r["wf"]["folds_valid"] >= 1 and r["wf"]["folds_valid"] == r["wf"]["folds"]
 
 def test_rankable_hard_vs_soft_rejection_codes():
     try:

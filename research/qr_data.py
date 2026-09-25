@@ -25,6 +25,9 @@ CONFIG = dict(
     train_frac=0.6,
     min_trades_train=25,
     min_trades_oos=20,
+    wf_mode="anchored",
+    wf_folds=4,
+    wf_min_test_bars=300,
     monitor_btc_beta=True,
     conservative_select=True,
     lcb_z=1.0,
@@ -139,8 +142,17 @@ def fetch_tradfi_symbols(cache_dir=None, max_age_h=24):
                 syms.append(s["symbol"])
         syms.sort()
         if cache_path and syms:
-            with open(cache_path, "w", encoding="utf-8") as f:
-                json.dump({"ts": time.time(), "symbols": syms}, f, ensure_ascii=False, indent=2)
+            tmp = "%s.tmp.%d.%s" % (cache_path, os.getpid(), uuid.uuid4().hex)
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump({"ts": time.time(), "symbols": syms}, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, cache_path)
+            finally:
+                if os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
         return syms or None
     except Exception as e:
         print(f"[fetch_tradfi_symbols] 失敗({type(e).__name__}: {e}) → 沿用靜態清單", flush=True)

@@ -242,7 +242,7 @@ def annualized_performance(nets, exit_times_ms, ann_days=365.0):
                 cagr=(float(cagr) if cagr is not None else None))
 
 
-VALID_EXIT_REASONS = ("stop", "breakeven", "trail", "take_profit", "time_stop")
+VALID_EXIT_REASONS = ("stop", "breakeven", "trail", "take_profit", "time_stop", "ma_revert")
 
 
 def trade_ledger(recs, recs_nofund, o, h, l, c, open_time, close_time,

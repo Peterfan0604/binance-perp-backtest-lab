@@ -4,15 +4,39 @@ import os
 import sys
 from datetime import datetime
 
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-_BOT_ROOT = os.path.join(
+BOT_DIR = os.environ.get("QR_BOT_DIR") or os.path.join(
     os.path.expanduser("~"),
     "source", "repos", "CryptoTrade", "CryptoTrade_papertrade",
 )
-PAPER_LOG = os.path.join(_BOT_ROOT, "logs", "live_paper_log.jsonl")
-LIVE_LOG  = os.path.join(_BOT_ROOT, "logs", "live_real_log.jsonl")
-HEARTBEAT = os.path.join(_BOT_ROOT, "logs", "live_real_heartbeat.json")
+_BOT_ROOT = BOT_DIR
+PAPER_LOG = os.path.join(BOT_DIR, "logs", "live_paper_log.jsonl")
+LIVE_LOG  = os.path.join(BOT_DIR, "logs", "live_real_log.jsonl")
+HEARTBEAT = os.path.join(BOT_DIR, "logs", "live_real_heartbeat.json")
 OUT_PATH  = os.path.join(HERE, "research_out", "pnl_dashboard.html")
+
+
+def _atomic_write_text(path, text):
+    path = os.path.abspath(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 def collect_closes(path, active=None):
@@ -548,9 +572,7 @@ def main():
     no_open = "--no-open" in sys.argv
     html_doc = build_html()
 
-    os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
-    with open(OUT_PATH, "w", encoding="utf-8") as f:
-        f.write(html_doc)
+    _atomic_write_text(OUT_PATH, html_doc)
     print(f"[完成] {OUT_PATH}")
 
     if not no_open:

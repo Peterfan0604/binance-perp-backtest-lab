@@ -160,6 +160,9 @@ def main():
     ap.add_argument("--no-funding", action="store_true", help="disable funding cost")
     ap.add_argument("--no-pause", action="store_true",
                     help="階段1抓完資料後不暫停,直接進入回測運算(無人值守/管線用)")
+    ap.add_argument("--wf-mode", choices=["single", "anchored"],
+                    help="walk-forward 模式覆寫:single=一刀切(舊行為,與舊 results 可比)/anchored=錨定式多折(預設,見 CONFIG.wf_mode)")
+    ap.add_argument("--wf-folds", type=int, help="anchored 目標折數覆寫(CONFIG.wf_folds;測試區太短會自動減折)")
     args = ap.parse_args()
 
     if args.selftest:
@@ -177,12 +180,22 @@ def main():
     if args.no_funding:
         cfg["use_funding"] = False
     cfg["no_pause"] = args.no_pause
+    if args.wf_mode and args.wf_mode != cfg.get("wf_mode"):
+        print(f"⚠ walk-forward 模式覆寫:CONFIG.wf_mode={cfg.get('wf_mode')!r} → {args.wf_mode!r}(輸出與另一模式的 results 不可直接比較)")
+        cfg["wf_mode"] = args.wf_mode
+    if args.wf_folds:
+        if args.wf_folds < 1:
+            print("[錯誤] --wf-folds 必須 ≥1"); sys.exit(2)
+        print(f"⚠ walk-forward 折數覆寫:CONFIG.wf_folds={cfg.get('wf_folds')} → {args.wf_folds}")
+        cfg["wf_folds"] = args.wf_folds
 
     print("Binance perp multi-strategy EV research")
     print("symbols=%s intervals=%s days=%s taker=%.3f%% slippage=%.3f%% funding=%s exit=%s" % (
         cfg["symbols"], cfg["intervals"], cfg["lookback_days"],
         cfg["taker_fee"] * 100, cfg["slippage"] * 100, "ON" if cfg["use_funding"] else "OFF",
         "TRAIL (trend/mom)" if cfg.get("exit_trail") else "fixed"))
+    print("walk-forward=%s folds=%s min_test_bars=%s train_frac=%s" % (
+        cfg.get("wf_mode", "single"), cfg.get("wf_folds"), cfg.get("wf_min_test_bars"), cfg.get("train_frac")))
     try:
         run_live(cfg)
     except KeyboardInterrupt:

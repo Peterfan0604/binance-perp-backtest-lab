@@ -5,15 +5,21 @@ import os
 import subprocess
 import sys
 
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import gen_research_lanes as grl
 
 GEN_SCRIPT = os.path.join(HERE, "gen_research_lanes.py")
-PAPER_LOG  = os.path.join(grl._BOT_ROOT, "logs", "live_paper_log.jsonl")
-LIVE_LOG   = os.path.join(grl._BOT_ROOT, "logs", "live_real_log.jsonl")
-HEARTBEAT  = os.path.join(grl._BOT_ROOT, "logs", "live_real_heartbeat.json")
+BOT_DIR    = grl.BOT_DIR
+PAPER_LOG  = os.path.join(BOT_DIR, "logs", "live_paper_log.jsonl")
+LIVE_LOG   = os.path.join(BOT_DIR, "logs", "live_real_log.jsonl")
+HEARTBEAT  = os.path.join(BOT_DIR, "logs", "live_real_heartbeat.json")
 
 BOLD, GRAY, GREEN, YELLOW, RED, CYAN = grl.BOLD, grl.GRAY, grl.GREEN, grl.YELLOW, grl.RED, grl.CYAN
 
@@ -173,10 +179,10 @@ def _run_gen(extra_args):
 
 
 MENU = [
-    ("1", "回測 → Paper  加入 lane（research_lanes.json）",
+    ("1", "回測 → Paper  加入 lane（research_lanes.json；strict 門檻、ev_lcb 排序、risk 0.0025）",
      lambda: _run_gen([])),
-    ("2", "Paper → Live  畢業上實盤（stock_portfolio.json，risk 0.01，全列）",
-     lambda: _run_gen(["--to", "live", "--risk-pct", "0.01", "--show", "all"])),
+    ("2", "Paper → Live  畢業上實盤（stock_portfolio.json，risk 0.01；三門檻 n≥20/days≥14/lcb>0，全列）",
+     lambda: _run_gen(["--to", "live", "--risk-pct", str(grl.LIVE_RISK_PCT), "--show", "all"])),
     ("3", "Paper 移除 lane（寫檔前自動備份）",
      lambda: _run_gen(["--remove"])),
     ("4", "Live  移除 lane（寫檔前自動備份）",
@@ -184,6 +190,10 @@ MENU = [
     ("5", "Paper 損益統計", show_paper_stats),
     ("6", "Live  損益統計（只算啟用中 lane）", show_live_stats),
     ("7", "損益 Dashboard 網頁（常駐服務，log 更新自動刷新）", launch_dashboard),
+    ("8", "Paper → Live  覆寫門檻晉升（--allow-fail；未過三門檻者亦可選，使用者裁決，會印 ⚠）",
+     lambda: _run_gen(["--to", "live", "--risk-pct", str(grl.LIVE_RISK_PCT), "--show", "all", "--allow-fail"])),
+    ("9", "回測 → Paper  含硬排除列（--include-hard-rejected；VALID 但 n<20 / OOS 負者紅色列出、可選，會印 ⚠）",
+     lambda: _run_gen(["--include-hard-rejected"])),
 ]
 
 

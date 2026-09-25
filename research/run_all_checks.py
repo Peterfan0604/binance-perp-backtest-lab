@@ -116,6 +116,14 @@ def main():
     steps.append(("Gate21 promotion_rankable", rc == 0,
                   _sentinel(out, r"selftest:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
 
+    rc, out, err, dt = _run(["test_walkforward_folds.py"])
+    steps.append(("Gate22 walkforward_folds", rc == 0,
+                  _sentinel(out, r"walkforward_folds:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["test_gen_research_lanes.py"])
+    steps.append(("Gate23 gen_research_lanes", rc == 0,
+                  _sentinel(out, r"selftest:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
     rc, out, err, dt = _run(["verify_integrity.py"])
     steps.append(("Anchor verify_integrity", rc == 0,
                   _sentinel(out, r"(PASS|FAIL)") or ("rc=%d" % rc), dt))

@@ -107,6 +107,70 @@ def rankable(r):
     return not (set(r.get("rejection_reasons", [])) & HARD_REJECT)
 
 
+def _assign_ranks(all_rows):
+    order = sorted(range(len(all_rows)), key=lambda i: all_rows[i]["oos"]["total"], reverse=True)
+    ranks = [None] * len(all_rows)
+    k = 0
+    for i in order:
+        if rankable(all_rows[i]):
+            k += 1
+            ranks[i] = k
+    return ranks
+
+
+def _select_on_train(tr, atr_tr, fn, combos, exit_cands, cfg, fund_lookup, sel_key):
+    best_p, best_x, best_m, best_xi = None, None, None, None
+    train_grid = []
+    for xi, ex in enumerate(exit_cands):
+        row = []
+        for p in combos:
+            m = evaluate(tr, fn, p, atr_tr, cfg, fund_lookup, ex)
+            row.append(m)
+            if m["n"] >= cfg["min_trades_train"] and (best_m is None or m[sel_key] > best_m[sel_key]):
+                best_p, best_x, best_m, best_xi = p, ex, m, xi
+        train_grid.append(row)
+    return best_p, best_x, best_m, best_xi, train_grid
+
+
+def _wf_fold_bounds(split, n, folds):
+    total = n - split
+    edges = [split + (total * k) // folds for k in range(folds + 1)]
+    return [[edges[k], edges[k + 1]] for k in range(folds)]
+
+
+def _wf_resolve_folds(cfg, test_len):
+    req = max(1, int(cfg.get("wf_folds", 4)))
+    min_bars = max(1, int(cfg.get("wf_min_test_bars", 300)))
+    return req, max(1, min(req, test_len // min_bars))
+
+
+def _wf_validate(cfg):
+    mode = cfg.get("wf_mode", "single")
+    if mode not in ("single", "anchored"):
+        raise ValueError(f"cfg['wf_mode'] 必須是 'single' 或 'anchored',收到 {mode!r}")
+    for k in ("wf_folds", "wf_min_test_bars"):
+        if k in cfg:
+            v = cfg[k]
+            try:
+                iv = int(v)
+            except (TypeError, ValueError):
+                raise ValueError(f"cfg[{k!r}] 須為 ≥1 的整數,收到 {v!r}") from None
+            if isinstance(v, bool) or iv < 1:
+                raise ValueError(f"cfg[{k!r}] 須為 ≥1 的整數,收到 {v!r}")
+    return mode
+
+
+def _wf_describe(cfg):
+    mode = cfg.get("wf_mode", "single")
+    if mode == "single":
+        return "walk-forward:wf_mode=single(單折一刀切 = R1 前行為;CONFIG wf_mode='anchored' 可顯式啟用多折)"
+    req = max(1, int(cfg.get("wf_folds", 4)))
+    mb = max(1, int(cfg.get("wf_min_test_bars", 300)))
+    return (f"walk-forward:wf_mode=anchored wf_folds={req} wf_min_test_bars={mb}"
+            f"(測試區 < {req * mb} 根自動減折,1 折 = 與 single 同義;每 lane 實際折數見標頭與 results.csv wf_folds 欄;"
+            f"多折輸出的 params/oos/VALID 判定與 single 模式的既有 results 不可直接比較)")
+
+
 def walkforward(df, name, spec, cfg, fund_lookup):
     fn = spec["fn"]
     grid = spec["grid"]
@@ -122,16 +186,36 @@ def walkforward(df, name, spec, cfg, fund_lookup):
     atr_tr, atr_te = atr_full[:split], atr_full[split:]
 
     sel_key = "ev_lcb" if cfg.get("conservative_select", False) else "ev"
-    best_p, best_x, best_m, best_xi = None, None, None, None
-    train_grid = []
-    for xi, ex in enumerate(exit_cands):
-        row = []
-        for p in combos:
-            m = evaluate(tr, fn, p, atr_tr, cfg, fund_lookup, ex)
-            row.append(m)
-            if m["n"] >= cfg["min_trades_train"] and (best_m is None or m[sel_key] > best_m[sel_key]):
-                best_p, best_x, best_m, best_xi = p, ex, m, xi
-        train_grid.append(row)
+    wf_mode = _wf_validate(cfg)
+
+    fold_params, fold_rets = [], []
+    if wf_mode == "single":
+        folds_req, folds = 1, 1
+        bounds = [[split, len(df)]]
+        best_p, best_x, best_m, best_xi, train_grid = _select_on_train(
+            tr, atr_tr, fn, combos, exit_cands, cfg, fund_lookup, sel_key)
+        folds_valid = 0 if best_p is None else 1
+    else:
+        folds_req, folds = _wf_resolve_folds(cfg, len(df) - split)
+        bounds = _wf_fold_bounds(split, len(df), folds)
+        best_p, best_x, best_m, best_xi = None, None, None, None
+        train_grid = None
+        folds_valid = 0
+        for seg_start, seg_end in bounds:
+            tr_k = df.iloc[:seg_start].reset_index(drop=True)
+            te_k = df.iloc[seg_start:seg_end].reset_index(drop=True)
+            bp, bx, bm, bxi, tg = _select_on_train(
+                tr_k, atr_full[:seg_start], fn, combos, exit_cands, cfg, fund_lookup, sel_key)
+            if train_grid is None:
+                train_grid = tg
+            if bp is None:
+                fold_params.append(dict(params=None, exit_mode=None, oos_n=0, oos_total=None, skipped=True))
+                continue
+            ok, rk = evaluate(te_k, fn, bp, atr_full[seg_start:seg_end], cfg, fund_lookup, bx, return_rets=True)
+            fold_params.append(dict(params=bp, exit_mode=bx["exit_mode"], oos_n=ok["n"], oos_total=ok["total"]))
+            fold_rets.extend(list(rk))
+            folds_valid += 1
+            best_p, best_x, best_m, best_xi = bp, bx, bm, bxi
     full_sample_fit = False
     if best_p is None:
         full_sample_fit = True
@@ -144,10 +228,23 @@ def walkforward(df, name, spec, cfg, fund_lookup):
             return None
         oos, oos_rets = evaluate(df, fn, best_p, atr_full, cfg, fund_lookup, best_x, return_rets=True)
         note = "樣本不足(全段擬合,慎)"
-    else:
+    elif wf_mode == "single":
         oos, oos_rets = evaluate(te, fn, best_p, atr_te, cfg, fund_lookup, best_x, return_rets=True)
         note = "walk-forward OOS"
+        fold_params.append(dict(params=best_p, exit_mode=best_x["exit_mode"], oos_n=oos["n"], oos_total=oos["total"]))
+    else:
+        oos_rets = fold_rets
+        oos = metrics(oos_rets, cfg.get("lcb_z", 1.0))
+        note = f"walk-forward OOS (anchored {folds_valid}/{folds} folds)"
     oos["ci_excludes_zero"] = bool(qr_stats.bootstrap_ci(oos_rets)["ev_ci_excludes_zero"])
+    if wf_mode == "anchored" and folds_valid:
+        _same = sum(1 for fp in fold_params if not fp.get("skipped")
+                    and fp["params"] == best_p and fp["exit_mode"] == best_x["exit_mode"])
+        param_stability = _same / folds_valid
+    else:
+        param_stability = None
+    wf = dict(mode=wf_mode, folds_requested=folds_req, folds=folds, folds_valid=folds_valid,
+              fold_bounds=bounds, fold_params=fold_params, param_stability=param_stability)
 
     _rob_df, _rob_atr = (tr, atr_tr) if not full_sample_fit else (df, atr_full)
     pos, tot = 0, 0
@@ -187,7 +284,7 @@ def walkforward(df, name, spec, cfg, fund_lookup):
                 mt_pass=mt_pass, mt_t_universe=round(t_thr_univ, 2), mt_pass_universe=mt_pass_universe,
                 plateau_ok=plateau_ok, oos_ci_excludes_zero=oos.get("ci_excludes_zero"),
                 validation_status=validation_status,
-                rejection_reasons=reasons, pick_plateau=pick_plateau, note=note)
+                rejection_reasons=reasons, pick_plateau=pick_plateau, note=note, wf=wf)
 
 
 def fmt_params(p):
@@ -232,13 +329,23 @@ def _jsonable(r):
     def clean(m):
         return {k: (None if (isinstance(v, float) and not math.isfinite(v)) else v) for k, v in m.items()}
     invalid = r.get("validation_status") == "INVALID"
+
+    def wf_clean(wf):
+        if not isinstance(wf, dict):
+            return None
+        out = dict(wf)
+        out["fold_params"] = [clean(fp) for fp in (wf.get("fold_params") or [])]
+        return out
     return dict(symbol=r["symbol"], interval=r["interval"], strategy=r["strategy"],
                 family=r["family"], params=r["params"], exit=r.get("exit", {}), robust=r["robust"],
                 validation_status=r.get("validation_status"), rejection_reasons=r.get("rejection_reasons", []),
                 pick_plateau=r.get("pick_plateau"),
+                n_trials=r.get("n_trials"), mt_pass=r.get("mt_pass"), mt_t_threshold=r.get("mt_t_threshold"),
+                mt_pass_universe=r.get("mt_pass_universe"), mt_t_universe=r.get("mt_t_universe"),
                 note=r["note"], train=clean(r["train"]),
                 oos=(None if invalid else clean(r["oos"])),
-                insample_=(clean(r["oos"]) if invalid else None))
+                insample_=(clean(r["oos"]) if invalid else None),
+                wf=wf_clean(r.get("wf")))
 
 
 def _pause_between_phases(cfg):
@@ -422,9 +529,11 @@ def prepare_lane_df(kl, ft, fr, oi, symbol, interval, cfg):
 
 
 def run_live(cfg):
+    _wf_validate(cfg)
     os.makedirs(cfg["out_dir"], exist_ok=True)
     slip_table = _load_slippage_table(cfg)
     combos = [(s, i) for s in cfg["symbols"] for i in cfg["intervals"]]
+    print(">>> " + _wf_describe(cfg))
 
     print("\n" + "=" * 66)
     print(f"階段 1/2:抓取資料 — {len(combos)} 組(symbol×interval);唯一需連網的階段")
@@ -456,9 +565,14 @@ def run_live(cfg):
         cfg_sym = dict(cfg, slippage=slip_table[symbol]) if symbol in slip_table else cfg
         _slip_note = (f" | slip={slip_table[symbol]*1e4:.1f}bps(實測)" if symbol in slip_table else "")
         fcov = float(np.isfinite(df["funding"]).mean()) if "funding" in df else 0.0
+        if cfg_sym.get("wf_mode", "single") == "anchored":
+            _wf_req, _wf_k = _wf_resolve_folds(cfg_sym, len(df) - int(len(df) * cfg_sym["train_frac"]))
+            _wf_note = f" | wf anchored {_wf_k}/{_wf_req}折"
+        else:
+            _wf_note = " | wf single"
         print("\n" + _progress("回測", j, len(todo), t0_compute, _durs2))
         print(f"###### {symbol} {interval} — K線 {len(df)} 根 | 資金費覆蓋 {fcov*100:.0f}% | "
-              f"OI覆蓋 {float(df['oi'].notna().mean())*100:.0f}%{_slip_note} ######")
+              f"OI覆蓋 {float(df['oi'].notna().mean())*100:.0f}%{_slip_note}{_wf_note} ######")
         bh = (df['close'].iloc[-1] / df['close'].iloc[0] - 1) * 100
         print(f"  買進持有(Buy&Hold)期間報酬:{bh:+.1f}%")
 
@@ -485,8 +599,9 @@ def run_live(cfg):
     if all_rows:
         all_rows.sort(key=lambda r: r["oos"]["total"], reverse=True)
         out_csv = os.path.join(cfg["out_dir"], "results.csv")
+        _ranks = _assign_ranks(all_rows)
         _res_df = pd.DataFrame([{
-            "rank": i, "symbol": r["symbol"], "interval": r["interval"], "strategy": r["strategy"],
+            "rank": _rk, "symbol": r["symbol"], "interval": r["interval"], "strategy": r["strategy"],
             "family": r["family"], "exit_mode": r.get("exit", {}).get("exit_mode", "fixed"), "params": fmt_params(r["params"]),
             **({"oos_total_pct": round(r["oos"]["total"] * 100, 2),
                 "oos_n": r["oos"]["n"], "oos_winrate": round(r["oos"]["wr"], 4),
@@ -513,7 +628,12 @@ def run_live(cfg):
             "validation_status": r.get("validation_status"),
             "rejection_reasons": "|".join(r.get("rejection_reasons", [])),
             "note": r["note"],
-        } for i, r in enumerate(all_rows, 1)])
+            "wf_mode": (r.get("wf") or {}).get("mode", "single"),
+            "wf_folds": (r.get("wf") or {}).get("folds", 1),
+            "wf_folds_valid": (r.get("wf") or {}).get("folds_valid", 1),
+            "param_stability": (r.get("wf") or {}).get("param_stability"),
+        } for _rk, r in zip(_ranks, all_rows)])
+        _res_df["rank"] = _res_df["rank"].astype("Int64")
         _tmp_csv = out_csv + ".tmp.%d" % os.getpid()
         _res_df.to_csv(_tmp_csv, index=False, encoding="utf-8-sig")
         os.replace(_tmp_csv, out_csv)
