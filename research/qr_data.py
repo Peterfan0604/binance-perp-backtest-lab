@@ -7,7 +7,8 @@ import numpy as np
 import pandas as pd
 
 CONFIG = dict(
-    symbols=["XAUUSDT", "XPTUSDT", "CLUSDT", "BZUSDT"],
+    symbols=["XAUUSDT", "XAGUSDT", "CLUSDT", "BZUSDT",
+             "SNDKUSDT", "MUUSDT", "MSTRUSDT", "CRCLUSDT", "QQQUSDT", "NVDAUSDT", "INTCUSDT"],
     intervals=["15m", "1h"],
     lookback_days=720,
     taker_fee=0.0005,

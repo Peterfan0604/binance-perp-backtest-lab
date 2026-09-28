@@ -145,7 +145,8 @@ def test_universe_mode_static_dynamic():
     assert D._apply_universe_mode(c, fetch=fetch_ok, log=log) == ("static", False) and c["symbols"] == ["A"]
     assert len(logs) == n0 + 1 and "WARN" in logs[-1]
     assert D.CONFIG["universe_mode"] == "static"
-    assert D.CONFIG["symbols"] == ["XAUUSDT", "XPTUSDT", "CLUSDT", "BZUSDT"], D.CONFIG["symbols"]
+    assert D.CONFIG["symbols"] == ["XAUUSDT", "XAGUSDT", "CLUSDT", "BZUSDT", "SNDKUSDT", "MUUSDT", "MSTRUSDT",
+                                   "CRCLUSDT", "QQQUSDT", "NVDAUSDT", "INTCUSDT"], D.CONFIG["symbols"]
     assert D.CONFIG["intervals"] == ["15m", "1h"], D.CONFIG["intervals"]
     assert D.CONFIG["max_hold_bars_by_interval"] == {"15m": 192, "1h": 48}
     assert list(D.STATIC_SYMBOLS) == D.CONFIG["symbols"], "STATIC_SYMBOLS 快照必須等於靜態清單(static 模式下 CONFIG 未被覆寫)"
