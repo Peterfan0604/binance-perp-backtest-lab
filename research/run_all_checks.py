@@ -136,6 +136,10 @@ def main():
     steps.append(("Gate26 promotion_portfolio_check", rc == 0,
                   _sentinel(out, r"promotion_portfolio_check:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
 
+    rc, out, err, dt = _run(["universe_screen.py", "--selftest"])
+    steps.append(("Gate27 universe_screen", rc == 0,
+                  _sentinel(out, r"universe_screen:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
     rc, out, err, dt = _run(["verify_integrity.py"])
     steps.append(("Anchor verify_integrity", rc == 0,
                   _sentinel(out, r"(PASS|FAIL)") or ("rc=%d" % rc), dt))

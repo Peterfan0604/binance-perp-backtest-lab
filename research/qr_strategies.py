@@ -89,7 +89,7 @@ ASSET_CLASSES = ("metal", "energy", "equity", "crypto")
 _ALL_CLASSES = list(ASSET_CLASSES)
 
 _QUOTE_SUFFIXES = ("USDT", "USDC", "BUSD", "FDUSD", "USD")
-_METAL_BASES = {"XAU", "XAG", "XPT", "XPD"}
+_METAL_BASES = {"XAU", "XAG", "XPT", "XPD", "COPPER"}
 _ENERGY_BASES = {"CL", "BZ", "NATGAS", "NG"}
 _CRYPTO_BASES = {"BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "AVAX", "LINK", "LTC", "BCH",
                  "DOT", "TRX", "SUI", "TON", "PEPE", "SHIB", "WIF", "NEAR", "APT", "ARB", "OP"}

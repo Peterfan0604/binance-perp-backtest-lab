@@ -184,7 +184,7 @@ def _check_applicable_table(applicable):
 
 
 def test_asset_class_and_applicable():
-    table = {"XAUUSDT": "metal", "XAGUSDT": "metal", "XPTUSDT": "metal", "XPDUSDT": "metal", "XAUUSD": "metal",
+    table = {"XAUUSDT": "metal", "XAGUSDT": "metal", "XPTUSDT": "metal", "XPDUSDT": "metal", "COPPERUSDT": "metal", "XAUUSD": "metal",
              "CLUSDT": "energy", "BZUSDT": "energy", "NATGASUSDT": "energy",
              "BTCUSDT": "crypto", "ETHUSDT": "crypto", "ETHUSDC": "crypto", "1000PEPEUSDT": "crypto",
              "NVDAUSDT": "equity", "SOXLUSDT": "equity", "SPYUSDT": "equity", "MUUSDT": "equity", "xauusdt": "metal"}
