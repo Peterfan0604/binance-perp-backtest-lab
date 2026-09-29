@@ -13,6 +13,7 @@ RESEARCH_MODULES = (
     "qr_stats.py", "qr_dataqa.py", "qr_registry.py", "monitor_lanes.py",
     "portfolio_backtest.py", "research.py",
     "placebo_gate.py", "promotion_portfolio_check.py", "gen_research_lanes.py",
+    "universe_screen.py", "spot_intraday.py", "spot_proxy_research.py",
 )
 
 
