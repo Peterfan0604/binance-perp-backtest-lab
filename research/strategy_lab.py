@@ -1,0 +1,871 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+import sys
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+import argparse
+import csv
+import io
+import json
+import math
+import os
+import shutil
+import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import qr_core
+import qr_data
+import qr_engine
+import qr_strategies
+import qr_strategies_v2 as V2
+import placebo_gate as PG
+import spot_intraday as SI
+import spot_proxy_research as SPR
+
+OUT_DIR = os.path.join(HERE, "research_out", "strategy_lab")
+YAHOO_DIR = os.path.join(HERE, "spot_cache")
+DAY_MS = 86_400_000
+YAHOO_START = "2005-01-01"
+INTERVALS = ("4h", "1d")
+MIN_FRAC_POS = 0.5
+
+LANES = [
+    dict(name="HD_XAUUSD", perp="XAUUSDT", interval="4h", src="intraday"),
+    dict(name="HD_XAGUSD", perp="XAGUSDT", interval="4h", src="intraday"),
+    dict(name="HD_WTIUSD", perp="CLUSDT", interval="4h", src="intraday"),
+    dict(name="HD_BCOUSD", perp="BZUSDT", interval="4h", src="intraday"),
+    dict(name="HD_NSXUSD", perp="QQQUSDT", interval="4h", src="intraday"),
+    dict(name="HD_XAUUSD", perp="XAUUSDT", interval="1d", src="intraday"),
+    dict(name="HD_XAGUSD", perp="XAGUSDT", interval="1d", src="intraday"),
+    dict(name="HD_WTIUSD", perp="CLUSDT", interval="1d", src="intraday"),
+    dict(name="HD_BCOUSD", perp="BZUSDT", interval="1d", src="intraday"),
+    dict(name="YH_QQQ", perp="QQQUSDT", interval="1d", src="yahoo", ticker="QQQ"),
+    dict(name="YH_NVDA", perp="NVDAUSDT", interval="1d", src="yahoo", ticker="NVDA"),
+    dict(name="YH_INTC", perp="INTCUSDT", interval="1d", src="yahoo", ticker="INTC"),
+    dict(name="YH_MU", perp="MUUSDT", interval="1d", src="yahoo", ticker="MU"),
+]
+
+CSV_COLS = ("lane", "perp", "asset_class", "interval", "strategy", "cohort", "years", "status", "oos_n", "oos_t",
+            "oos_total", "oos_ev", "ci_excl0", "folds_valid", "pstab", "params", "exit_mode", "max_hold_bars",
+            "lane_pass", "null_p", "R_total", "R_mean", "fund_daily", "total_after_funding", "R_total_after_funding",
+            "perp_n", "perp_total", "perp_t", "recon_ok")
+
+
+def _ms(s):
+    return int(pd.Timestamp(s, tz="UTC").value // 1_000_000)
+
+
+def load_lane(lane, intraday_root=None, yahoo_root=None):
+    if lane["src"] == "intraday":
+        return SI.load_intraday(lane["name"], lane["interval"], intraday_root)
+    p = os.path.join(yahoo_root or YAHOO_DIR, "%s_1d.csv" % lane["ticker"])
+    if not os.path.exists(p):
+        return None
+    df = pd.read_csv(p)
+    if list(df.columns) != SI.CANON_COLS:
+        return None
+    df = df[df["open_time"] >= _ms(lane.get("start", YAHOO_START))].reset_index(drop=True)
+    df["open_time"] = df["open_time"].astype("int64")
+    df["close_time"] = df["close_time"].astype("int64")
+    for c in ("open", "high", "low", "close", "volume"):
+        df[c] = df[c].astype(float)
+    return df if len(df) else None
+
+
+def lane_key(lane):
+    return "%s|%s" % (lane["name"], lane["interval"])
+
+
+def lab_strategies():
+    out = {}
+    for k, v in qr_strategies.STRATEGIES.items():
+        if set(v.get("asset_classes") or []) == {"crypto"}:
+            continue
+        out[k] = dict(v, cohort="baseline")
+    for k, v in V2.STRATEGIES_V2.items():
+        out[k] = dict(v, cohort="new")
+    return out
+
+
+def lane_strategies(strategies, lane):
+    ac = qr_strategies.asset_class_of(lane["perp"])
+    return {k: v for k, v in strategies.items() if V2.applicable_v2(v, ac, lane["interval"])}
+
+
+def strategy_cfg(cfg_lane, spec):
+    mh = spec.get("max_hold_bars")
+    if mh is not None and int(mh) != int(cfg_lane["max_hold_bars"]):
+        return dict(cfg_lane, max_hold_bars=int(mh))
+    return cfg_lane
+
+
+def make_lab_cfg(base, lanes):
+    names = list(dict.fromkeys(l["name"] for l in lanes))
+    ivs = list(dict.fromkeys(l["interval"] for l in lanes))
+    return dict(base, use_funding=False, universe_gate=False, symbols=names, intervals=ivs)
+
+
+def oos_trades(df, spec, cfg_s, res):
+    if not res or res.get("validation_status") != "VALID":
+        return [], True
+    fn = spec["fn"]
+    atr_full = qr_data.atr(df, 14).values
+    cands = {e["exit_mode"]: e for e in qr_core.exit_candidates(cfg_s)}
+    wf = res.get("wf") or {}
+    out, ok = [], True
+    for (a, b), fp in zip(wf.get("fold_bounds") or [], wf.get("fold_params") or []):
+        if fp.get("skipped") or not fp.get("params"):
+            continue
+        te = df.iloc[a:b].reset_index(drop=True)
+        p = fp["params"]
+        L, S = qr_core.entry_signals(fn, te, p)
+        ex = cands.get(fp["exit_mode"]) or dict(exit_mode=fp["exit_mode"], be_trigger=0.0, trail_k=0.0)
+        exitp = dict(atr_mult=p["atr_mult"], rr=p["rr"], exit_mode=ex["exit_mode"],
+                     be_trigger=ex["be_trigger"], trail_k=ex["trail_k"])
+        atr_k = atr_full[a:b]
+        tr = qr_core.backtest(te, L, S, atr_k, exitp, cfg_s, None, with_times=True)
+        tot = float(sum(t["net"] for t in tr))
+        if len(tr) != int(fp.get("oos_n") or 0) or abs(tot - float(fp.get("oos_total") or 0.0)) > 1e-9:
+            ok = False
+        idx = {int(t): i for i, t in enumerate(te["open_time"].values)}
+        for t in tr:
+            e = idx[int(t["entry_time"])]
+            stop_frac = float(p["atr_mult"]) * float(atr_k[e - 1]) / float(t["entry_px"])
+            out.append(dict(entry_time=int(t["entry_time"]), exit_time=int(t["exit_time"]), side=int(t["side"]),
+                            net=float(t["net"]), stop_frac=stop_frac, R=float(t["net"]) / stop_frac, reason=t["reason"]))
+    return out, ok
+
+
+def oos_window_days(df, res):
+    b = ((res.get("wf") or {}).get("fold_bounds") or [[0, len(df)]])[0][0]
+    return int(df["open_time"].iloc[b] // DAY_MS), int(df["close_time"].iloc[-1] // DAY_MS)
+
+
+def daily_R(trades, key="R"):
+    out = {}
+    for t in trades:
+        d = int(t["exit_time"] // DAY_MS)
+        out[d] = out.get(d, 0.0) + float(t[key])
+    return out
+
+
+def pooled_family(items):
+    items = [it for it in items if it and it[1] >= it[0]]
+    if not items:
+        return None
+    lo = min(it[0] for it in items)
+    hi = max(it[1] for it in items)
+    n = hi - lo + 1
+    tot = np.zeros(n)
+    cnt = np.zeros(n)
+    n_tr_days = 0
+    for s, e, dd in items:
+        cnt[s - lo:e - lo + 1] += 1
+        for d, r in dd.items():
+            if s <= d <= e:
+                tot[d - lo] += r
+                n_tr_days += 1
+    keep = cnt > 0
+    port = tot[keep] / cnt[keep]
+    m = int(len(port))
+    if m < 2:
+        return None
+    mean = float(port.mean())
+    sd = float(port.std(ddof=1))
+    t = (mean / (sd / math.sqrt(m))) if sd > 0 else 0.0
+    return dict(n_days=m, mean_R_per_day=mean, sd=sd, t=float(t), total_R=float(tot[keep].sum()),
+                n_lanes=len(items), n_trade_days=int(n_tr_days), years=round(m / 365.25, 2))
+
+
+def funding_daily(perp, cache_dir):
+    try:
+        ft, fr = PG.load_funding_cache(cache_dir, perp)
+    except Exception:
+        return None
+    if ft is None or len(ft) < 10:
+        return None
+    step = float(np.median(np.diff(np.sort(ft))))
+    if step <= 0:
+        return None
+    return float(np.mean(fr)) * (DAY_MS / step)
+
+
+def apply_funding(trades, f_daily):
+    for t in trades:
+        days = max(0.0, (t["exit_time"] - t["entry_time"]) / DAY_MS)
+        adj = 0.0 if f_daily is None else (-t["side"] * f_daily * days)
+        t["hold_days"] = days
+        t["net_f"] = t["net"] + adj
+        t["R_f"] = t["net_f"] / t["stop_frac"]
+    return trades
+
+
+def t_of(x):
+    x = np.asarray(x, dtype=float)
+    if len(x) < 2:
+        return 0.0
+    sd = x.std(ddof=1)
+    return float(x.mean() / (sd / math.sqrt(len(x)))) if sd > 0 else 0.0
+
+
+def _task(args):
+    (run_idx, lane, kl, cfg_lane, strategies, block_bars, seed, placebo) = args
+    out = dict(run=run_idx, lane=lane_key(lane), name=lane["name"], interval=lane["interval"], error=None, rows=[], elapsed=0.0)
+    t0 = time.time()
+    try:
+        if placebo:
+            rng = np.random.default_rng(PG.task_seed(seed, run_idx, lane["name"], lane["interval"]))
+            df_in = PG.make_placebo_path(kl, block_bars, rng)
+        else:
+            df_in = kl
+        df, _fl, qa = PG._prepare(df_in, None, None, lane["name"], lane["interval"], cfg_lane)
+        if qa.get("skip"):
+            out["error"] = "QA skip[%s]: %s" % (qa.get("code"), qa.get("msg"))
+            return out
+        out["qa_warn"] = bool(qa.get("warn"))
+    except Exception as e:
+        out["error"] = "%s: %s" % (type(e).__name__, e)
+        return out
+    for sname, spec in strategies.items():
+        cfg_s = strategy_cfg(cfg_lane, spec)
+        try:
+            res = qr_engine.walkforward(df, sname, spec, cfg_s, None)
+            if res is None:
+                out["rows"].append(dict(strategy=sname, validation_status="NONE"))
+                continue
+            trades, ok = oos_trades(df, spec, cfg_s, res)
+            s_day, e_day = oos_window_days(df, res)
+            if placebo:
+                oos = res.get("oos") or {}
+                out["rows"].append(dict(strategy=sname, validation_status=res.get("validation_status"),
+                                        tstat=oos.get("tstat"), n=oos.get("n"), total=oos.get("total"),
+                                        win=(s_day, e_day), daily=daily_R(trades), recon_ok=ok))
+            else:
+                row = qr_engine._jsonable(dict(res, symbol=lane["name"], interval=lane["interval"]))
+                row.update(cohort=spec.get("cohort"), max_hold_bars=int(cfg_s["max_hold_bars"]),
+                           slippage=float(cfg_s["slippage"]), trades=trades, win=(s_day, e_day), recon_ok=ok,
+                           hypothesis=spec.get("hypothesis"), expected_regime=spec.get("expected_regime"),
+                           failure_regime=spec.get("failure_regime"))
+                out["rows"].append(row)
+        except Exception as e:
+            out["rows"].append(dict(strategy=sname, validation_status="ERROR", err="%s: %s" % (type(e).__name__, e)))
+    out["elapsed"] = round(time.time() - t0, 1)
+    return out
+
+
+def _run_tasks(tasks, workers, on_done):
+    if workers and int(workers) > 1 and len(tasks) > 1:
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+        with ProcessPoolExecutor(max_workers=int(workers)) as ex:
+            futs = [ex.submit(_task, t) for t in tasks]
+            for fu in as_completed(futs):
+                on_done(fu.result())
+    else:
+        for t in tasks:
+            on_done(_task(t))
+
+
+def build_plan(lanes, cfg, strategies, slip, intraday_root=None, yahoo_root=None, log=print):
+    plan, missing = [], []
+    for ln in lanes:
+        kl = load_lane(ln, intraday_root, yahoo_root)
+        if kl is None:
+            missing.append(lane_key(ln))
+            log("  [缺] %s(先跑 spot_intraday.py --rebuild --intervals 4h 1d / spot_ingest.py --fetch)" % lane_key(ln))
+            continue
+        cfg_lane = PG.lane_cfg(cfg, ln["perp"], ln["interval"], slip)
+        strats = lane_strategies(strategies, ln)
+        if strats:
+            plan.append((ln, kl, cfg_lane, strats))
+    return plan, missing
+
+
+def block_bars_of(interval):
+    return PG.block_bars_for(interval, 24)
+
+
+def run_real(plan, workers=1, log=print):
+    tasks = [(0, ln, kl, cfg_lane, strats, block_bars_of(ln["interval"]), 0, False) for ln, kl, cfg_lane, strats in plan]
+    recs = []
+    t0 = time.time()
+
+    def done(rec):
+        recs.append(rec)
+        log("  lane %-10s %-3s %s  %5.0fs  (%d/%d,累計 %.0fs)" % (
+            rec["name"], rec["interval"], ("ERR " + rec["error"]) if rec["error"] else "%d 策略" % len(rec["rows"]),
+            rec["elapsed"], len(recs), len(tasks), time.time() - t0))
+    _run_tasks(tasks, workers, done)
+    meta = {lane_key(ln): (ln, kl) for ln, kl, _c, _s in plan}
+    rows, errors = [], []
+    for rec in sorted(recs, key=lambda r: r["lane"]):
+        if rec["error"]:
+            errors.append("%s: %s" % (rec["lane"], rec["error"]))
+            continue
+        ln, kl = meta[rec["lane"]]
+        years = round((int(kl["open_time"].iloc[-1]) - int(kl["open_time"].iloc[0])) / (365.25 * DAY_MS), 2)
+        for r in rec["rows"]:
+            r.update(symbol=ln["name"], interval=ln["interval"], perp=ln["perp"],
+                     asset_class=qr_strategies.asset_class_of(ln["perp"]), years=years, n_bars=int(len(kl)))
+            if r.get("err"):
+                errors.append("%s|%s: %s" % (rec["lane"], r["strategy"], r["err"]))
+            rows.append(r)
+    return rows, errors
+
+
+def run_null(plan, n_runs, seed, workers=1, min_oos=20, log=print):
+    n_runs = int(n_runs)
+    tasks = []
+    for r in range(n_runs):
+        for ln, kl, cfg_lane, strats in plan:
+            tasks.append((r, ln, kl, cfg_lane, strats, block_bars_of(ln["interval"]), seed, True))
+    per_run = {r: [] for r in range(n_runs)}
+    t0 = time.time()
+    done_runs = [0]
+    lane_max, fam_max, per_row, per_fam, errors = [None] * n_runs, [None] * n_runs, {}, {}, []
+
+    def finish(r):
+        ts, fams = [], {}
+        for rec in per_run[r]:
+            if rec["error"]:
+                errors.append("run%d %s: %s" % (r, rec["lane"], rec["error"]))
+                continue
+            for row in rec["rows"]:
+                if row.get("validation_status") != "VALID" or row.get("tstat") is None:
+                    continue
+                if row.get("n") is not None and int(row["n"]) >= int(min_oos):
+                    ts.append(float(row["tstat"]))
+                    per_row.setdefault("%s|%s" % (rec["lane"], row["strategy"]), []).append(float(row["tstat"]))
+                fams.setdefault("%s|%s" % (row["strategy"], rec["interval"]), []).append(
+                    (row["win"][0], row["win"][1], row["daily"]))
+        ft = []
+        for fam, items in fams.items():
+            pf = pooled_family(items)
+            if pf:
+                per_fam.setdefault(fam, []).append(pf["t"])
+                ft.append(pf["t"])
+        lane_max[r] = max(ts) if ts else None
+        fam_max[r] = max(ft) if ft else None
+        done_runs[0] += 1
+        el = time.time() - t0
+        log("  run %3d/%d: lane 最大 t=%s  家族最大 t=%s  elapsed=%6.0fs  eta≈%5.0fs" % (
+            r + 1, n_runs, "null" if lane_max[r] is None else "%+.2f" % lane_max[r],
+            "null" if fam_max[r] is None else "%+.2f" % fam_max[r], el, el / done_runs[0] * (n_runs - done_runs[0])))
+        per_run[r] = None
+
+    n_per_run = len(plan)
+
+    def done(rec):
+        per_run[rec["run"]].append(rec)
+        if len(per_run[rec["run"]]) == n_per_run:
+            finish(rec["run"])
+    _run_tasks(tasks, workers, done)
+    return dict(n_runs=n_runs, seed=int(seed), lane_max_t=lane_max, family_max_t=fam_max,
+                p95_lane_max_t=PG.percentile(lane_max, 95), p99_lane_max_t=PG.percentile(lane_max, 99),
+                p95_family_max_t=PG.percentile(fam_max, 95), p99_family_max_t=PG.percentile(fam_max, 99),
+                per_row=per_row, per_family=per_fam, errors=errors[:50], elapsed_sec=round(time.time() - t0, 1))
+
+
+def null_p(real_t, null_ts):
+    if real_t is None or not null_ts:
+        return None
+    k = sum(1 for v in null_ts if v >= real_t)
+    return (1 + k) / (1 + len(null_ts))
+
+
+def family_pass(fam, p95_family_max):
+    if not fam or fam.get("total_R", 0) <= 0 or fam.get("frac_lanes_pos", 0) < MIN_FRAC_POS:
+        return False
+    if p95_family_max is None:
+        return None
+    return bool(fam["t"] > p95_family_max)
+
+
+def build_families(rows):
+    fams = {}
+    for r in rows:
+        if r.get("validation_status") != "VALID":
+            continue
+        key = "%s|%s" % (r["strategy"], r["interval"])
+        f = fams.setdefault(key, dict(strategy=r["strategy"], interval=r["interval"], cohort=r.get("cohort"),
+                                      lanes=[], items=[], items_f=[], n_trades=0, pos=0))
+        f["lanes"].append(r["symbol"])
+        f["items"].append((r["win"][0], r["win"][1], daily_R(r.get("trades") or [], "R")))
+        f["items_f"].append((r["win"][0], r["win"][1], daily_R(r.get("trades") or [], "R_f")))
+        f["n_trades"] += len(r.get("trades") or [])
+        f["pos"] += int(((r.get("oos") or {}).get("total") or 0) > 0)
+    out = {}
+    for key, f in fams.items():
+        pf = pooled_family(f["items"]) or dict(t=0.0, total_R=0.0, n_days=0, mean_R_per_day=0.0, years=0.0)
+        pff = pooled_family(f["items_f"]) or dict(t=0.0, total_R=0.0)
+        out[key] = dict(strategy=f["strategy"], interval=f["interval"], cohort=f["cohort"], lanes=f["lanes"],
+                        n_lanes=len(f["lanes"]), n_trades=f["n_trades"], frac_lanes_pos=f["pos"] / max(1, len(f["lanes"])),
+                        t=pf["t"], total_R=pf["total_R"], n_days=pf["n_days"], years=pf.get("years"),
+                        R_per_year=(pf["total_R"] / pf["years"]) if pf.get("years") else None,
+                        t_after_funding=pff["t"], total_R_after_funding=pff["total_R"])
+    return out
+
+
+def judge(rows, fams, null, min_oos):
+    p95_lane = (null or {}).get("p95_lane_max_t")
+    p95_fam = (null or {}).get("p95_family_max_t")
+    for r in rows:
+        r["lane_pass"] = SPR.gate_a(r, p95_lane, min_oos)
+        key = "%s|%s|%s" % (r["symbol"], r["interval"], r["strategy"])
+        r["null_p"] = null_p((r.get("oos") or {}).get("tstat"), ((null or {}).get("per_row") or {}).get(key))
+    for key, f in fams.items():
+        f["pass"] = family_pass(f, p95_fam)
+        f["null_p"] = null_p(f["t"], ((null or {}).get("per_family") or {}).get(key))
+        f["survives_funding"] = bool(f["total_R_after_funding"] > 0)
+    return rows, fams
+
+
+def perp_bars(perp, interval, cache_dir):
+    kl, _p = PG.load_kline_cache(cache_dir, perp, "1h")
+    if kl is None or not len(kl):
+        return None
+    b = SI.resample_bars(kl, interval, merge_sunday=False)
+    wd = ((b["open_time"].values // DAY_MS) + 3) % 7
+    return b[wd < 5].reset_index(drop=True)
+
+
+def perp_check(row, spec, cfg_s, cache_dir):
+    if row.get("validation_status") != "VALID" or not row.get("params"):
+        return None
+    df = perp_bars(row["perp"], row["interval"], cache_dir)
+    if df is None or len(df) < 60:
+        return None
+    ft, fr = PG.load_funding_cache(cache_dir, row["perp"])
+    fl = qr_engine.make_fund_lookup(ft, fr) if ft is not None else None
+    p = row["params"]
+    ex = row.get("exit") or {}
+    L, S = qr_core.entry_signals(spec["fn"], df, p)
+    exitp = dict(atr_mult=p["atr_mult"], rr=p["rr"], exit_mode=ex.get("exit_mode", "fixed"),
+                 be_trigger=float(ex.get("be_trigger", 0.0)), trail_k=float(ex.get("trail_k", 0.0)))
+    nets = qr_core.backtest(df, L, S, qr_data.atr(df, 14).values, exitp, dict(cfg_s, use_funding=True), fl)
+    n = len(nets)
+    return dict(n=n, total=float(sum(nets)), ev=(float(np.mean(nets)) if n else 0.0), t=t_of(nets), bars=int(len(df)),
+                funding_included=fl is not None)
+
+
+def _atomic_write_text(path, text):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = "%s.tmp.%d.%s" % (path, os.getpid(), uuid.uuid4().hex)
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _jd(o):
+    if isinstance(o, (np.integer,)):
+        return int(o)
+    if isinstance(o, (np.floating,)):
+        v = float(o)
+        return v if math.isfinite(v) else None
+    if isinstance(o, (np.bool_,)):
+        return bool(o)
+    return str(o)
+
+
+def rows_to_csv(rows):
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=list(CSV_COLS), extrasaction="ignore")
+    w.writeheader()
+    for r in rows:
+        o, wf, pc = r.get("oos") or {}, r.get("wf") or {}, r.get("perp_check") or {}
+        tr = r.get("trades") or []
+        w.writerow(dict(lane=r["symbol"], perp=r.get("perp"), asset_class=r.get("asset_class"), interval=r["interval"],
+                        strategy=r["strategy"], cohort=r.get("cohort"), years=r.get("years"), status=r.get("validation_status"),
+                        oos_n=o.get("n"), oos_t=o.get("tstat"), oos_total=o.get("total"), oos_ev=o.get("ev"),
+                        ci_excl0=o.get("ci_excludes_zero"), folds_valid=wf.get("folds_valid"), pstab=wf.get("param_stability"),
+                        params=json.dumps(r.get("params"), ensure_ascii=False), exit_mode=(r.get("exit") or {}).get("exit_mode"),
+                        max_hold_bars=r.get("max_hold_bars"), lane_pass=r.get("lane_pass"), null_p=r.get("null_p"),
+                        R_total=(sum(t["R"] for t in tr) if tr else None), R_mean=(float(np.mean([t["R"] for t in tr])) if tr else None),
+                        fund_daily=r.get("fund_daily"), total_after_funding=(sum(t["net_f"] for t in tr) if tr else None),
+                        R_total_after_funding=(sum(t["R_f"] for t in tr) if tr else None),
+                        perp_n=pc.get("n"), perp_total=pc.get("total"), perp_t=pc.get("t"), recon_ok=r.get("recon_ok")))
+    return buf.getvalue()
+
+
+def trades_to_csv(rows):
+    buf = io.StringIO()
+    cols = ["lane", "interval", "strategy", "entry_utc", "exit_utc", "side", "net", "R", "hold_days", "net_f", "R_f", "reason"]
+    w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+    w.writeheader()
+    for r in rows:
+        for t in r.get("trades") or []:
+            w.writerow(dict(lane=r["symbol"], interval=r["interval"], strategy=r["strategy"],
+                            entry_utc=pd.Timestamp(t["entry_time"], unit="ms").strftime("%Y-%m-%d %H:%M"),
+                            exit_utc=pd.Timestamp(t["exit_time"], unit="ms").strftime("%Y-%m-%d %H:%M"),
+                            side=t["side"], net=round(t["net"], 6), R=round(t["R"], 4), hold_days=round(t.get("hold_days", 0), 2),
+                            net_f=round(t.get("net_f", t["net"]), 6), R_f=round(t.get("R_f", t["R"]), 4), reason=t["reason"]))
+    return buf.getvalue()
+
+
+def _f(v, fmt):
+    return "-" if v is None else (fmt % v)
+
+
+_MARK = {True: "✓", False: "✗", None: "?"}
+
+
+def render(rows, fams, null, null_reason, errors, cfg, elapsed=None):
+    L = []
+    L.append("# 日線級新策略實驗室 — %s" % datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
+    L.append("")
+    L.append("設計與判定規則:`docs/G1提案_日線級新策略_設計與預先登記_2026-09-30.md`(跑結果之前寫死)。")
+    L.append("走查同永續研究(anchored %s 折、同成本);現貨無資金費,改以對應永續的實際平均資金費事後扣除。" % cfg.get("wf_folds"))
+    L.append("")
+    valid = [r for r in rows if r.get("validation_status") == "VALID" and (r.get("oos") or {}).get("tstat") is not None]
+    p95l = (null or {}).get("p95_lane_max_t")
+    p95f = (null or {}).get("p95_family_max_t")
+    L.append("## 總覽")
+    L.append("")
+    L.append("| 項目 | 對照組(既有 8 把) | 新策略(3 把) |")
+    L.append("|---|---|---|")
+    for label, fn in (
+        ("列數(VALID)", lambda rs: "%d" % len(rs)),
+        ("OOS t 最大 / 中位", lambda rs: ("%.2f / %.2f" % (max(float(r["oos"]["tstat"]) for r in rs),
+                                                     float(np.median([float(r["oos"]["tstat"]) for r in rs])))) if rs else "-"),
+        ("OOS 總報酬 > 0 的列", lambda rs: "%d" % sum(1 for r in rs if (r["oos"].get("total") or 0) > 0)),
+        ("CI 排除 0 且為正", lambda rs: "%d" % sum(1 for r in rs if r["oos"].get("ci_excludes_zero") and (r["oos"].get("total") or 0) > 0)),
+        ("單 lane 通過", lambda rs: "%d%s" % (sum(1 for r in rs if r.get("lane_pass") is True),
+                                           "(待 placebo)" if p95l is None else "")),
+    ):
+        L.append("| %s | %s | %s |" % (label, fn([r for r in valid if r.get("cohort") == "baseline"]),
+                                      fn([r for r in valid if r.get("cohort") == "new"])))
+    L.append("")
+    L.append("| placebo 門檻 | 數值 |")
+    L.append("|---|---|")
+    if null:
+        L.append("| 次數 | %d |" % null.get("n_runs"))
+        L.append("| 單 lane:純運氣最大 t 的 p95 / p99 | %s / %s |" % (_f(p95l, "%.2f"), _f(null.get("p99_lane_max_t"), "%.2f")))
+        L.append("| 家族:純運氣最大 t 的 p95 / p99 | %s / %s |" % (_f(p95f, "%.2f"), _f(null.get("p99_family_max_t"), "%.2f")))
+    else:
+        L.append("| 狀態 | 未跑:%s |" % null_reason)
+    bad = [r for r in valid if r.get("recon_ok") is False]
+    if bad:
+        L.append("")
+        L.append("⚠ 交易重建與走查不一致 %d 列(家族層與資金費調整對這些列不可信):%s" % (
+            len(bad), "、".join("%s|%s|%s" % (r["symbol"], r["interval"], r["strategy"]) for r in bad[:8])))
+    L.append("")
+    L.append("## 家族層(同一把策略跨標的合成每日損益;R = 停損距離為單位)")
+    L.append("")
+    L.append("| 策略 | 週期 | 組別 | lane 數 | 交易筆數 | 正報酬 lane | 總 R | 每年 R | t | 扣資金費後總 R | 扣後 t | p 值 | 通過 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for key, f in sorted(fams.items(), key=lambda kv: -kv[1]["t"]):
+        L.append("| %s | %s | %s | %d | %d | %d/%d | %+.1f | %s | %.2f | %+.1f | %.2f | %s | %s |" % (
+            f["strategy"], f["interval"], "新" if f["cohort"] == "new" else "對照", f["n_lanes"], f["n_trades"],
+            round(f["frac_lanes_pos"] * f["n_lanes"]), f["n_lanes"], f["total_R"], _f(f.get("R_per_year"), "%+.1f"),
+            f["t"], f["total_R_after_funding"], f["t_after_funding"], _f(f.get("null_p"), "%.2f"), _MARK[f.get("pass")]))
+    L.append("")
+    L.append("## 新策略逐 lane")
+    L.append("")
+    L.append("| 策略 | lane | 週期 | 年 | OOS 筆 | t | 總報酬 | 每筆 EV | CI 排除 0 | 折 | 總 R | 扣資金費後總報酬 | 永續 筆 / 總報酬 / t | 單 lane 通過 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for r in sorted([r for r in valid if r.get("cohort") == "new"], key=lambda r: (r["strategy"], r["interval"], -float(r["oos"]["tstat"]))):
+        o, wf, pc, tr = r["oos"], r.get("wf") or {}, r.get("perp_check") or {}, r.get("trades") or []
+        L.append("| %s | %s | %s | %.1f | %d | %.2f | %+.1f%% | %+.3f%% | %s | %s/%s | %s | %s | %s | %s |" % (
+            r["strategy"], r["symbol"], r["interval"], r.get("years") or 0, o["n"], o["tstat"], o["total"] * 100, o["ev"] * 100,
+            "✓" if o.get("ci_excludes_zero") else "✗", wf.get("folds_valid"), wf.get("folds"),
+            _f(sum(t["R"] for t in tr) if tr else None, "%+.1f"),
+            _f(sum(t["net_f"] for t in tr) * 100 if tr else None, "%+.1f%%"),
+            ("%d / %+.1f%% / %.2f" % (pc["n"], pc["total"] * 100, pc["t"])) if pc else "-", _MARK[r.get("lane_pass")]))
+    L.append("")
+    L.append("## 對照組依 t 排序前 12 列(既有策略搬到 4h / 1d)")
+    L.append("")
+    L.append("| 策略 | lane | 週期 | OOS 筆 | t | 總報酬 | CI 排除 0 | 總 R | 扣資金費後總報酬 | 單 lane 通過 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|")
+    for r in sorted([r for r in valid if r.get("cohort") == "baseline"], key=lambda r: -float(r["oos"]["tstat"]))[:12]:
+        o, tr = r["oos"], r.get("trades") or []
+        L.append("| %s | %s | %s | %d | %.2f | %+.1f%% | %s | %s | %s | %s |" % (
+            r["strategy"], r["symbol"], r["interval"], o["n"], o["tstat"], o["total"] * 100,
+            "✓" if o.get("ci_excludes_zero") else "✗", _f(sum(t["R"] for t in tr) if tr else None, "%+.1f"),
+            _f(sum(t["net_f"] for t in tr) * 100 if tr else None, "%+.1f%%"), _MARK[r.get("lane_pass")]))
+    L.append("")
+    by = {}
+    for r in valid:
+        by.setdefault(r["interval"], []).append(float(r["oos"]["tstat"]))
+    L.append("## 週期對照(所有策略的 t 值中位數)")
+    L.append("")
+    L.append("| 週期 | 列數 | t 中位 | t > 0 的比例 |")
+    L.append("|---|---|---|---|")
+    L.append("| 15m(AR-26,現貨) | 48 | 見 spot_proxy/report.md | |")
+    for k in ("4h", "1d"):
+        if k in by:
+            L.append("| %s | %d | %.2f | %.0f%% |" % (k, len(by[k]), float(np.median(by[k])), 100 * np.mean(np.asarray(by[k]) > 0)))
+    if errors:
+        L.append("")
+        L.append("## 錯誤")
+        L.extend("- %s" % e for e in errors[:30])
+    if elapsed is not None:
+        L.append("")
+        L.append("耗時 %.0f 秒。" % elapsed)
+    return "\n".join(L) + "\n"
+
+
+def write_all(out_dir, rows, fams, null, report):
+    slim = [{k: v for k, v in r.items() if k != "trades"} for r in rows]
+    _atomic_write_text(os.path.join(out_dir, "results.json"), json.dumps(rows, ensure_ascii=False, default=_jd))
+    _atomic_write_text(os.path.join(out_dir, "results.csv"), rows_to_csv(rows))
+    _atomic_write_text(os.path.join(out_dir, "trades.csv"), trades_to_csv(rows))
+    _atomic_write_text(os.path.join(out_dir, "families.json"), json.dumps(fams, ensure_ascii=False, indent=1, default=_jd))
+    _atomic_write_text(os.path.join(out_dir, "report.md"), report)
+    return slim
+
+
+def run(lanes=None, workers=4, placebo_runs=0, seed=12345, out_dir=OUT_DIR, intraday_root=None, yahoo_root=None,
+        perp_cache=None, report_only=False, strategies=None, log=print):
+    lanes = list(lanes or LANES)
+    cfg = make_lab_cfg(qr_data.CONFIG, lanes)
+    strategies = strategies or lab_strategies()
+    perp_cache = perp_cache or os.path.join(HERE, qr_data.CONFIG.get("cache_dir", "data_cache"))
+    slip = qr_engine._load_slippage_table(dict(qr_data.CONFIG))
+    min_oos = int(cfg["min_trades_oos"])
+    t0 = time.time()
+    errors = []
+    plan = None
+    if report_only:
+        rows = json.load(open(os.path.join(out_dir, "results.json"), encoding="utf-8"))
+        for r in rows:
+            r["win"] = tuple(r["win"])
+    else:
+        plan, missing = build_plan(lanes, cfg, strategies, slip, intraday_root, yahoo_root, log=log)
+        errors += ["缺資料 %s" % m for m in missing]
+        if not plan:
+            log("[錯誤] 沒有任何 lane 可跑")
+            return None
+        log("[走查] %d lanes、%d 個 (lane, 策略) 組合、workers=%d" % (len(plan), sum(len(p[3]) for p in plan), workers))
+        rows, errs = run_real(plan, workers=workers, log=log)
+        errors += errs
+    null_path = os.path.join(out_dir, "placebo_null.json")
+    null, null_reason = None, None
+    if placebo_runs and int(placebo_runs) > 0:
+        if plan is None:
+            plan, _m = build_plan(lanes, cfg, strategies, slip, intraday_root, yahoo_root, log=log)
+        log("[placebo] %d runs × %d lanes" % (int(placebo_runs), len(plan)))
+        null = run_null(plan, int(placebo_runs), seed, workers=workers, min_oos=min_oos, log=log)
+        null.update(schema=1, kind="strategy_lab_null", generated_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    lanes=[lane_key(l) for l in lanes], strategies=sorted(strategies), cfg_fingerprint=PG.cfg_fingerprint(cfg))
+        _atomic_write_text(null_path, json.dumps(null, ensure_ascii=False, indent=1, default=_jd))
+    elif os.path.exists(null_path):
+        try:
+            null = json.load(open(null_path, encoding="utf-8"))
+            if sorted(null.get("lanes") or []) != sorted(lane_key(l) for l in lanes) \
+                    or sorted(null.get("strategies") or []) != sorted(strategies) \
+                    or null.get("cfg_fingerprint") != PG.cfg_fingerprint(cfg):
+                null, null_reason = None, "既有 null 的 lane / 策略 / cfg 與本次不同 → 需重跑 placebo"
+        except Exception as e:
+            null, null_reason = None, "null 檔讀取失敗(%s)" % type(e).__name__
+    else:
+        null_reason = "尚未跑 placebo(--placebo-runs N)"
+    fcache = {}
+    for r in rows:
+        if r["perp"] not in fcache:
+            fcache[r["perp"]] = funding_daily(r["perp"], perp_cache)
+        r["fund_daily"] = fcache[r["perp"]]
+        apply_funding(r.get("trades") or [], r["fund_daily"])
+        if not report_only:
+            spec = strategies.get(r["strategy"])
+            try:
+                cfg_s = strategy_cfg(PG.lane_cfg(cfg, r["perp"], r["interval"], slip), spec)
+                r["perp_check"] = perp_check(r, spec, cfg_s, perp_cache) if spec else None
+            except Exception as e:
+                r["perp_check"] = None
+                errors.append("永續對照 %s|%s|%s: %s" % (r["symbol"], r["interval"], r["strategy"], type(e).__name__))
+    fams = build_families(rows)
+    rows, fams = judge(rows, fams, null, min_oos)
+    report = render(rows, fams, null, null_reason, errors, cfg, elapsed=time.time() - t0)
+    write_all(out_dir, rows, fams, null, report)
+    return dict(rows=rows, families=fams, null=null, null_reason=null_reason, errors=errors, report=report)
+
+
+def _syn_lane(n, seed, step_ms, trend=0.0, vol=0.006, t0="2012-01-02"):
+    rng = np.random.default_rng(seed)
+    t = _ms(t0)
+    rows, p, k = [], 100.0, 0
+    while len(rows) < n:
+        if ((t // DAY_MS) + 3) % 7 >= 5:
+            t += step_ms
+            continue
+        c = max(1.0, p * math.exp(rng.normal(trend * math.sin(k / 250.0), vol)))
+        rows.append((t, p, max(p, c) * (1 + abs(rng.normal(0, 0.001))), min(p, c) * (1 - abs(rng.normal(0, 0.001))), c, 0.0,
+                     t + step_ms - 1))
+        p, t, k = c, t + step_ms, k + 1
+    return pd.DataFrame(rows, columns=SI.CANON_COLS)
+
+
+def selftest():
+    results = []
+
+    def check(name, ok, detail=""):
+        results.append((name, bool(ok)))
+        print(("  ✓ " if ok else "  ✗ ") + name + (("  " + str(detail)) if detail and not ok else ""))
+
+    base = qr_data.CONFIG
+    strategies = lab_strategies()
+    check("策略集合:8 對照 + 3 新,無資金費家族", sum(1 for s in strategies.values() if s["cohort"] == "baseline") == 8
+          and sum(1 for s in strategies.values() if s["cohort"] == "new") == 3 and "funding_fade" not in strategies)
+    check("LANES:對應永續都在研究 CONFIG.symbols、週期 ⊆ {4h, 1d}、無重複",
+          all(l["perp"] in base["symbols"] and l["interval"] in INTERVALS for l in LANES)
+          and len({lane_key(l) for l in LANES}) == len(LANES))
+    gold4 = dict(name="HD_XAUUSD", perp="XAUUSDT", interval="4h")
+    qqq1 = dict(name="YH_QQQ", perp="QQQUSDT", interval="1d")
+    nsx4 = dict(name="HD_NSXUSD", perp="QQQUSDT", interval="4h")
+    check("適用性以永續資產類別判定:黃金 4h 跑 tsmom、不跑 dip_long / turn_of_month",
+          set(lane_strategies(strategies, gold4)) - set(qr_strategies.STRATEGIES) == {"tsmom"})
+    check("QQQ 1d 三把新策略都跑;那斯達克 4h 不跑 turn_of_month",
+          set(lane_strategies(strategies, qqq1)) - set(qr_strategies.STRATEGIES) == {"tsmom", "dip_long", "turn_of_month"}
+          and "turn_of_month" not in lane_strategies(strategies, nsx4) and "dip_long" in lane_strategies(strategies, nsx4))
+    check("失敗注入:拿代理名稱判類別會把黃金當股票(所以必須用永續)", qr_strategies.asset_class_of("HD_XAUUSD") != "metal"
+          and qr_strategies.asset_class_of("XAUUSDT") == "metal")
+    cfg = make_lab_cfg(base, [gold4, qqq1])
+    cl = PG.lane_cfg(cfg, "QQQUSDT", "1d", {})
+    check("lab cfg:無資金費 / 無流動性閘 / 其餘同 CONFIG;1d 時間停損 = 引擎預設",
+          cfg["use_funding"] is False and cfg["universe_gate"] is False and cfg["taker_fee"] == base["taker_fee"]
+          and cl["max_hold_bars"] == base["max_hold_bars"])
+    check("strategy_cfg:turn_of_month 覆寫為 3、其餘回同一物件",
+          strategy_cfg(cl, strategies["turn_of_month"])["max_hold_bars"] == 3 and strategy_cfg(cl, strategies["tsmom"]) is cl)
+
+    df = _syn_lane(3000, 21, DAY_MS, trend=0.002, vol=0.012)
+    dfp, _fl, _qa = PG._prepare(df, None, None, "YH_TEST", "1d", cl)
+    ok_all, n_checked = True, 0
+    for nm in ("tsmom", "donchian", "turn_of_month", "dip_long"):
+        cfg_s = strategy_cfg(cl, strategies[nm])
+        res = qr_engine.walkforward(dfp, nm, strategies[nm], cfg_s, None)
+        tr, ok = oos_trades(dfp, strategies[nm], cfg_s, res)
+        if res and res.get("validation_status") == "VALID":
+            n_checked += 1
+            ok_all &= ok and len(tr) == res["oos"]["n"] and abs(sum(t["net"] for t in tr) - res["oos"]["total"]) < 1e-9
+            if nm == "turn_of_month":
+                hold = max((t["exit_time"] - t["entry_time"]) / DAY_MS for t in tr)
+                ok_all &= hold <= 7.01
+    check("OOS 交易重建與走查逐筆一致(筆數、總報酬);turn_of_month 持有 ≤ 4 交易日", ok_all and n_checked >= 3, n_checked)
+    res = qr_engine.walkforward(dfp, "tsmom", strategies["tsmom"], cl, None)
+    tr, _ok = oos_trades(dfp, strategies["tsmom"], cl, res)
+    t0_ = tr[0]
+    check("R = 淨報酬 ÷ 停損距離", abs(t0_["R"] - t0_["net"] / t0_["stop_frac"]) < 1e-12 and t0_["stop_frac"] > 0)
+    bad = dict(res, wf=dict(res["wf"], fold_params=[dict(fp, oos_n=(fp.get("oos_n") or 0) + 1) for fp in res["wf"]["fold_params"]]))
+    check("失敗注入:走查紀錄被竄改 → 重建回報不一致", oos_trades(dfp, strategies["tsmom"], cl, bad)[1] is False)
+
+    pf = pooled_family([(0, 9, {1: 2.0, 5: -1.0}), (0, 9, {1: 1.0})])
+    port = np.array([0, 1.5, 0, 0, 0, -0.5, 0, 0, 0, 0.0])
+    check("pooled_family:每日取平均再算 t(手算)", pf and abs(pf["t"] - t_of(port)) < 1e-12 and abs(pf["total_R"] - 2.0) < 1e-12
+          and pf["n_days"] == 10, pf)
+    pf2 = pooled_family([(0, 4, {1: 1.0}), (3, 9, {8: 1.0})])
+    check("pooled_family:OOS 窗不同 → 只在各自窗內算分母", pf2["n_days"] == 10 and abs(pf2["mean_R_per_day"] - 0.2) < 1e-12, pf2)
+    check("pooled_family:空 → None", pooled_family([]) is None)
+
+    trs = apply_funding([dict(entry_time=0, exit_time=10 * DAY_MS, side=1, net=0.02, stop_frac=0.04, R=0.5),
+                         dict(entry_time=0, exit_time=10 * DAY_MS, side=-1, net=0.02, stop_frac=0.04, R=0.5)], 0.0005)
+    check("資金費:費率為正 → 做多付、做空收(10 天 × 0.05%)", abs(trs[0]["net_f"] - 0.015) < 1e-12 and abs(trs[1]["net_f"] - 0.025) < 1e-12
+          and abs(trs[0]["R_f"] - 0.375) < 1e-12)
+    check("資金費:無資料 → 不調整", apply_funding([dict(entry_time=0, exit_time=DAY_MS, side=1, net=0.01, stop_frac=0.02, R=0.5)], None)[0]["net_f"] == 0.01)
+
+    check("null_p:經驗 p 值", abs(null_p(2.0, [1.0, 2.5, 0.5]) - 0.5) < 1e-12 and null_p(2.0, []) is None)
+    fam = dict(t=3.0, total_R=10.0, frac_lanes_pos=0.6)
+    check("family_pass 決策表", family_pass(fam, 2.5) is True and family_pass(fam, 3.5) is False and family_pass(fam, None) is None
+          and family_pass(dict(fam, frac_lanes_pos=0.4), 2.5) is False and family_pass(dict(fam, total_R=-1.0), None) is False)
+
+    tmp = tempfile.mkdtemp(prefix="strategy_lab_")
+    try:
+        iroot, yroot, cache, out = (os.path.join(tmp, x) for x in ("intraday", "yahoo", "perp", "out"))
+        for d_ in (iroot, yroot, cache):
+            os.makedirs(d_)
+        _syn_lane(2600, 31, 14_400_000, trend=0.001, vol=0.005).to_csv(SI.intraday_path("HD_XAUUSD", "4h", iroot), index=False)
+        _syn_lane(2600, 32, DAY_MS, trend=0.002, vol=0.012, t0="2005-01-03").to_csv(os.path.join(yroot, "QQQ_1d.csv"), index=False)
+        h = _syn_lane(24 * 200, 33, 3_600_000, vol=0.003, t0="2026-01-05")
+        h.to_csv(os.path.join(cache, "kl_QQQUSDT_1h_720d.csv"), index=False)
+        pd.DataFrame(dict(fundingTime=[_ms("2026-01-05") + i * 8 * 3_600_000 for i in range(300)],
+                          fundingRate=[0.0001] * 300)).to_csv(os.path.join(cache, "fund_QQQUSDT_720d.csv"), index=False)
+        lanes = [dict(name="HD_XAUUSD", perp="XAUUSDT", interval="4h", src="intraday"),
+                 dict(name="YH_QQQ", perp="QQQUSDT", interval="1d", src="yahoo", ticker="QQQ")]
+        strat = {k: strategies[k] for k in ("donchian", "tsmom", "dip_long", "turn_of_month")}
+        logs = []
+        res = run(lanes=lanes, workers=1, placebo_runs=2, seed=7, out_dir=out, intraday_root=iroot, yahoo_root=yroot,
+                  perp_cache=cache, strategies=strat, log=logs.append)
+        rows = res["rows"]
+        got = sorted((r["symbol"], r["strategy"]) for r in rows)
+        check("端到端:黃金 4h 跑 2 把、QQQ 1d 跑 4 把",
+              got == sorted([("HD_XAUUSD", "donchian"), ("HD_XAUUSD", "tsmom"), ("YH_QQQ", "donchian"), ("YH_QQQ", "tsmom"),
+                             ("YH_QQQ", "dip_long"), ("YH_QQQ", "turn_of_month")]), got)
+        check("端到端:每列帶 cohort / perp / asset_class / 假設;黃金為 metal",
+              all(r.get("cohort") and r.get("perp") and r.get("hypothesis") for r in rows)
+              and {r["asset_class"] for r in rows if r["symbol"] == "HD_XAUUSD"} == {"metal"})
+        check("端到端:重建全部一致", all(r.get("recon_ok") for r in rows))
+        check("端到端:QQQ 有資金費(0.03%/日)、黃金無快取 → None",
+              all(abs(r["fund_daily"] - 0.0003) < 1e-9 for r in rows if r["symbol"] == "YH_QQQ")
+              and all(r["fund_daily"] is None for r in rows if r["symbol"] == "HD_XAUUSD"))
+        check("端到端:QQQ 有永續對照(含資金費)、黃金無永續快取 → None",
+              all((r.get("perp_check") or {}).get("funding_included") for r in rows if r["symbol"] == "YH_QQQ" and r["validation_status"] == "VALID")
+              and all(r.get("perp_check") is None for r in rows if r["symbol"] == "HD_XAUUSD"))
+        check("端到端:placebo 2 次、兩種門檻都有值、家族已判定",
+              res["null"]["n_runs"] == 2 and res["null"]["p95_lane_max_t"] is not None and res["null"]["p95_family_max_t"] is not None
+              and all(f.get("pass") in (True, False) for f in res["families"].values()))
+        check("端到端:家族鍵 = 策略|週期", set(res["families"]) <= {"donchian|4h", "tsmom|4h", "donchian|1d", "tsmom|1d", "dip_long|1d", "turn_of_month|1d"}
+              and len(res["families"]) >= 4, list(res["families"]))
+        check("端到端:輸出 6 檔齊、無 .tmp",
+              all(os.path.exists(os.path.join(out, f)) for f in ("results.json", "results.csv", "trades.csv", "families.json", "placebo_null.json", "report.md"))
+              and not [x for x in os.listdir(out) if ".tmp." in x])
+        r2 = run(lanes=lanes, out_dir=out, intraday_root=iroot, yahoo_root=yroot, perp_cache=cache, strategies=strat,
+                 report_only=True, log=logs.append)
+        check("--report-only:同列數、沿用 null、家族 t 相同",
+              len(r2["rows"]) == len(rows) and r2["null"] is not None
+              and all(abs(r2["families"][k]["t"] - res["families"][k]["t"]) < 1e-9 for k in res["families"]))
+        r3 = run(lanes=lanes[:1], out_dir=out, intraday_root=iroot, yahoo_root=yroot, perp_cache=cache, strategies=strat,
+                 report_only=True, log=logs.append)
+        check("null 的 lane 集合不同 → 不沿用並說明", r3["null"] is None and "不同" in (r3["null_reason"] or ""))
+        pb = perp_bars("QQQUSDT", "1d", cache)
+        check("永續轉 K:剔除週末、UTC 對齊", pb is not None and ((pb["open_time"].values // DAY_MS + 3) % 7 < 5).all()
+              and (pb["open_time"] % DAY_MS == 0).all())
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    n_ok = sum(1 for _, ok in results if ok)
+    print("\nstrategy_lab: %d/%d 通過" % (n_ok, len(results)))
+    return 0 if n_ok == len(results) else 1
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="日線級新策略實驗室(4h / 1d 現貨長歷史;report-only)")
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--placebo-runs", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=12345)
+    ap.add_argument("--out-dir", default=OUT_DIR)
+    ap.add_argument("--report-only", action="store_true")
+    ap.add_argument("--selftest", action="store_true")
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return selftest()
+    res = run(workers=a.workers, placebo_runs=a.placebo_runs, seed=a.seed, out_dir=a.out_dir, report_only=a.report_only)
+    if res is None:
+        return 1
+    print("")
+    print(res["report"])
+    print("[寫出] %s" % a.out_dir)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

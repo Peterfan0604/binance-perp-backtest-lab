@@ -30,8 +30,9 @@ SPOT_ROOT = os.path.join(HERE, "spot_cache")
 INTRADAY_DIR = os.path.join(SPOT_ROOT, "intraday")
 RAW_HD_DIR = os.path.join(SPOT_ROOT, "raw_histdata")
 CANON_COLS = ["open_time", "open", "high", "low", "close", "volume", "close_time"]
-STEP_MS = {"15m": 900_000, "1h": 3_600_000}
+STEP_MS = {"15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}
 INTERVALS = ("15m", "1h")
+DAY_MS = 86_400_000
 HD_TZ_OFFSET_MS = 5 * 3_600_000
 HD_TZ_OFFSET_SUMMER_MS = 4 * 3_600_000
 MAX_GAP_DAYS = 14
@@ -85,12 +86,15 @@ def parse_histdata_m1(text):
     return out
 
 
-def resample_bars(m1, interval):
+def resample_bars(m1, interval, merge_sunday=True):
     step = STEP_MS[interval]
     if m1 is None or not len(m1):
         return pd.DataFrame(columns=CANON_COLS)
     d = m1.sort_values("open_time", kind="mergesort").drop_duplicates("open_time", keep="last")
     key = (d["open_time"].values.astype("int64") // step) * step
+    if interval == "1d" and merge_sunday:
+        wd = ((key // DAY_MS) + 3) % 7
+        key = np.where(wd == 6, key + DAY_MS, key)
     g = d.groupby(key, sort=True)
     out = pd.DataFrame(dict(open=g["open"].first(), high=g["high"].max(), low=g["low"].min(),
                             close=g["close"].last(), volume=g["volume"].sum().astype(float)))
@@ -341,31 +345,37 @@ def qa_bars(df, interval):
                 n_price_anomaly=k.get("n_price_anomaly"), missing_bars=k.get("missing_bars"))
 
 
-def build_proxy(name, spec, session=None, offline=False, root=None, raw_dir=None, now_utc=None, getter=None, log=print):
+def build_proxy(name, spec, session=None, offline=False, root=None, raw_dir=None, now_utc=None, getter=None, log=print,
+                intervals=None):
     now_utc = now_utc or datetime.now(timezone.utc)
     root = root or INTRADAY_DIR
+    ivs = tuple(intervals or INTERVALS)
+    for _iv in ivs:
+        if _iv not in STEP_MS:
+            raise ValueError("unknown interval %r(支援 %s)" % (_iv, sorted(STEP_MS)))
     summ = dict(name=name, source=spec["source"], pair=spec["pair"], perp=spec["perp"], intervals={})
     if spec["source"] == "histdata":
         m1, used, missing = load_hd_m1(spec["pair"], spec["start_year"], now_utc, session=session,
                                        offline=offline, raw_dir=raw_dir, log=log)
         summ.update(periods_used=used, periods_missing=missing, n_m1=int(len(m1)))
-        full = {itv: resample_bars(m1, itv) for itv in INTERVALS}
+        full = {itv: resample_bars(m1, itv) for itv in ivs}
         bars = {}
         full_path = os.path.join(root, "%s_1h.full.csv" % name)
-        for itv in INTERVALS:
+        for itv in ivs:
             bars[itv], seg = longest_segment(full[itv])
             summ.setdefault("segments", {})[itv] = seg
-        if len((summ["segments"]["1h"] or {}).get("segments") or []) > 1:
-            _atomic_write_df(full_path, full["1h"])
-            summ["full_1h_for_alignment"] = os.path.basename(full_path)
-        elif os.path.exists(full_path):
-            os.remove(full_path)
+        if "1h" in ivs:
+            if len((summ["segments"]["1h"] or {}).get("segments") or []) > 1:
+                _atomic_write_df(full_path, full["1h"])
+                summ["full_1h_for_alignment"] = os.path.basename(full_path)
+            elif os.path.exists(full_path):
+                os.remove(full_path)
     elif spec["source"] == "binance_spot":
         if offline:
             log("    [%s] offline:幣安現貨不重建(沿用既有檔)" % name)
             return dict(summ, skipped="offline")
         bars = {}
-        for itv in INTERVALS:
+        for itv in ivs:
             bars[itv] = fetch_binance_spot(spec["pair"], itv, spec["start_ms"], existing=load_intraday(name, itv, root),
                                            getter=getter, log=log)
     else:
@@ -393,7 +403,20 @@ def build_proxy(name, spec, session=None, offline=False, root=None, raw_dir=None
                              if spec["source"] == "histdata" else "幣安現貨 base 成交量"),
                 governance="研究輔助(閘門 A:型態 edge 存在性);不餵排名/晉升;Champion/qr_core/CONFIG 未動",
                 built_utc=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"))
-    _atomic_write_json(os.path.join(root, "%s.provenance.json" % name), prov)
+    prov_path = os.path.join(root, "%s.provenance.json" % name)
+    try:
+        with open(prov_path, encoding="utf-8") as f:
+            old = json.load(f)
+        merged_iv = dict(old.get("intervals") or {})
+        merged_iv.update(prov["intervals"])
+        merged_seg = dict(old.get("segments") or {})
+        merged_seg.update(prov.get("segments") or {})
+        prov = dict(prov, intervals=merged_iv, segments=merged_seg)
+        if "full_1h_for_alignment" in old and "1h" not in ivs:
+            prov["full_1h_for_alignment"] = old["full_1h_for_alignment"]
+    except Exception:
+        pass
+    _atomic_write_json(prov_path, prov)
     return summ
 
 
@@ -417,7 +440,8 @@ def print_summary(summ):
                 "%02d:00(%.0f%%)" % (s["hour_utc"], s["frac_days"] * 100) if s else "-"))
     if summ.get("periods_missing"):
         print("  %-12s     缺期:%s" % ("", ", ".join(summ["periods_missing"])))
-    seg = (summ.get("segments") or {}).get("1h") or {}
+    _segs = summ.get("segments") or {}
+    seg = _segs.get("1h") or (next(iter(_segs.values())) if _segs else {})
     if len(seg.get("segments") or []) > 1:
         print("  %-12s     資料有空洞 → 研究只用最長連續段 %s;各段:%s" % (
             "", seg["segments"][seg["kept"]]["first"] + " ~ " + seg["segments"][seg["kept"]]["last"],
@@ -487,6 +511,20 @@ def selftest():
     bg = resample_bars(gap, "1h")
     check("休市一小時 → 不補空棒(只 2 根)", len(bg) == 2, len(bg))
     check("canonical schema", list(b1.columns) == CANON_COLS)
+    wk = parse_histdata_m1(_hd_text("2012-01-05 00:00:00", 60 * 24 * 1))
+    b4 = resample_bars(wk, "4h")
+    check("4h:對齊 UTC 4 小時格、OHLC 合法", (b4["open_time"] % STEP_MS["4h"] == 0).all()
+          and (b4["high"] >= b4[["open", "close"]].max(axis=1)).all() and len(b4) == 7, len(b4))
+    sun = parse_histdata_m1(_hd_text("2012-01-08 17:00:00", 60 * 26))
+    d1 = resample_bars(sun, "1d")
+    d1_raw = resample_bars(sun, "1d", merge_sunday=False)
+    mon0 = int(pd.Timestamp("2012-01-09", tz="UTC").value // 1_000_000)
+    check("1d:週日殘段併入週一(1 根、open_time = 週一 00:00Z、開盤 = 週日第一筆)",
+          len(d1) == 1 and int(d1["open_time"].iloc[0]) == mon0 and abs(d1["open"].iloc[0] - sun["open"].iloc[0]) < 1e-12,
+          (len(d1), list(d1["open_time"])))
+    check("1d:merge_sunday=False → 2 根(失敗注入對照)", len(d1_raw) == 2, len(d1_raw))
+    check("1d:併入後 high/low 涵蓋兩天", abs(d1["high"].iloc[0] - sun["high"].max()) < 1e-12
+          and abs(d1["low"].iloc[0] - sun["low"].min()) < 1e-12)
 
     t_ = np.array([0, 1, 2, 10, 11, 40, 41, 42], dtype="int64") * 86_400_000
     dseg = pd.DataFrame(dict(open_time=t_))
@@ -601,6 +639,7 @@ def main(argv=None):
     ap.add_argument("--fetch", action="store_true", help="下載缺的原始檔(當年月檔重抓)→ 重建 → QA → 寫檔")
     ap.add_argument("--rebuild", action="store_true", help="不連網:只用 raw_histdata/ 既有 zip 重建(幣安現貨不動)")
     ap.add_argument("--names", help="逗號分隔代理名(預設全部)")
+    ap.add_argument("--intervals", nargs="+", help="建檔週期(預設 15m 1h;可選 4h 1d)")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args(argv)
     if a.selftest:
@@ -628,7 +667,8 @@ def main(argv=None):
     for nm in names:
         print("[%s] %s %s → 永續 %s" % (nm, PROXIES[nm]["source"], PROXIES[nm]["pair"], PROXIES[nm]["perp"]), flush=True)
         try:
-            s = build_proxy(nm, PROXIES[nm], session=session, offline=bool(a.rebuild and not a.fetch))
+            s = build_proxy(nm, PROXIES[nm], session=session, offline=bool(a.rebuild and not a.fetch),
+                            intervals=a.intervals)
             print_summary(s)
             if s.get("skipped") or all(i.get("written") for i in s["intervals"].values()):
                 n_ok += 1

@@ -148,6 +148,14 @@ def main():
     steps.append(("Gate29 spot_proxy_research", rc == 0,
                   _sentinel(out, r"spot_proxy_research:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
 
+    rc, out, err, dt = _run(["qr_strategies_v2.py", "--selftest"])
+    steps.append(("Gate30 strategies_v2", rc == 0,
+                  _sentinel(out, r"strategies_v2:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["strategy_lab.py", "--selftest"])
+    steps.append(("Gate31 strategy_lab", rc == 0,
+                  _sentinel(out, r"strategy_lab:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
     rc, out, err, dt = _run(["verify_integrity.py"])
     steps.append(("Anchor verify_integrity", rc == 0,
                   _sentinel(out, r"(PASS|FAIL)") or ("rc=%d" % rc), dt))

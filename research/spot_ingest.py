@@ -26,6 +26,8 @@ SYMBOL_MAP = {
     "MSFTUSDT":  dict(underlying="MSFT",  tier="A", note="Microsoft"),
     "LRCXUSDT":  dict(underlying="LRCX",  tier="A", note="Lam Research"),
     "INTCUSDT":  dict(underlying="INTC",  tier="A", note="Intel"),
+    "NVDAUSDT":  dict(underlying="NVDA",  tier="A", note="Nvidia(2026-09-30 加:B 層 universe,日線級策略用)"),
+    "QQQUSDT":   dict(underlying="QQQ",   tier="A", note="Invesco QQQ(那斯達克100 ETF;2026-09-30 加)"),
     "COHRUSDT":  dict(underlying="COHR",  tier="B", note="Coherent"),
     "COINUSDT":  dict(underlying="COIN",  tier="B", note="Coinbase (2021+)"),
     "SOXLUSDT":  dict(underlying="SOXL",  tier="C", note="3x 槓桿半導 ETF — 路徑相依、非單一標的 → skip v1"),
