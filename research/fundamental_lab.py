@@ -20,6 +20,8 @@ from datetime import date, datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
+from pandas.tseries.holiday import (AbstractHolidayCalendar, GoodFriday, Holiday, USLaborDay, USMartinLutherKingJr,
+                                    USMemorialDay, USPresidentsDay, USThanksgivingDay, nearest_workday)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -30,16 +32,26 @@ CACHE = os.path.join(HERE, "spot_cache", "fundamental")
 ANN = 252
 COST = 0.0007
 NW_LAG = 21
-MIN_SHIFT = 252
+MIN_SHIFT = 1
 ROLL_LEAD = 5
+MAX_STALE = 5
+DECISIVE = 0.002
 MEDIAN_WIN = 1260
 MEDIAN_MIN = 252
+BLOCK_YEARS = 5
+BLOCK_ANCHOR = 2007
 OIL_POSTPUB = "2007-01-01"
-METHOD_VERSION = "fundamental_lab-1"
+METHOD_VERSION = "fundamental_lab-2"
 EIA_URL = "https://www.eia.gov/dnav/pet/hist/RCLC%dD.htm"
 FRED_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
 YAHOO_TICKERS = ["GLD", "CL=F", "CLX26.NYM", "CLZ26.NYM"]
 PERP_SYMBOLS = ["CLUSDT"]
+SPECIAL_CLOSURES = ("1985-09-27", "1994-04-27", "2001-09-11", "2001-09-12", "2001-09-13", "2001-09-14", "2004-06-11",
+                    "2007-01-02", "2012-10-29", "2012-10-30", "2018-12-05")
+PREREG = dict(n_runs=1000, seed=777, data={
+    "eia_wti_futures.csv": "8e65608944a58c7378f8deb5b556d1ee129ffe37ff7b5008f462fbe810ea3e9a",
+    "yahoo_GLD.csv": "4f37d3d2946f9614f778629ccb0ae7b4bec4ad971ce73d8d6921728115e5c4a6",
+    "fred_DFII10.csv": "12ada82fad6f807cf98eca85633f6825c280b1e5b61f9c62025fa87c4376eead"})
 
 FAMILIES = {
     "oil_curve": dict(
@@ -154,77 +166,145 @@ def parse_fred_csv(text):
     return s
 
 
-def expiry_indices(dates):
-    dates = np.asarray(dates, dtype="datetime64[D]")
-    out = []
-    if not len(dates):
-        return out
-    m0, m1 = dates[0].astype("datetime64[M]"), dates[-1].astype("datetime64[M]")
-    for m in np.arange(m0, m1 + 1):
-        d25 = m.astype("datetime64[D]") + 24
-        if d25 > dates[-1]:
-            continue
-        i = int(np.searchsorted(dates, d25))
-        e = (i - 3) if (i < len(dates) and dates[i] == d25) else (i - 4)
-        if e >= 0 and dates[e].astype("datetime64[M]") == m:
-            out.append(e)
-    return out
+class _ExchangeHolidays(AbstractHolidayCalendar):
+    rules = [Holiday("NewYear", month=1, day=1, observance=nearest_workday), USMartinLutherKingJr, USPresidentsDay, GoodFriday,
+             USMemorialDay, Holiday("Juneteenth", month=6, day=19, start_date="2022-06-19", observance=nearest_workday),
+             Holiday("July4", month=7, day=4, observance=nearest_workday), USLaborDay, USThanksgivingDay,
+             Holiday("Christmas", month=12, day=25, observance=nearest_workday)]
 
 
-def build_oil_series(df, roll_lead=ROLL_LEAD, max_stale=5):
-    dates = df.index.values.astype("datetime64[D]")
-    n = len(dates)
+def standard_holidays(start, end):
+    hs = _ExchangeHolidays().holidays(pd.Timestamp(start), pd.Timestamp(end))
+    return {h for h in hs if not (h.month == 1 and 15 <= h.day <= 21 and h.year < 1998)}
+
+
+def _is_bridge(d):
+    if d.month == 11 and d.weekday() == 4 and 23 <= d.day <= 29:
+        return True
+    if d.month == 12 and d.day in (24, 26, 31):
+        return True
+    if d.month == 1 and d.day == 2:
+        return True
+    return d.month == 7 and d.day in (3, 5)
+
+
+def drop_filler_rows(df):
     F = df[["F1", "F2", "F3", "F4"]].values.astype(float)
-    E = expiry_indices(dates)
-    Ea = np.array(E, dtype=int)
-    is_exp = np.zeros(n, dtype=bool)
-    hold2 = np.zeros(n, dtype=bool)
-    for e in E:
-        is_exp[e] = True
-        hold2[max(0, e - int(roll_lead)):e + 1] = True
-    m = np.searchsorted(Ea, np.arange(n), side="left")
-    held = m + hold2.astype(int)
-    last_px, last_t = {}, {}
-    ret = np.full(n, np.nan)
-    slope = np.full(n, np.nan)
-    stale = np.zeros(n, dtype=int)
-    for t in range(n):
-        c_prev = int(held[t - 1]) if t > 0 else None
-        p0 = last_px.get(c_prev) if t > 0 else None
-        s0 = (t - 1 - last_t[c_prev]) if (t > 0 and c_prev in last_t) else None
-        for k in range(4):
-            v = F[t, k]
-            if np.isfinite(v):
-                last_px[int(m[t]) + k] = v
-                last_t[int(m[t]) + k] = t
-        if t > 0 and p0 is not None and p0 > 0 and s0 is not None and s0 <= max_stale:
-            ret[t] = last_px[c_prev] / p0 - 1.0
-        h = int(held[t])
-        ph, pn = last_px.get(h), last_px.get(h + 1)
-        if ph is not None and pn is not None and ph > 0 and pn > 0:
-            st = max(t - last_t[h], t - last_t[h + 1])
-            stale[t] = st
-            if st <= max_stale:
-                slope[t] = math.log(ph / pn) * 12.0
-    return pd.DataFrame(dict(ret=ret, slope=slope, hold2=hold2, is_exp=is_exp, stale=stale), index=df.index)
+    dup = np.zeros(len(df), dtype=bool)
+    if len(df) > 1:
+        same = (F[1:] == F[:-1]) | (np.isnan(F[1:]) & np.isnan(F[:-1]))
+        dup[1:] = same.all(axis=1) & np.isfinite(F[1:]).any(axis=1)
+    return df[~dup], [str(d)[:10] for d in df.index[dup]]
 
 
-def validate_rolls(df, offsets=(-2, -1, 0, 1, 2)):
-    dates = df.index.values.astype("datetime64[D]")
-    F1, F2, F3 = (df[c].values.astype(float) for c in ("F1", "F2", "F3"))
-    E = expiry_indices(dates)
+def closure_sets(idx):
+    rows = set(idx)
+    base = {h for h in standard_holidays(idx[0], idx[-1]) if h not in rows}
+    base |= {pd.Timestamp(x) for x in SPECIAL_CLOSURES if pd.Timestamp(x) not in rows}
+    absent = [d for d in pd.bdate_range(idx[0], idx[-1]) if d not in rows and d not in base]
+    return base, base | {d for d in absent if _is_bridge(d)}
+
+
+def rule_expiry(year, month, closed):
+    def bd(d):
+        return d.weekday() < 5 and d not in closed
+    d = pd.Timestamp(year=year, month=month, day=25)
+    while not bd(d):
+        d -= pd.Timedelta(days=1)
+    n = 0
+    while n < 3:
+        d -= pd.Timedelta(days=1)
+        if bd(d):
+            n += 1
+    return d
+
+
+def rows_rule_roll(idx, year, month):
+    d25 = pd.Timestamp(year=year, month=month, day=25)
+    i = int(idx.searchsorted(d25))
+    e = (i - 3) if (i < len(idx) and idx[i] == d25) else (i - 4)
+    return (e + 1) if (e >= 0 and e + 1 < len(idx)) else None
+
+
+def continuity_score(lF, t):
+    if t < 1 or t >= len(lF):
+        return float("nan")
+    a, b = lF[t], lF[t - 1]
+    roll = np.array([a[0] - b[1], a[1] - b[2], a[2] - b[3]])
+    stay = np.array([a[1] - b[1], a[2] - b[2], a[3] - b[3]])
+    if np.isfinite(roll).sum() < 2 or np.isfinite(stay).sum() < 2:
+        return float("nan")
+    return float((np.nanmax(stay) - np.nanmin(stay)) - (np.nanmax(roll) - np.nanmin(roll)))
+
+
+def _log_prices(df):
+    F = df[["F1", "F2", "F3", "F4"]].values.astype(float)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        lF = np.where(F > 0, np.log(np.where(F > 0, F, 1.0)), np.nan)
+        bad = np.abs(lF[:, 3] - lF[:, 2]) > 0.15
+    lF[bad, 3] = np.nan
+    return lF
+
+
+def choose_roll_rows(df, calendar="chosen"):
+    idx = df.index
+    lF = _log_prices(df)
+    closed1, closed2 = closure_sets(idx)
+
+    def first_row_after(d):
+        i = int(idx.searchsorted(d, side="right"))
+        return i if i < len(idx) else None
+    out, detail = [], []
+    for p in pd.period_range(idx[0], idx[-1], freq="M"):
+        y, m = p.year, p.month
+        if pd.Timestamp(year=y, month=m, day=25) > idx[-1]:
+            continue
+        c0 = rows_rule_roll(idx, y, m)
+        e1, e2 = rule_expiry(y, m, closed1), rule_expiry(y, m, closed2)
+        c1 = first_row_after(e1) if e1 >= idx[0] else None
+        c2 = first_row_after(e2) if e2 >= idx[0] else None
+        cands = dict(c0=c0, c1=c1, c2=c2)
+        vals = [v for v in cands.values() if v is not None and v >= 1]
+        if len(vals) < 3:
+            continue
+        uniq = sorted(set(vals))
+        if calendar in ("c0", "c1", "c2"):
+            pick, how = cands[calendar], calendar
+        elif len(uniq) == 1:
+            pick, how = uniq[0], "agree"
+        else:
+            sc = {c: continuity_score(lF, c) for c in uniq}
+            fin = {c: s for c, s in sc.items() if np.isfinite(s)}
+            best = max(fin, key=fin.get) if len(fin) == len(uniq) else None
+            if best is not None and fin[best] - max(s for c, s in fin.items() if c != best) >= DECISIVE:
+                pick, how = best, "data"
+            else:
+                counts = {c: vals.count(c) for c in uniq}
+                top = max(counts.values())
+                pick = [c for c in uniq if counts[c] == top][0] if top >= 2 else cands["c2"]
+                how = "majority"
+        out.append(int(pick))
+        detail.append(dict(month=str(p), how=how, pick=str(idx[pick])[:10], c0=str(idx[c0])[:10], c1=str(idx[c1])[:10], c2=str(idx[c2])[:10]))
+    rows = sorted(set(out))
+    if len(rows) != len(out):
+        raise RuntimeError("兩個月份被指到同一個換月列(日曆壞了,fail-loud)")
+    return rows, detail
+
+
+def validate_rolls(df, roll_rows, offsets=(-2, -1, 0, 1, 2)):
+    F = df[["F1", "F2", "F3"]].values.astype(float)
     out = {}
     for off in offsets:
         hit = tot = 0
-        for e in E:
-            t = e + 1 + off
-            if t < 1 or t >= len(dates):
+        for r in roll_rows:
+            t = r + off
+            if t < 1 or t >= len(F):
                 continue
-            v = [F1[t], F1[t - 1], F2[t], F2[t - 1], F3[t - 1]]
+            v = [F[t, 0], F[t - 1, 0], F[t, 1], F[t - 1, 1], F[t - 1, 2]]
             if not all(np.isfinite(v)) or min(v) <= 0:
                 continue
-            d_roll = abs(F1[t] / F2[t - 1] - F2[t] / F3[t - 1])
-            d_stay = abs(F1[t] / F1[t - 1] - F2[t] / F2[t - 1])
+            d_roll = abs(F[t, 0] / F[t - 1, 1] - F[t, 1] / F[t - 1, 2])
+            d_stay = abs(F[t, 0] / F[t - 1, 0] - F[t, 1] / F[t - 1, 1])
             if abs(d_roll - d_stay) < 1e-4:
                 continue
             tot += 1
@@ -237,6 +317,54 @@ def rolls_ok(v):
     z = v.get(0, float("nan"))
     others = [x for k, x in v.items() if k != 0 and np.isfinite(x)]
     return bool(np.isfinite(z) and z >= 0.6 and (not others or z >= 1.5 * max(others)))
+
+
+def build_oil_series(df, roll_rows, roll_lead=ROLL_LEAD, max_stale=MAX_STALE):
+    n = len(df)
+    F = df[["F1", "F2", "F3", "F4"]].values.astype(float)
+    is_roll = np.zeros(n, dtype=bool)
+    is_roll[list(roll_rows)] = True
+    m = np.cumsum(is_roll)
+    hold2 = np.zeros(n, dtype=bool)
+    for r in roll_rows:
+        hold2[max(0, r - 1 - int(roll_lead)):r] = True
+    target = m + hold2.astype(int)
+    ret = np.zeros(n)
+    ret[0] = np.nan
+    slope = np.full(n, np.nan)
+    flat = np.zeros(n, dtype=bool)
+    held, ref = None, None
+    last_px, last_t = {}, {}
+    delayed = 0
+    for t in range(n):
+        today = {}
+        for k in range(4):
+            v = F[t, k]
+            if np.isfinite(v):
+                cid = int(m[t]) + k
+                today[cid] = v
+                last_px[cid], last_t[cid] = v, t
+        if t > 0:
+            if held is None:
+                flat[t] = True
+            elif held in today and ref is not None and ref > 0:
+                ret[t] = today[held] / ref - 1.0
+                ref = today[held]
+        tg = int(target[t])
+        if held is None or held < int(m[t]) or (ref is not None and ref <= 0):
+            held, ref = (tg, today[tg]) if (tg in today and today[tg] > 0) else (None, None)
+        elif tg != held:
+            if tg in today and held in today and today[tg] > 0:
+                held, ref = tg, today[tg]
+            else:
+                delayed += 1
+        h = held if held is not None else tg
+        ph, pn = last_px.get(h), last_px.get(h + 1)
+        if ph is not None and pn is not None and ph > 0 and pn > 0 and (t - last_t[h]) <= max_stale and (t - last_t[h + 1]) <= max_stale:
+            slope[t] = math.log(ph / pn) * 12.0
+    meta = dict(n_roll=int(len(roll_rows)), switch_delayed_rows=int(delayed), flat_rows=int(flat.sum()),
+                slope_nan_rows=int(np.isnan(slope).sum()))
+    return pd.DataFrame(dict(ret=ret, slope=slope, hold2=hold2, is_roll=is_roll, flat=flat), index=df.index), meta
 
 
 def rolling_median_prev(x, win=MEDIAN_WIN, min_periods=MEDIAN_MIN):
@@ -303,26 +431,46 @@ def max_drawdown(x):
     return float(np.max(1.0 - eq / peak)) if len(eq) else 0.0
 
 
-def timing_excess(pos, r, cost_series, pbar=None):
-    pbar = float(np.mean(pos)) if pbar is None else float(pbar)
-    return (pos - pbar) * r - cost_series
+def block_ids(dates):
+    y = np.asarray(dates, dtype="datetime64[Y]").astype(int) + 1970
+    b = np.floor_divide(y - BLOCK_ANCHOR, BLOCK_YEARS)
+    return (b - b.min()).astype(int)
 
 
-def shift_null(pos, r, cost, offsets, lag=NW_LAG):
+def block_demean(pos, bid):
+    cnt = np.bincount(bid)
+    return pos - (np.bincount(bid, weights=pos) / np.maximum(cnt, 1))[bid]
+
+
+def timing_series(pos, r, cost_series, bid):
+    return block_demean(pos, bid) * r - cost_series
+
+
+def half_split(bid):
+    n = len(bid)
+    starts = np.where(np.diff(bid) != 0)[0] + 1
+    if not len(starts):
+        return n // 2
+    return int(starts[np.argmin(np.abs(starts - n / 2.0))])
+
+
+def shift_null(pos, r, cost, offsets, bid, lag=NW_LAG):
     n = len(pos)
     turn = np.abs(pos - np.roll(pos, 1))
+    cnt = np.maximum(np.bincount(bid), 1)
     out = np.empty(len(offsets))
     for i, k in enumerate(offsets):
         k = int(k) % n
-        net = np.roll(pos, k) * r - cost * np.roll(turn, k)
-        out[i] = nw_t(net, lag=lag)
+        pk = np.roll(pos, k)
+        x = (pk - (np.bincount(bid, weights=pk) / cnt)[bid]) * r - cost * np.roll(turn, k)
+        out[i] = nw_t(x, lag=lag)
     return out
 
 
-def draw_offsets(rng, n, n_runs, min_shift=MIN_SHIFT):
+def draw_offsets(u, n, min_shift=MIN_SHIFT):
     if n <= 2 * min_shift + 1:
-        raise RuntimeError("樣本太短(%d 格),無法做 ≥ %d 格的循環平移" % (n, min_shift))
-    return rng.integers(min_shift, n - min_shift, size=int(n_runs))
+        raise RuntimeError("樣本太短(%d 格),無法做循環平移" % n)
+    return (min_shift + np.floor(np.asarray(u) * (n - 2 * min_shift + 1))).astype(int)
 
 
 def evaluate(family, g, dates, r, ind_fn, cost=COST, postpub=None):
@@ -331,13 +479,15 @@ def evaluate(family, g, dates, r, ind_fn, cost=COST, postpub=None):
     sr = strategy_returns(pos, r, cost=cost)
     cid = cfg_id(family, g)
     prim = (g == FAMILIES[family]["primary"])
-    if sr is None or len(sr["net"]) < 3 * MIN_SHIFT:
+    if sr is None or len(sr["net"]) < 3 * 252:
         return dict(id=cid, family=family, params=g, primary=prim, active=False)
     net, p, rr = sr["net"], sr["pos"], sr["r"]
     n = len(net)
     d_next = np.asarray(dates)[sr["start"] + 1:]
-    te = timing_excess(p, rr, sr["cost"])
-    h = n // 2
+    bid = block_ids(d_next)
+    ts = timing_series(p, rr, sr["cost"], bid)
+    h = half_split(bid)
+    te_full = (p - p.mean()) * rr - sr["cost"]
     out = dict(
         id=cid, family=family, params=g, primary=prim, active=True, n_days=n,
         first_day=str(d_next[0])[:10], last_day=str(d_next[-1])[:10],
@@ -346,28 +496,30 @@ def evaluate(family, g, dates, r, ind_fn, cost=COST, postpub=None):
         t_net=nw_t(net), maxdd=max_drawdown(net), avg_pos=float(p.mean()), avg_abs_pos=float(np.abs(p).mean()),
         turnover_per_year=float(sr["turn"].mean() * ANN), ann_cost=float(sr["cost"].mean() * ANN),
         bh_ann=float(rr.mean() * ANN), bh_vol=float(rr.std(ddof=1) * math.sqrt(ANN)), bh_t=nw_t(rr), bh_maxdd=max_drawdown(rr),
-        te_ann=float(te.mean() * ANN), te_t=nw_t(te), te_half1=float(te[:h].mean() * ANN), te_half2=float(te[h:].mean() * ANN),
-        half1_ann=float(net[:h].mean() * ANN), half2_ann=float(net[h:].mean() * ANN))
+        t_timing=nw_t(ts), te_ann=float(ts.mean() * ANN), te_half1=float(ts[:h].mean() * ANN), te_half2=float(ts[h:].mean() * ANN),
+        half_from=str(d_next[h])[:10], te_fullmean_ann=float(te_full.mean() * ANN), n_blocks=int(bid.max() + 1))
     if postpub is not None:
         m = d_next >= np.datetime64(postpub)
-        out["te_postpub"] = float(te[m].mean() * ANN) if m.sum() > 252 else None
-        out["net_postpub"] = float(net[m].mean() * ANN) if m.sum() > 252 else None
-        out["bh_postpub"] = float(rr[m].mean() * ANN) if m.sum() > 252 else None
+        ok = m.sum() > 252
+        out["te_postpub"] = float(ts[m].mean() * ANN) if ok else None
+        out["net_postpub"] = float(net[m].mean() * ANN) if ok else None
+        out["bh_postpub"] = float(rr[m].mean() * ANN) if ok else None
         out["postpub_from"] = str(postpub)
     else:
         out["te_postpub"] = out["te_half2"]
-        out["net_postpub"] = out["half2_ann"]
+        out["net_postpub"] = float(net[h:].mean() * ANN)
         out["bh_postpub"] = float(rr[h:].mean() * ANN)
-        out["postpub_from"] = str(d_next[h])[:10]
-    dec = {}
+        out["postpub_from"] = out["half_from"]
+    blocks = {}
     yrs = d_next.astype("datetime64[Y]").astype(int) + 1970
-    for d0 in sorted(set((yrs // 10 * 10).tolist())):
-        m = (yrs // 10 * 10) == d0
-        if m.sum() > 60:
-            dec["%ds" % d0] = dict(n=int(m.sum()), net=float(net[m].mean() * ANN), bh=float(rr[m].mean() * ANN),
-                                   te=float(te[m].mean() * ANN), avg_pos=float(p[m].mean()))
-    out["decades"] = dec
-    out["_sr"] = sr
+    for b in range(int(bid.max()) + 1):
+        mm = bid == b
+        if mm.sum() > 60:
+            blocks["%d~%d" % (yrs[mm].min(), yrs[mm].max())] = dict(
+                n=int(mm.sum()), net=float(net[mm].mean() * ANN), bh=float(rr[mm].mean() * ANN), te=float(ts[mm].mean() * ANN),
+                avg_pos=float(p[mm].mean()), pos_sd=float(p[mm].std()))
+    out["blocks"] = blocks
+    out["_sr"], out["_bid"] = sr, bid
     return out
 
 
@@ -403,7 +555,7 @@ def judge(real_by_id, null_by_id, families=FAMILIES):
         zs = {}
         for i in ids:
             ri = real_by_id[i]
-            zs[i] = ((ri["t_net"] - stats[i]["mean"]) / stats[i]["sd"]) if (ri.get("active") and stats[i]["sd"] > 0) else None
+            zs[i] = ((ri["t_timing"] - stats[i]["mean"]) / stats[i]["sd"]) if (ri.get("active") and stats[i]["sd"] > 0) else None
         grid_pos = sum(1 for v in zs.values() if v is not None and v > 0)
         if not r.get("active"):
             fam[f] = dict(primary=prim[f], active=False, pass_prereg=False, grid_pos=grid_pos, grid_n=len(ids), grid_z=zs)
@@ -452,11 +604,18 @@ def data_fingerprint(cache=CACHE):
     return out
 
 
+def source_hash():
+    return _sha(os.path.abspath(__file__))
+
+
 def fingerprint(data_fp, n_runs, seed):
-    blob = json.dumps(dict(method=METHOD_VERSION, data=data_fp, n_runs=int(n_runs), seed=int(seed), cost=COST, nw_lag=NW_LAG,
-                           min_shift=MIN_SHIFT, roll_lead=ROLL_LEAD, grid={f: s["grid"] for f, s in FAMILIES.items()}),
+    blob = json.dumps(dict(method=METHOD_VERSION, source=source_hash(), data=data_fp, n_runs=int(n_runs), seed=int(seed)),
                       sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def is_prereg(data_fp, n_runs, seed):
+    return bool(int(n_runs) == PREREG["n_runs"] and int(seed) == PREREG["seed"] and data_fp == PREREG["data"])
 
 
 def _yahoo_daily(ticker):
@@ -562,8 +721,10 @@ def load_mechanism(cache=CACHE):
         return dict(error="%s: %s" % (type(e).__name__, str(e)[:160]))
 
 
-def _pct(x, d=1):
-    return "—" if x is None or (isinstance(x, float) and not np.isfinite(x)) else ("%+.*f%%" % (d, 100.0 * x))
+def _pct(x, d=1, sign=True):
+    if x is None or (isinstance(x, float) and not np.isfinite(x)):
+        return "—"
+    return ("%+.*f%%" if sign else "%.*f%%") % (d, 100.0 * x)
 
 
 def _yn(b):
@@ -581,8 +742,11 @@ def render(ctx):
     L = []
     L.append("# TradFi 基本面:原油期限結構 + 黃金與實質利率(B 軌)")
     L.append("")
-    L.append("產生時間 %s;預先登記:`docs/G1提案_幣圈橫截面與TradFi基本面_預先登記_2026-09-30.md`。" % ctx["generated_utc"])
+    L.append("產生時間 %s;預先登記:`docs/G1提案_幣圈橫截面與TradFi基本面_預先登記_2026-09-30.md`(§B、§9)。" % ctx["generated_utc"])
     L.append("")
+    if not ctx["prereg_run"]:
+        L.append("> ⚠ **本次不是預先登記的正式設定**(次數 / 種子 / 資料指紋至少一項不同)。以下數字只供探索,不算通過或未通過。")
+        L.append("")
     L.append("## 結論")
     L.append("")
     L.append("- **通過預先登記條件的家族:%d / %d。** 主閘門檻 z = %.2f(抽樣區間 %.2f ~ %.2f;null %d 次、種子 %d)。" % (
@@ -592,66 +756,71 @@ def render(ctx):
         if not j.get("active"):
             L.append("- `%s`:樣本不足,無法評估。" % f)
             continue
-        L.append("- `%s`(%s;%s):策略年化 %s(單純持有 %s),時機超額年化 %s(t %.2f),z %.2f → %s" % (
-            f, FAMILIES[f]["label"], _param_str(f, r["params"]), _pct(r["ann_ret"]), _pct(r["bh_ann"]), _pct(r["te_ann"]), r["te_t"], j["z"],
+        L.append("- `%s`(%s;%s):策略年化 %s(單純持有 %s),區塊內時機超額年化 %s(t %.2f),z %.2f → %s" % (
+            f, FAMILIES[f]["label"], _param_str(f, r["params"]), _pct(r["ann_ret"]), _pct(r["bh_ann"]), _pct(r["te_ann"], 2), r["t_timing"], j["z"],
             "**通過**" if j["pass_prereg"] else "未通過"))
     L.append("")
     L.append("## 資料")
     L.append("")
     o, g = ctx["oil_meta"], ctx["gold_meta"]
-    L.append("- 原油:EIA WTI 期貨合約 1~4 日結算價,%s ~ %s,%d 個交易日(EIA 的合約 2 自 1985 年起才有);到期日 %d 個;"
-             "EIA 零星缺值以「同一合約上一次報價」沿用的有 %d 日(最久 %d 個交易日),報酬無法計算 %d 日(以 0 計)。" % (
-        o["first"], o["last"], o["n"], o["n_expiry"], o["n_stale"], o["max_stale"], o["n_nan_ret"]))
+    L.append("- 原油:EIA WTI 期貨合約 1~4 日結算價,%s ~ %s,%d 個交易日(EIA 的合約 2 自 1985 年起才有;假日補列丟掉 %d 列)。" % (
+        o["first"], o["last"], o["n"], o["n_filler"]))
+    h = o["roll_how"]
+    L.append("- 換月日曆:%d 個月。三份日曆一致 %d 個月;不一致的 %d 個月裡,依遠月報價連續性裁決 %d 個、取多數 %d 個。" % (
+        o["n_roll"], h.get("agree", 0), o["n_roll"] - h.get("agree", 0), h.get("data", 0), h.get("majority", 0)))
     v = o["roll_validation"]
-    L.append("- 換月日曆核對(規則日的下一個交易日「像換月日」的月份比例):位移 −2 / −1 / **0** / +1 / +2 = %s。" % " / ".join(
+    L.append("- 整體錯位核對(換月列 + 位移那一列「像換月列」的月份比例):−2 / −1 / **0** / +1 / +2 = %s。" % " / ".join(
         "%.0f%%" % (100 * v[k]) if np.isfinite(v[k]) else "—" for k in ("-2", "-1", "0", "1", "2")))
+    L.append("- 報酬建構:換倉因缺當日報價而順延 %d 列;沒有部位 %d 列;slope 缺值 %d 列。" % (
+        o["switch_delayed_rows"], o["flat_rows"], o["slope_nan_rows"]))
     L.append("- 黃金:GLD(Yahoo 還原價)%s ~ %s,%d 個交易日;FRED DFII10 %s ~ %s(延遲 1 個交易日使用)。" % (
         g["first"], g["last"], g["n"], g["fred_first"], g["fred_last"]))
-    L.append("- 成本 %.2f%% × |部位變化|;年化以 %d 個交易日計。" % (100 * COST, ANN))
+    L.append("- 成本 %.2f%% × |部位變化|;年化以 %d 個交易日計;時機序列的區塊 = 曆年 %d 年一段(對齊 %d 年)。" % (100 * COST, ANN, BLOCK_YEARS, BLOCK_ANCHOR))
     L.append("")
     L.append("## 家族判定(主參數)")
     L.append("")
-    L.append("| 家族 | 主參數 | 期間 | 策略年化 | 單純持有年化 | 平均部位 | 時機超額年化(t) | 淨 t | null 平均 / 標準差 | z | 主閘 | 時機(全 / 前半 / 後半) | 格點 z > 0 | 發表後 | 通過 |")
+    L.append("| 家族 | 主參數 | 期間 | 策略年化 | 單純持有年化 | 平均部位 | 區塊內時機超額年化 | 時機 t | null 平均 / 標準差 | z | 主閘 | 時機(全 / 前半 / 後半) | 格點 z > 0 | 發表後 | 通過 |")
     L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for f, j in fam.items():
         r = real[j["primary"]]
         if not j.get("active"):
             L.append("| `%s` | — | — | — | — | — | — | — | — | — | — | — | — | — | ❌ |" % f)
             continue
-        L.append("| `%s` | %s | %s ~ %s | %s | %s | %.2f | %s(%.2f) | %.2f | %.2f / %.2f | %.2f | %s | %s(%s / %s / %s) | %s(%d / %d) | %s(%s 起 %s) | %s |" % (
+        L.append("| `%s` | %s | %s ~ %s | %s | %s | %.2f | %s | %.2f | %.2f / %.2f | %.2f | %s | %s(%s / %s / %s;分界 %s) | %s(%d / %d) | %s(%s 起 %s) | %s |" % (
             f, _param_str(f, r["params"]), r["first_day"], r["last_day"], _pct(r["ann_ret"]), _pct(r["bh_ann"]), r["avg_pos"],
-            _pct(r["te_ann"]), r["te_t"], r["t_net"], j["null_mean"], j["null_sd"], j["z"], _yn(j["c1_gate"]),
-            _yn(j["c2_timing"]), _pct(r["te_ann"]), _pct(r["te_half1"]), _pct(r["te_half2"]),
-            _yn(j["c3_grid"]), j["grid_pos"], j["grid_n"], _yn(j["c4_postpub"]), r["postpub_from"], _pct(r.get("te_postpub")),
+            _pct(r["te_ann"], 2), r["t_timing"], j["null_mean"], j["null_sd"], j["z"], _yn(j["c1_gate"]),
+            _yn(j["c2_timing"]), _pct(r["te_ann"], 2), _pct(r["te_half1"], 2), _pct(r["te_half2"], 2), r["half_from"],
+            _yn(j["c3_grid"]), j["grid_pos"], j["grid_n"], _yn(j["c4_postpub"]), r["postpub_from"], _pct(r.get("te_postpub"), 2),
             _yn(j["pass_prereg"])))
     L.append("")
-    L.append("讀法:「時機超額」= (部位 − 平均部位)× 報酬 − 成本,量的是「挑時間進出」比「一直持有同樣比例」多賺多少。"
-             "z 把真實策略的 t 跟「同一串部位隨機平移到別的時間」的 t 相比。")
+    L.append("讀法:「區塊內時機超額」= (部位 − 該 5 年區塊的平均部位)× 報酬 − 成本。它只算「在同一個年代裡挑對時間」的部分;"
+             "「某個年代整段不在場、剛好那個年代報酬差」這種跨年代的差異不算(那是一次性的,分不出是本事還是巧合)。"
+             "z 把真實策略的時機 t 跟「同一串部位平移到別的時間」的時機 t 相比。")
     L.append("")
     for f, j in fam.items():
         L.append("### %s:全部格點" % FAMILIES[f]["label"])
         L.append("")
-        L.append("| 參數組 | 主 | 策略年化 | 波動 | Sharpe | 最大回撤 | 平均部位 | 每年換手 | 時機超額年化(t) | 發表後時機超額 | z |")
-        L.append("|---|---|---|---|---|---|---|---|---|---|---|")
+        L.append("| 參數組 | 主 | 策略年化 | 波動 | Sharpe | 最大回撤 | 平均部位 | 每年換手 | 區塊內時機超額(t) | 對全期平均部位的時機超額 | 發表後 | z |")
+        L.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
         for gsp in FAMILIES[f]["grid"]:
             r = real[cfg_id(f, gsp)]
             if not r.get("active"):
-                L.append("| %s | %s | — | — | — | — | — | — | — | — | — |" % (_param_str(f, gsp), "★" if r["primary"] else ""))
+                L.append("| %s | %s | — | — | — | — | — | — | — | — | — | — |" % (_param_str(f, gsp), "★" if r["primary"] else ""))
                 continue
             z = j["grid_z"].get(r["id"])
-            L.append("| %s | %s | %s | %s | %.2f | %s | %.2f | %.1f | %s(%.2f) | %s | %s |" % (
-                _param_str(f, gsp), "★" if r["primary"] else "", _pct(r["ann_ret"]), _pct(r["ann_vol"]), r["sharpe"], _pct(-r["maxdd"]),
-                r["avg_pos"], r["turnover_per_year"], _pct(r["te_ann"]), r["te_t"], _pct(r.get("te_postpub")),
+            L.append("| %s | %s | %s | %s | %.2f | %s | %.2f | %.1f | %s(%.2f) | %s | %s | %s |" % (
+                _param_str(f, gsp), "★" if r["primary"] else "", _pct(r["ann_ret"]), _pct(r["ann_vol"], sign=False), r["sharpe"], _pct(-r["maxdd"]),
+                r["avg_pos"], r["turnover_per_year"], _pct(r["te_ann"], 2), r["t_timing"], _pct(r["te_fullmean_ann"], 2), _pct(r.get("te_postpub"), 2),
                 "—" if z is None else "%.2f" % z))
         L.append("")
         r = real[j["primary"]]
         if r.get("active"):
-            L.append("單純持有(同期間):年化 %s、波動 %s、t %.2f、最大回撤 %s。" % (_pct(r["bh_ann"]), _pct(r["bh_vol"]), r["bh_t"], _pct(-r["bh_maxdd"])))
+            L.append("單純持有(同期間):年化 %s、波動 %s、t %.2f、最大回撤 %s。" % (_pct(r["bh_ann"]), _pct(r["bh_vol"], sign=False), r["bh_t"], _pct(-r["bh_maxdd"])))
             L.append("")
-            L.append("| 年代 | 天數 | 策略年化 | 單純持有年化 | 時機超額年化 | 平均部位 |")
-            L.append("|---|---|---|---|---|---|")
-            for k, d in r["decades"].items():
-                L.append("| %s | %d | %s | %s | %s | %.2f |" % (k, d["n"], _pct(d["net"]), _pct(d["bh"]), _pct(d["te"]), d["avg_pos"]))
+            L.append("| 區塊 | 天數 | 策略年化 | 單純持有年化 | 區塊內時機超額年化 | 平均部位 | 部位標準差 |")
+            L.append("|---|---|---|---|---|---|---|")
+            for k, d in r["blocks"].items():
+                L.append("| %s | %d | %s | %s | %s | %.2f | %.2f |" % (k, d["n"], _pct(d["net"]), _pct(d["bh"]), _pct(d["te"], 2), d["avg_pos"], d["pos_sd"]))
             L.append("")
         st = ctx["states"].get(f)
         if st:
@@ -662,6 +831,17 @@ def render(ctx):
                 s = st[k]
                 L.append("| %s | %.0f%% | %s | %s |" % (nm, 100 * s["share"], _pct(s["ann"]), "—" if s["t"] is None else "%.2f" % s["t"]))
             L.append("")
+            L.append("(這張表是全期間的粗比較,包含跨年代的差異;判定以上面的區塊內時機為準。)")
+            L.append("")
+    cs = ctx.get("calendar_sensitivity")
+    if cs:
+        L.append("### 換月日曆的敏感度(原油主參數;只報告)")
+        L.append("")
+        L.append("| 換月日曆 | 與採用日曆不同的月份 | 單純持有年化 | 區塊內時機超額年化 | 時機 t | z |")
+        L.append("|---|---|---|---|---|---|")
+        for k, d in cs.items():
+            L.append("| %s | %d | %s | %s | %.2f | %.2f |" % (k, d["n_diff"], _pct(d["bh_ann"]), _pct(d["te_ann"], 2), d["t_timing"], d["z"]))
+        L.append("")
     mech = ctx.get("mechanism")
     L.append("## 機制核對:幣安原油永續的資金費是不是展期收益(描述性,不是閘)")
     L.append("")
@@ -691,63 +871,95 @@ def render(ctx):
     L.append("")
     L.append("## 方法與已知限制")
     L.append("")
-    L.append("- null 是「部位序列循環平移」:在場比例、換手都跟真實策略一樣,只有時間對應被打散。偏多策略的 null 平均是正的(單純持有的報酬)。")
-    L.append("- 原油報酬是期貨展期報酬(到期前 %d 個交易日換月),不含每月換月的交易成本;用永續做的話不需要自己換月,但要靠資金費傳導展期收益(見機制核對)。" % ROLL_LEAD)
+    L.append("- null 是「部位序列循環平移」後在同樣的 5 年區塊內去平均:在場比例、換手都跟真實策略一樣,只有時間對應被打散。"
+             "審查(AR-31)實測:原本「對全期平均部位、排除 1 年內位移」的做法在「訊號與報酬各有一次年代轉換」的世界誤報率 16%;改成現在的做法後見預先登記 §9 的量測。")
+    L.append("- 區塊內去平均的代價:如果訊號在某個區塊幾乎不變(整段都是正價差),那個區塊對檢定沒有貢獻;檢定力比原設計低。")
+    L.append("- 原油報酬是期貨展期報酬(舊近月最後一列之前 %d 列換月),不含每月換月的交易成本;用永續做的話不需要自己換月,但要靠資金費傳導展期收益(見機制核對)。" % ROLL_LEAD)
+    L.append("- 換月日曆:EIA 的列不是交易所日曆;不一致的月份以報價連續性或多數決處理,仍可能有個別月份差一列(影響見敏感度表)。")
     L.append("- EIA 的期貨資料止於 2024-04;之後沒有免費的完整曲線歷史。")
     L.append("- 黃金用現貨 ETF 報酬;在幣安永續做多黃金要另付資金費(近 9 個月年化約 13%),本表未扣。")
-    L.append("- 單一標的、低頻訊號,檢定力低:原油年化波動約 35%,時機超額每年 5% 在 41 年資料下只對應 t ≈ 1.3。")
-    L.append("- 主參數沒過但格點裡別組較好,**不算通過**。")
+    L.append("- 單一標的、低頻訊號,檢定力低。主參數沒過但格點裡別組較好,**不算通過**。")
     L.append("")
     return "\n".join(L)
 
 
-def prepare(cache=CACHE):
-    oil_raw = load_oil(cache)
-    first2 = oil_raw["F2"].first_valid_index()
+def prepare_oil(cache=CACHE, calendar="chosen"):
+    raw = load_oil(cache)
+    first2 = raw["F2"].first_valid_index()
     if first2 is None:
         raise RuntimeError("EIA 資料沒有次近月報價(fail-loud)")
-    oil_raw = oil_raw[oil_raw.index >= first2]
-    oil = build_oil_series(oil_raw)
-    v = validate_rolls(oil_raw)
+    raw = raw[raw.index >= first2]
+    raw, filler = drop_filler_rows(raw)
+    rows, detail = choose_roll_rows(raw, calendar=calendar)
+    oil, meta = build_oil_series(raw, rows)
+    return dict(raw=raw, oil=oil, rows=rows, detail=detail, meta=meta, filler=filler)
+
+
+def prepare(cache=CACHE):
+    po = prepare_oil(cache)
+    v = validate_rolls(po["raw"], po["rows"])
     if not rolls_ok(v):
-        raise RuntimeError("換月日曆與資料對不上(位移 0 的成立比例不是明顯最高):%s — 報酬序列不可信,fail-loud" % v)
+        raise RuntimeError("換月日曆與資料整體對不上(位移 0 的成立比例不是明顯最高):%s — 報酬序列不可信,fail-loud" % v)
     gld, fred = load_gold(cache)
     g_dates = gld.index.values.astype("datetime64[D]")
     g_ret = np.full(len(gld), np.nan)
     g_ret[1:] = gld["close"].values[1:] / gld["close"].values[:-1] - 1.0
     ry = lagged_asof(g_dates, fred)
-    return dict(oil_raw=oil_raw, oil=oil, oil_dates=oil.index.values.astype("datetime64[D]"), roll_validation=v,
+    return dict(oil_raw=po["raw"], oil=po["oil"], oil_dates=po["oil"].index.values.astype("datetime64[D]"), roll_validation=v,
+                roll_rows=po["rows"], roll_detail=po["detail"], oil_build=po["meta"], filler=po["filler"],
                 gold_dates=g_dates, gold_ret=g_ret, ry_used=ry, fred=fred, gld=gld)
 
 
+def evaluate_oil(oil, dates, grid=None):
+    slope, o_ret = oil["slope"].values, oil["ret"].values
+    out = {}
+    for g in (grid or FAMILIES["oil_curve"]["grid"]):
+        r = evaluate("oil_curve", g, dates, o_ret, lambda gg: oil_indicator(slope, gg["mode"], gg["thr"]), postpub=OIL_POSTPUB)
+        out[r["id"]] = r
+    return out
+
+
 def evaluate_all(prep):
-    real = {}
-    o = prep["oil"]
-    slope, o_ret = o["slope"].values, o["ret"].values
-    for g in FAMILIES["oil_curve"]["grid"]:
-        r = evaluate("oil_curve", g, prep["oil_dates"], o_ret, lambda gg: oil_indicator(slope, gg["mode"], gg["thr"]), postpub=OIL_POSTPUB)
-        real[r["id"]] = r
+    real = evaluate_oil(prep["oil"], prep["oil_dates"])
     for g in FAMILIES["gold_real_yield"]["grid"]:
         r = evaluate("gold_real_yield", g, prep["gold_dates"], prep["gold_ret"], lambda gg: gold_indicator(prep["ry_used"], gg["mode"], gg["L"]))
         real[r["id"]] = r
     return real
 
 
+def null_for(r, u):
+    sr = r["_sr"]
+    return shift_null(sr["pos"], sr["r"], COST, draw_offsets(u, len(sr["net"])), r["_bid"])
+
+
 def run_null(real, n_runs, seed):
     rng = np.random.default_rng(int(seed))
     out = {}
     for f, spec in FAMILIES.items():
-        act = [real[cfg_id(f, g)] for g in spec["grid"] if real[cfg_id(f, g)].get("active")]
-        if not act:
-            continue
         u = rng.random(int(n_runs))
-        for r in act:
-            sr = r["_sr"]
-            n = len(sr["net"])
-            if n <= 2 * MIN_SHIFT + 1:
-                raise RuntimeError("%s 樣本太短(%d)" % (r["id"], n))
-            offs = (MIN_SHIFT + np.floor(u * (n - 2 * MIN_SHIFT))).astype(int)
-            out[r["id"]] = shift_null(sr["pos"], sr["r"], COST, offs).tolist()
+        for g in spec["grid"]:
+            r = real[cfg_id(f, g)]
+            if r.get("active"):
+                out[r["id"]] = null_for(r, u).tolist()
+    return out
+
+
+def calendar_sensitivity(cache, seed, n_runs):
+    prim = FAMILIES["oil_curve"]["primary"]
+    pid = cfg_id("oil_curve", prim)
+    u = np.random.default_rng(int(seed)).random(int(n_runs))
+    chosen = prepare_oil(cache)["rows"]
+    out = {}
+    names = dict(c0="把 EIA 的列當營業日", c1="交易所假日表(缺列視為漏資料)", c2="交易所假日表 + 連假前後缺列視為休市")
+    for cal in ("c0", "c1", "c2"):
+        po = prepare_oil(cache, calendar=cal)
+        r = evaluate_oil(po["oil"], po["oil"].index.values.astype("datetime64[D]"), grid=[prim])[pid]
+        if not r.get("active"):
+            continue
+        nt = null_for(r, u)
+        sd = float(nt.std(ddof=1))
+        out[names[cal]] = dict(n_diff=int(len(set(po["rows"]) - set(chosen))), bh_ann=r["bh_ann"], te_ann=r["te_ann"],
+                               t_timing=r["t_timing"], z=float((r["t_timing"] - nt.mean()) / sd) if sd > 0 else 0.0)
     return out
 
 
@@ -756,7 +968,8 @@ def run(out_dir, n_runs, seed, report_only=False, cache=None, log=print):
     prep = prepare(cache)
     log("[1/3] 真實策略")
     real = evaluate_all(prep)
-    fp = fingerprint(data_fingerprint(cache), n_runs, seed)
+    dfp = data_fingerprint(cache)
+    fp = fingerprint(dfp, n_runs, seed)
     null_path = os.path.join(out_dir, "null.json")
     if report_only:
         if not os.path.exists(null_path):
@@ -764,7 +977,7 @@ def run(out_dir, n_runs, seed, report_only=False, cache=None, log=print):
         with open(null_path, encoding="utf-8") as f:
             saved = json.load(f)
         if saved.get("fingerprint") != fp:
-            raise RuntimeError("null 指紋不符(資料 / 格點 / 次數 / 種子變了):不能沿用,請重跑 null")
+            raise RuntimeError("null 指紋不符(資料 / 程式 / 次數 / 種子變了):不能沿用,請重跑 null")
         null = saved["t"]
     else:
         log("[2/3] null %d 次(種子 %d)" % (n_runs, seed))
@@ -782,49 +995,70 @@ def run(out_dir, n_runs, seed, report_only=False, cache=None, log=print):
     d[Lp:] = prep["ry_used"][Lp:] - prep["ry_used"][:-Lp]
     states = dict(oil_curve=state_table(np.where(np.isfinite(sl), sl > 0, np.nan), orr),
                   gold_real_yield=state_table(np.where(np.isfinite(d), d < 0, np.nan), prep["gold_ret"]))
+    how = {}
+    for x in prep["roll_detail"]:
+        how[x["how"]] = how.get(x["how"], 0) + 1
     ctx = dict(
         generated_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), fam=fam, real=real, threshold=thr,
         threshold_interval=threshold_interval(zmax), n_runs=int(len(next(iter(null.values())))), seed=int(seed),
-        oil_meta=dict(first=str(prep["oil_dates"][0]), last=str(prep["oil_dates"][-1]), n=int(len(o)),
-                      n_expiry=int(o["is_exp"].sum()), n_nan_ret=int(np.isnan(orr[1:]).sum()),
-                      n_stale=int((o["stale"].values > 0).sum()), max_stale=int(o["stale"].values.max()),
-                      roll_validation={str(k): v for k, v in prep["roll_validation"].items()}),
+        prereg_run=is_prereg(dfp, n_runs, seed),
+        oil_meta=dict(first=str(prep["oil_dates"][0]), last=str(prep["oil_dates"][-1]), n=int(len(o)), n_filler=int(len(prep["filler"])),
+                      roll_how=how,
+                      roll_validation={str(k): v for k, v in prep["roll_validation"].items()}, **prep["oil_build"]),
         gold_meta=dict(first=str(prep["gold_dates"][0]), last=str(prep["gold_dates"][-1]), n=int(len(prep["gold_dates"])),
                        fred_first=str(prep["fred"].index[0])[:10], fred_last=str(prep["fred"].index[-1])[:10]),
-        states=states, mechanism=load_mechanism(cache))
+        states=states, mechanism=load_mechanism(cache), calendar_sensitivity=calendar_sensitivity(cache, seed, n_runs))
     _atomic_write_text(os.path.join(out_dir, "report.md"), render(ctx))
     clean = {k: {kk: vv for kk, vv in v.items() if not kk.startswith("_")} for k, v in real.items()}
     _atomic_write_json(os.path.join(out_dir, "results.json"), dict(
-        generated_utc=ctx["generated_utc"], fingerprint=fp, threshold=thr, threshold_interval=ctx["threshold_interval"],
+        generated_utc=ctx["generated_utc"], fingerprint=fp, prereg_run=ctx["prereg_run"], threshold=thr, threshold_interval=ctx["threshold_interval"],
         families=fam, configs=clean, null_stats=stats, states=states, mechanism=ctx["mechanism"],
-        oil_meta=ctx["oil_meta"], gold_meta=ctx["gold_meta"], data_fingerprint=data_fingerprint(cache)))
+        calendar_sensitivity=ctx["calendar_sensitivity"], roll_detail=[x for x in prep["roll_detail"] if x["how"] != "agree"],
+        oil_meta=ctx["oil_meta"], gold_meta=ctx["gold_meta"], data_fingerprint=dfp))
     for f, j in fam.items():
         if j.get("active"):
             r = real[j["primary"]]
-            log("  %-16s z %.2f(門檻 %.2f)時機超額 %s(t %.2f)→ %s" % (f, j["z"], thr, _pct(r["te_ann"]), r["te_t"], "通過" if j["pass_prereg"] else "未通過"))
+            log("  %-16s z %.2f(門檻 %.2f)區塊內時機超額 %s(t %.2f)→ %s" % (f, j["z"], thr, _pct(r["te_ann"], 2), r["t_timing"], "通過" if j["pass_prereg"] else "未通過"))
+    if not ctx["prereg_run"]:
+        log("  ⚠ 本次不是預先登記的正式設定,結果只供探索")
     return ctx
 
 
-def _trading_days(start, end, holidays=()):
-    d = np.arange(np.datetime64(start), np.datetime64(end) + 1)
-    wd = (d.astype("datetime64[D]").view("int64") + 3) % 7
-    hol = set(np.datetime64(h) for h in holidays)
-    return np.array([x for x, w in zip(d, wd) if w < 5 and x not in hol], dtype="datetime64[D]")
+def _biz_days(start, end, extra_closed=()):
+    hol = standard_holidays(start, end) | {pd.Timestamp(x) for x in extra_closed}
+    return pd.DatetimeIndex([d for d in pd.bdate_range(start, end) if d not in hol])
 
 
-def _syn_curve(dates, spot, b_month):
-    n = len(dates)
-    E = expiry_indices(dates)
+def _true_roll_rows(idx, extra_closed=()):
+    closed = standard_holidays(idx[0], idx[-1]) | {pd.Timestamp(x) for x in extra_closed}
+    rows = []
+    for p in pd.period_range(idx[0], idx[-1], freq="M"):
+        if pd.Timestamp(year=p.year, month=p.month, day=25) > idx[-1]:
+            continue
+        e = rule_expiry(p.year, p.month, closed)
+        if e < idx[0]:
+            continue
+        i = int(idx.searchsorted(e, side="right"))
+        if 1 <= i < len(idx):
+            rows.append(i)
+    return rows
+
+
+def _syn_curve(idx, roll_rows, spot, b_month, curv=0.0):
+    n = len(idx)
+    is_roll = np.zeros(n, dtype=bool)
+    is_roll[roll_rows] = True
+    m = np.cumsum(is_roll)
+    last_row = np.array(roll_rows) - 1
     b = np.broadcast_to(np.asarray(b_month, dtype=float), (n,))
     F = np.full((n, 4), np.nan)
-    Ea = np.array(E)
     for t in range(n):
-        nxt = Ea[Ea >= t]
-        if len(nxt) < 4:
-            continue
         for k in range(4):
-            F[t, k] = spot[t] * math.exp(-b[t] * (nxt[k] - t) / 21.0)
-    df = pd.DataFrame(F, columns=["F1", "F2", "F3", "F4"], index=pd.to_datetime(dates))
+            c = m[t] + k
+            if c < len(last_row):
+                tau = (last_row[c] - t) / 21.0
+                F[t, k] = spot[t] * math.exp(-b[t] * tau - curv * tau * tau)
+    df = pd.DataFrame(F, columns=["F1", "F2", "F3", "F4"], index=idx)
     return df.dropna()
 
 
@@ -856,56 +1090,113 @@ def selftest():
     fr = parse_fred_csv("observation_date,DFII10\n2003-01-02,2.43\n2003-01-03,.\n2003-01-06,\n2003-01-07,2.42\n")
     check("FRED 解析:缺值('.' / 空)丟掉", len(fr) == 2 and fr.iloc[-1] == 2.42)
 
-    hol = ["2020-01-01", "2020-01-20", "2020-02-17", "2020-04-10", "2020-05-25", "2020-07-03", "2020-09-07", "2020-11-26", "2020-12-25"]
-    td = _trading_days("2020-01-02", "2020-12-31", hol)
-    E = expiry_indices(td)
-    exp_dates = [str(td[e]) for e in E]
-    check("到期日:2020-02-20(25 日是交易日 → 往前第 3 個)", "2020-02-20" in exp_dates, exp_dates)
-    check("到期日:2020-04-21(25 日週六);負油價那天 04-20 不是到期日", "2020-04-21" in exp_dates and "2020-04-20" not in exp_dates)
-    check("到期日:2020-05-19(25 日是假日週一)", "2020-05-19" in exp_dates)
-    check("到期日:每月一個、樣本尾端未到 25 日的月份不算", len(E) == 12 and len(expiry_indices(td[td <= np.datetime64("2020-06-20")])) == 5)
+    hol20 = standard_holidays("2020-01-01", "2020-12-31")
+    check("例行假日:2020 含耶穌受難日 04-10、陣亡將士日 05-25、感恩節 11-26;1997 不含 MLK、1998 起含",
+          {pd.Timestamp("2020-04-10"), pd.Timestamp("2020-05-25"), pd.Timestamp("2020-11-26")} <= hol20
+          and pd.Timestamp("1997-01-20") not in standard_holidays("1997-01-01", "1997-12-31")
+          and pd.Timestamp("1998-01-19") in standard_holidays("1998-01-01", "1998-12-31"))
+    check("到期日:2020-02-20(25 日是營業日)、2020-04-21(25 日週六;負油價那天 04-20 不是)、2020-05-19(25 日假日)",
+          [str(rule_expiry(2020, m, hol20))[:10] for m in (2, 4, 5)] == ["2020-02-20", "2020-04-21", "2020-05-19"])
 
-    td2 = _trading_days("2010-01-04", "2014-12-31")
-    b = 0.02
-    df = _syn_curve(td2, np.full(len(td2), 80.0), b)
-    oil = build_oil_series(df)
-    r = oil["ret"].values[1:]
-    check("展期報酬:現貨不動、逆價差 2% / 月 → 每天都賺 exp(b/21) − 1,換月日與換倉日沒有跳空",
-          np.allclose(r, math.exp(b / 21.0) - 1.0, atol=1e-12), (float(np.nanmin(r)), float(np.nanmax(r))))
-    naive = df["F1"].pct_change().values[1:]
-    check("對照:直接用近月價格算報酬會在換月日出現假的下跳", naive.min() < -0.015 and r.min() > 0)
-    gaps = np.diff(np.array(expiry_indices(df.index.values.astype("datetime64[D]"))))
-    check("slope:ln(持有 / 下一個) × 12 ≈ 12b × (到期間隔 / 21)", np.nanmin(oil["slope"].values) > 12 * b * gaps.min() / 21 - 1e-9
-          and np.nanmax(oil["slope"].values) < 12 * b * gaps.max() / 21 + 1e-9, (float(np.nanmin(oil["slope"])), float(np.nanmax(oil["slope"]))))
-    check("hold2:到期前 5 個交易日(含到期日)持有次近月", int(oil["hold2"].sum()) == int(oil["is_exp"].sum()) * 6)
+    idx_true = _biz_days("2009-01-02", "2014-12-31")
+    rr_true = _true_roll_rows(idx_true)
     rng = np.random.default_rng(2)
-    spot = 80.0 * np.cumprod(1.0 + rng.normal(0, 0.02, len(td2)))
-    bvar = 0.02 + 0.015 * np.sin(np.arange(len(td2)) / 40.0)
-    dfv = _syn_curve(td2, spot, bvar)
-    v = validate_rolls(dfv)
-    check("換月日曆核對:正確日曆 → 位移 0 明顯最高", rolls_ok(v), v)
-    shifted = dfv.copy()
-    shifted[["F1", "F2", "F3", "F4"]] = dfv[["F1", "F2", "F3", "F4"]].shift(1)
-    v2 = validate_rolls(shifted.dropna())
-    check("換月日曆核對:資料整體錯位一天 → 不通過(fail-loud 的依據)", not rolls_ok(v2), v2)
-    miss = df.copy()
-    e1 = expiry_indices(df.index.values.astype("datetime64[D]"))[7]
+    spot = 80.0 * np.cumprod(1.0 + rng.normal(0, 0.015, len(idx_true)))
+    full = _syn_curve(idx_true, rr_true, spot, 0.02, curv=0.004)
+    idx_f = full.index
+    rr_f = _true_roll_rows(idx_f)
+    rows0, det0 = choose_roll_rows(full)
+    check("換月日曆:資料完整時三份日曆一致,且等於真實換月列", rows0 == rr_f and all(d["how"] == "agree" for d in det0), (len(rows0), len(rr_f)))
+    k = 20
+    gap_day = idx_f[rr_f[k] + 1]
+    holed = full.drop(gap_day)
+    rows1, det1 = choose_roll_rows(holed)
+    true1 = [int(holed.index.get_loc(idx_f[r])) for r in rr_f]
+    d1 = [d for d in det1 if d["how"] != "agree"]
+    check("換月日曆:EIA 漏一個營業日 → 把列當日曆(c0)會早一列,採用的換月列仍正確", rows1 == true1 and len(d1) == 1 and d1[0]["c0"] != d1[0]["pick"], d1)
+    rows_c0, _ = choose_roll_rows(holed, calendar="c0")
+    check("換月日曆:calendar='c0' 只用 EIA 列(供敏感度比較)→ 那個月早一列", rows_c0 != true1 and sum(a != b for a, b in zip(rows_c0, true1)) == 1)
+    tg = [d for d in idx_f if d.month == 11 and d.weekday() == 4 and 23 <= d.day <= 29 and d.year == 2012][0]
+    holed2 = full.drop(tg)
+    rows2, det2 = choose_roll_rows(holed2)
+    true2 = [int(holed2.index.get_loc(idx_f[r])) for r in rr_f]
+    d2 = [d for d in det2 if d["month"] == "2012-11"]
+    check("換月日曆:連假前後缺列(實際有開)→ c1 與 c2 不同,依遠月報價連續性選對", rows2 == true2 and d2 and d2[0]["how"] in ("data", "majority") and d2[0]["c1"] != d2[0]["c2"], d2)
+    filler_day = pd.Timestamp("2012-11-22")
+    prev = full.loc[:filler_day].iloc[-1]
+    with_fill = pd.concat([full, pd.DataFrame([prev.values], columns=full.columns, index=[filler_day])]).sort_index()
+    dedup, dropped = drop_filler_rows(with_fill)
+    check("假日補列:與前一列四個價格全同 → 丟掉", dropped == ["2012-11-22"] and dedup.index.equals(full.index))
+    lFt = _log_prices(full)
+    sc_roll = [continuity_score(lFt, r) for r in rr_f[2:]]
+    sc_prev = [continuity_score(lFt, r - 1) for r in rr_f[2:]]
+    check("continuity_score:換月列 > 0、前一列 < 0(曲線有曲度)", min(sc_roll) > 0 and max(sc_prev) < 0, (min(sc_roll), max(sc_prev)))
+    typo = full.copy()
+    typo.iloc[100, 3] = typo.iloc[100, 3] * 0.8
+    check("合約 4 打錯字(差 15% 以上)→ 不當證據", np.isnan(_log_prices(typo)[100, 3]))
+    v_ok = validate_rolls(full, rr_f)
+    shifted = full.copy()
+    shifted[["F1", "F2", "F3", "F4"]] = full[["F1", "F2", "F3", "F4"]].shift(1)
+    v_bad = validate_rolls(shifted.dropna(), [r - 1 for r in rr_f[1:]])
+    check("整體錯位核對:正確 → 位移 0 明顯最高;資料整體錯一列 → 不通過", rolls_ok(v_ok) and not rolls_ok(v_bad), (v_ok, v_bad))
+
+    b = 0.02
+    flat_spot = np.full(len(idx_true), 80.0)
+    dfc = _syn_curve(idx_true, rr_true, flat_spot, b)
+    rr_c = _true_roll_rows(dfc.index)
+    oil, meta = build_oil_series(dfc, rr_c)
+    r = oil["ret"].values[1:]
+    check("展期報酬:現貨不動、逆價差 2% / 月 → 每天都賺 exp(b/21) − 1,換月列與換倉列沒有跳空",
+          np.allclose(r, math.exp(b / 21.0) - 1.0, atol=1e-12) and meta["flat_rows"] == 0 and meta["switch_delayed_rows"] == 0, (float(r.min()), float(r.max())))
+    naive = dfc["F1"].pct_change().values[1:]
+    check("對照:直接用近月價格算報酬會在換月列出現假的下跳", naive.min() < -0.015 and r.min() > 0)
+    gaps = np.diff(np.array(rr_c))
+    check("slope:ln(持有 / 下一個) × 12 ≈ 12b × (到期間隔 / 21)", np.nanmin(oil["slope"].values) > 12 * b * gaps.min() / 21 - 1e-9
+          and np.nanmax(oil["slope"].values) < 12 * b * gaps.max() / 21 + 1e-9)
+    check("hold2:舊近月最後一列與之前 5 列(共 6 列)持有次近月", int(oil["hold2"].sum()) == 6 * len([x for x in rr_c if x >= 6]))
+    dfr = _syn_curve(idx_true, rr_true, spot, 0.015, curv=0.003)
+    rr_r = _true_roll_rows(dfr.index)
+    o_r, _ = build_oil_series(dfr, rr_r)
+    n_r = len(dfr)
+    is_roll = np.zeros(n_r, bool)
+    is_roll[rr_r] = True
+    mm = np.cumsum(is_roll)
+    held = mm.copy()
+    for x in rr_r:
+        held[max(0, x - 6):x] += 1
+    Fm = dfr.values
+    expl = np.full(n_r, np.nan)
+    for t in range(1, n_r):
+        c = held[t - 1]
+        expl[t] = Fm[t, c - mm[t]] / Fm[t - 1, c - mm[t - 1]] - 1.0
+    check("展期報酬 = 明確合約帳(隨機現貨、有曲度;逐列一致)", np.allclose(o_r["ret"].values[1:], expl[1:], atol=1e-12))
+    miss = dfc.copy()
+    e1 = rr_c[7] - 1
     miss.iloc[e1 - 2, 1] = np.nan
     miss.iloc[e1 + 6, 0] = np.nan
-    om = build_oil_series(miss)
+    om, _ = build_oil_series(miss, rr_c)
     rm = om["ret"].values[1:]
-    check("EIA 零星缺值:當日報酬 0、隔日補回,累積報酬不變;不拿別的合約頂替",
-          abs(np.prod(1.0 + rm) - np.prod(1.0 + r)) < 1e-9 and rm[e1 - 3] == 0.0 and rm[e1 + 5] == 0.0 and int((om["stale"] > 0).sum()) >= 2,
-          (float(np.prod(1.0 + rm)), float(np.prod(1.0 + r))))
-    gone = df.copy()
-    gone.iloc[300:320, 0] = np.nan
-    og = build_oil_series(gone)
-    check("報價過期超過 5 個交易日 → 報酬 / slope 記 NaN(不用太舊的價格)", int(np.isnan(og["ret"].values[1:]).sum()) > 0 and int(np.isnan(og["slope"].values).sum()) > 0)
-    neg = df.copy()
-    e0 = expiry_indices(df.index.values.astype("datetime64[D]"))[10]
-    neg.iloc[e0 - 1, 0] = -37.63
-    on = build_oil_series(neg)
-    check("近月負價(到期前一日):持有的是次近月,報酬不受影響", np.allclose(on["ret"].values[1:], r, atol=1e-12))
+    check("EIA 零星缺值:當日報酬 0、下次有報價時補回,累積報酬不變", abs(np.prod(1.0 + rm) - np.prod(1.0 + r)) < 1e-9 and rm[e1 - 3] == 0.0 and rm[e1 + 5] == 0.0)
+    sw = dfr.copy()
+    sw.iloc[rr_r[9] - 6, 1] = np.nan
+    o_sw, m_sw = build_oil_series(sw, rr_r)
+    held2 = held.copy()
+    held2[rr_r[9] - 6] -= 1
+    expl2 = np.full(n_r, np.nan)
+    Fs = sw.values
+    for t in range(1, n_r):
+        c = held2[t - 1]
+        expl2[t] = Fs[t, c - mm[t]] / Fs[t - 1, c - mm[t - 1]] - 1.0
+    check("換倉當列次近月缺報價 → 順延一列(不用舊報價進場、當日漲跌不重複計)", m_sw["switch_delayed_rows"] == 1
+          and np.allclose(o_sw["ret"].values[1:], expl2[1:], atol=1e-12, equal_nan=True), m_sw)
+    neg = dfc.copy()
+    neg.iloc[rr_c[10] - 2, 0] = -37.63
+    on, _ = build_oil_series(neg, rr_c)
+    check("近月負價(到期前一列):持有的是次近月,報酬不受影響", np.allclose(on["ret"].values[1:], r, atol=1e-12))
+    gone = dfc.copy()
+    gone.iloc[300:320, :] = np.nan
+    og, mg = build_oil_series(gone, rr_c)
+    check("連續多列全無報價:slope 記 NaN(過期超過 5 列不用)、期間報酬 0", mg["slope_nan_rows"] > 0 and np.all(og["ret"].values[301:320] == 0.0))
 
     sl = np.array([0.1, -0.2, np.nan, 0.3, 0.0])
     check("oil_indicator:門檻 0;long_flat 0 / 1、long_short −1 / 1、NaN 保留", np.array_equal(np.nan_to_num(oil_indicator(sl, "long_flat", "zero"), nan=9), [1, 0, 9, 1, 0])
@@ -913,16 +1204,16 @@ def selftest():
     x = np.arange(400, dtype=float)
     med = rolling_median_prev(x, win=300, min_periods=252)
     check("rolling_median_prev:不含當根、前面不足 252 根 → NaN", np.isnan(med[:252]).all() and abs(med[252] - np.median(x[:252])) < 1e-9
-          and abs(med[399] - np.median(x[99:399])) < 1e-9, (med[251], med[252], med[399]))
+          and abs(med[399] - np.median(x[99:399])) < 1e-9)
     ind_m = oil_indicator(x, "long_flat", "median5y")
     check("oil_indicator:門檻 = 過去中位數(遞增序列 → 有門檻後恆為 1)", np.isnan(ind_m[:252]).all() and (ind_m[252:] == 1).all())
     fs = pd.Series([2.0, 1.5, 1.0], index=pd.to_datetime(["2020-01-02", "2020-01-03", "2020-01-06"]))
     la = lagged_asof(np.array(["2020-01-02", "2020-01-03", "2020-01-06", "2020-01-07"], dtype="datetime64[D]"), fs)
-    check("lagged_asof:只用「日期嚴格早於當日」的最後一筆(公布延遲)", np.isnan(la[0]) and la[1] == 2.0 and la[2] == 1.5 and la[3] == 1.0, la.tolist())
+    check("lagged_asof:只用「日期嚴格早於當日」的最後一筆(公布延遲)", np.isnan(la[0]) and la[1] == 2.0 and la[2] == 1.5 and la[3] == 1.0)
     ry = np.array([2.0, 2.1, 1.9, 1.8, 2.2])
     gi = gold_indicator(ry, "long_short", 2)
     check("gold_indicator:實質利率 L 日變化 < 0 → 1,否則 0 / −1", np.isnan(gi[:2]).all() and gi[2] == 1 and gi[3] == 1 and gi[4] == -1
-          and gold_indicator(ry, "long_flat", 2)[4] == 0, gi.tolist())
+          and gold_indicator(ry, "long_flat", 2)[4] == 0)
     pos = make_position(np.array([np.nan, 1, 1, 0, 1, 1]), 3)
     check("make_position:R 日平均、視窗內有 NaN → NaN", np.isnan(pos[:3]).all() and abs(pos[3] - 2 / 3) < 1e-12 and abs(pos[5] - 2 / 3) < 1e-12)
 
@@ -930,26 +1221,39 @@ def selftest():
     rr = np.array([0.0, 0.01, 0.02, -0.03, 0.04])
     sr = strategy_returns(p, rr, cost=0.001)
     check("strategy_returns:pos[t] 吃 r[t+1];成本 = 費率 × |部位變化|", sr["start"] == 1 and np.allclose(sr["gross"], [0.02, -0.03, 0.0])
-          and np.allclose(sr["cost"], [0.001, 0.0, 0.001]) and np.allclose(sr["net"], [0.019, -0.03, -0.001]), (sr["gross"].tolist(), sr["cost"].tolist()))
-    te = timing_excess(sr["pos"], sr["r"], sr["cost"])
-    check("timing_excess:Σ(te) + Σ成本 = Σ(部位 − 平均部位)× 報酬", abs(te.sum() + sr["cost"].sum() - ((sr["pos"] - sr["pos"].mean()) * sr["r"]).sum()) < 1e-15)
+          and np.allclose(sr["cost"], [0.001, 0.0, 0.001]) and np.allclose(sr["net"], [0.019, -0.03, -0.001]))
+    dts = np.array(["2006-12-28", "2006-12-29", "2007-01-02", "2007-01-03", "2011-12-30", "2012-01-03"], dtype="datetime64[D]")
+    bid = block_ids(dts)
+    check("block_ids:曆年 5 年一段、2007 是一段的開頭", bid.tolist() == [0, 0, 1, 1, 1, 2])
+    pp = np.array([1.0, 0.0, 1.0, 0.0, 0.5, 0.2])
+    check("block_demean:各段自己去平均", np.allclose(block_demean(pp, bid), [0.5, -0.5, 0.5, -0.5, 0.0, 0.0]))
+    check("half_split:取最接近中點的區塊邊界", half_split(bid) == 2 and half_split(np.zeros(10, dtype=int)) == 5)
+    n_h = 1260
+    dd = np.concatenate([np.arange(np.datetime64("2002-01-01"), np.datetime64("2002-01-01") + n_h), np.arange(np.datetime64("2007-01-01"), np.datetime64("2007-01-01") + n_h)])
+    pos2 = np.concatenate([np.full(n_h, 0.2), np.full(n_h, 0.9)])
+    ret2 = np.concatenate([np.full(n_h, -0.10 / 252), np.full(n_h, 0.15 / 252)])
+    ts2 = timing_series(pos2, ret2, np.zeros(2 * n_h), block_ids(dd))
+    te_full2 = (pos2 - pos2.mean()) * ret2
+    check("時機序列:部位只在年代之間不同 → 區塊內時機超額 = 0(對全期平均則被算成正的)", np.allclose(ts2, 0.0) and te_full2.mean() > 0)
 
     rng = np.random.default_rng(4)
     n = 3000
     rets = rng.normal(0.0004, 0.02, n)
     ind = (np.sin(np.arange(n) / 30.0) > 0).astype(float)
-    pos = make_position(ind, 21)
-    sr = strategy_returns(pos, rets, cost=COST)
-    offs = draw_offsets(np.random.default_rng(1), len(sr["pos"]), 200)
-    check("draw_offsets:位移落在 [252, n − 252)", offs.min() >= MIN_SHIFT and offs.max() < len(sr["pos"]) - MIN_SHIFT)
-    k = int(offs[0])
-    psh = np.roll(sr["pos"], k)
-    check("循環平移:平均部位與總換手不變", abs(psh.mean() - sr["pos"].mean()) < 1e-12
-          and abs(np.abs(psh - np.roll(psh, 1)).sum() - np.abs(sr["pos"] - np.roll(sr["pos"], 1)).sum()) < 1e-9)
-    nt = shift_null(sr["pos"], sr["r"], COST, offs)
-    check("shift_null:沒有優勢的訊號 → 真實 t 落在 null 分布內", abs((nw_t(sr["net"]) - nt.mean()) / nt.std(ddof=1)) < 2.5, (nw_t(sr["net"]), nt.mean(), nt.std()))
+    sr = strategy_returns(make_position(ind, 21), rets, cost=COST)
+    nn = len(sr["pos"])
+    bid3 = block_ids(pd.bdate_range("2000-01-03", periods=nn).values.astype("datetime64[D]"))
+    offs = draw_offsets(np.random.default_rng(1).random(400), nn)
+    check("draw_offsets:位移落在 [1, n − 1](任何非零位移)", offs.min() >= 1 and offs.max() <= nn - 1 and draw_offsets([0.0, 0.999999], 100).tolist() == [1, 99])
+    nt = shift_null(sr["pos"], sr["r"], COST, offs, bid3)
+    t_real = nw_t(timing_series(sr["pos"], sr["r"], sr["cost"], bid3))
+    check("shift_null:沒有優勢的訊號 → 真實 t 落在 null 分布內;null 以 0 附近為中心(區塊內去平均後不含持有報酬)",
+          abs((t_real - nt.mean()) / nt.std(ddof=1)) < 2.5 and abs(nt.mean()) < 0.5, (t_real, nt.mean(), nt.std()))
+    k0 = int(offs[0])
+    direct = nw_t(block_demean(np.roll(sr["pos"], k0), bid3) * sr["r"] - COST * np.roll(np.abs(sr["pos"] - np.roll(sr["pos"], 1)), k0))
+    check("shift_null:與逐步直接計算一致", abs(nt[0] - direct) < 1e-12)
     try:
-        draw_offsets(np.random.default_rng(1), 400, 10)
+        draw_offsets([0.5], 3)
         check("draw_offsets:樣本太短 → fail-loud", False)
     except RuntimeError:
         check("draw_offsets:樣本太短 → fail-loud", True)
@@ -957,16 +1261,19 @@ def selftest():
     peek = np.concatenate([(rets[1:] > 0).astype(float), [np.nan]])
     srp = strategy_returns(make_position(peek, 1), rets, cost=0.0)
     srn = strategy_returns(make_position((rets > 0).astype(float), 1), rets, cost=0.0)
+    b_p = block_ids(pd.bdate_range("2000-01-03", periods=len(srp["pos"])).values.astype("datetime64[D]"))
+    b_n = block_ids(pd.bdate_range("2000-01-03", periods=len(srn["pos"])).values.astype("datetime64[D]"))
     check("時間對齊:指標 = 明天漲跌(偷看)→ t 極大;指標 = 今天漲跌 → 無優勢",
-          nw_t(timing_excess(srp["pos"], srp["r"], srp["cost"])) > 20 and abs(nw_t(timing_excess(srn["pos"], srn["r"], srn["cost"]))) < 3.5)
+          nw_t(timing_series(srp["pos"], srp["r"], srp["cost"], b_p)) > 20 and abs(nw_t(timing_series(srn["pos"], srn["r"], srn["cost"], b_n))) < 3.5)
 
-    td3 = _trading_days("1990-01-02", "2019-12-31")
+    idx3 = _biz_days("1990-01-02", "2019-12-31")
+    rr3 = _true_roll_rows(idx3)
     rng = np.random.default_rng(6)
-    bser = 0.012 * np.sign(np.sin(np.arange(len(td3)) / 180.0)) + 0.002
+    bser = 0.012 * np.sign(np.sin(np.arange(len(idx3)) / 180.0)) + 0.002
     drift = np.where(bser > 0, 0.0009, -0.0006)
-    spot3 = 60.0 * np.cumprod(1.0 + drift + rng.normal(0, 0.012, len(td3)))
-    oil_df = _syn_curve(td3, spot3, bser)
-    gd = _trading_days("2005-01-03", "2019-12-31")
+    spot3 = 60.0 * np.cumprod(1.0 + drift + rng.normal(0, 0.012, len(idx3)))
+    oil_df = _syn_curve(idx3, rr3, spot3, bser, curv=0.003)
+    gd = _biz_days("2005-01-03", "2019-12-31")
     rng = np.random.default_rng(8)
     ry_true = 1.0 + np.cumsum(rng.normal(0, 0.03, len(gd)))
     gold_px = 100.0 * np.cumprod(1.0 + rng.normal(0.0002, 0.01, len(gd)))
@@ -976,20 +1283,18 @@ def selftest():
         o2 = oil_df.copy()
         o2.index.name = "date"
         _atomic_write_df(os.path.join(cache, "eia_wti_futures.csv"), o2, index=True)
-        _atomic_write_df(os.path.join(cache, "yahoo_GLD.csv"), pd.DataFrame(dict(date=pd.to_datetime(gd), close=gold_px)))
-        _atomic_write_df(os.path.join(cache, "fred_DFII10.csv"), pd.DataFrame(dict(date=pd.to_datetime(gd), value=ry_true)))
+        _atomic_write_df(os.path.join(cache, "yahoo_GLD.csv"), pd.DataFrame(dict(date=gd, close=gold_px)))
+        _atomic_write_df(os.path.join(cache, "fred_DFII10.csv"), pd.DataFrame(dict(date=gd, value=ry_true)))
         out = os.path.join(tdir, "out")
         ctx = run(out, 200, 777, cache=cache, log=lambda *a: None)
         fo, fg = ctx["fam"]["oil_curve"], ctx["fam"]["gold_real_yield"]
-        check("植入效應:oil_curve 通過、gold_real_yield(純隨機)不通過", fo["pass_prereg"] and not fg["pass_prereg"], (fo, fg))
-        ro = ctx["real"][fo["primary"]]
-        check("偏多策略的 null 平均 > 0(單純持有的報酬留在 null 裡)、時機超額 < 策略報酬", fo["null_mean"] > 0 and ro["te_ann"] < ro["ann_ret"],
-              (fo["null_mean"], ro["te_ann"], ro["ann_ret"]))
+        check("植入效應(區塊內有輪替):oil_curve 通過、gold_real_yield(純隨機)不通過", fo["pass_prereg"] and not fg["pass_prereg"], (fo, fg))
         st = ctx["states"]["oil_curve"]
         check("狀態表:逆價差時隔日報酬年化 > 正價差時", st["on"]["ann"] > st["off"]["ann"] and abs(st["on"]["share"] + st["off"]["share"] - 1) < 1e-9)
         rep = open(os.path.join(out, "report.md"), encoding="utf-8").read()
-        check("端到端:報告 / results.json / null.json 寫出,機制核對缺資料時標示略過", all(os.path.exists(os.path.join(out, x)) for x in ("report.md", "results.json", "null.json"))
-              and "家族判定" in rep and "資料不足" in rep)
+        check("端到端:報告 / results.json / null.json 寫出;非正式設定有標示;機制核對缺資料時標示略過;有日曆敏感度表",
+              all(os.path.exists(os.path.join(out, x)) for x in ("report.md", "results.json", "null.json"))
+              and "家族判定" in rep and "資料不足" in rep and "不是預先登記的正式設定" in rep and "換月日曆的敏感度" in rep and not ctx["prereg_run"])
         ctx2 = run(out, 200, 777, report_only=True, cache=cache, log=lambda *a: None)
         check("--report-only:沿用 null、判定一致", ctx2["fam"]["oil_curve"]["z"] == fo["z"])
         try:
@@ -998,38 +1303,57 @@ def selftest():
         except RuntimeError:
             check("--report-only:指紋不符 → 拒絕", True)
         bad = o2.copy()
-        bad[["F1", "F2", "F3", "F4"]] = o2[["F1", "F2", "F3", "F4"]].shift(1)
+        bad[["F1", "F2", "F3", "F4"]] = o2[["F1", "F2", "F3", "F4"]].shift(2)
         _atomic_write_df(os.path.join(cache, "eia_wti_futures.csv"), bad.dropna(), index=True)
         try:
             run(out, 50, 777, cache=cache, log=lambda *a: None)
-            check("換月日曆對不上 → 主流程 fail-loud", False)
+            check("資料整體錯位 → 主流程 fail-loud", False)
         except RuntimeError:
-            check("換月日曆對不上 → 主流程 fail-loud", True)
+            check("資料整體錯位 → 主流程 fail-loud", True)
+    idx4 = _biz_days("1990-01-02", "2019-12-31")
+    rr4 = _true_roll_rows(idx4)
+    rng = np.random.default_rng(12)
+    half = int(idx4.searchsorted(pd.Timestamp("2007-01-01")))
+    b4 = np.where(np.arange(len(idx4)) < half, 0.012, -0.010)
+    dr4 = np.where(np.arange(len(idx4)) < half, 0.0006, -0.0003)
+    spot4 = 60.0 * np.cumprod(1.0 + dr4 + rng.normal(0, 0.012, len(idx4)))
+    df4 = _syn_curve(idx4, rr4, spot4, b4, curv=0.003)
+    o4, _ = build_oil_series(df4, _true_roll_rows(df4.index))
+    real4 = evaluate_oil(o4, df4.index.values.astype("datetime64[D]"), grid=[FAMILIES["oil_curve"]["primary"]])
+    r4 = real4[cfg_id("oil_curve", FAMILIES["oil_curve"]["primary"])]
+    nt4 = null_for(r4, np.random.default_rng(3).random(300))
+    z4 = (r4["t_timing"] - nt4.mean()) / nt4.std(ddof=1)
+    check("一次性年代轉換:對全期平均的時機超額為正,但區塊內時機的 z 不顯著(這種巧合不再過閘)", r4["te_fullmean_ann"] > 0.01 and z4 < 1.9, (r4["te_fullmean_ann"], z4))
 
     rng = np.random.default_rng(9)
     ids = [cfg_id(f, g) for f, sp in FAMILIES.items() for g in sp["grid"]]
-    nullT = {i: rng.normal(1.0, 1.0, 500).tolist() for i in ids}
-    base = dict(active=True, t_net=4.5, te_ann=0.05, te_half1=0.03, te_half2=0.02, te_postpub=0.02)
+    nullT = {i: rng.normal(0.0, 1.0, 500).tolist() for i in ids}
+    base = dict(active=True, t_timing=3.5, te_ann=0.05, te_half1=0.03, te_half2=0.02, te_postpub=0.02)
 
     def fam_with(**over):
         rb = {i: dict(base) for i in ids}
         rb[cfg_id("oil_curve", FAMILIES["oil_curve"]["primary"])].update(over)
         return judge(rb, nullT)[0]["oil_curve"]
     check("judge:全部條件成立 → 通過", fam_with()["pass_prereg"])
-    check("judge:z 不過門檻 → 不通過(null 平均 1.0,t 2.5 只有 z 1.5)", not fam_with(t_net=2.5)["pass_prereg"])
+    check("judge:z 不過門檻 → 不通過", not fam_with(t_timing=1.5)["pass_prereg"])
     check("judge:時機超額任一半 ≤ 0 → 不通過", not fam_with(te_half1=-0.01)["pass_prereg"] and not fam_with(te_ann=0.0)["pass_prereg"])
     check("judge:發表後時機超額 ≤ 0 或缺 → 不通過", not fam_with(te_postpub=-0.01)["pass_prereg"] and not fam_with(te_postpub=None)["pass_prereg"])
     rb = {i: dict(base) for i in ids}
     for g in FAMILIES["oil_curve"]["grid"][5:]:
-        rb[cfg_id("oil_curve", g)]["t_net"] = -1.0
+        rb[cfg_id("oil_curve", g)]["t_timing"] = -1.0
     jf = judge(rb, nullT)[0]["oil_curve"]
     check("judge:8 組只有 5 組 z > 0 → 不通過", jf["grid_pos"] == 5 and not jf["pass_prereg"])
     thr2 = judge({i: dict(base) for i in ids}, nullT)[1]
-    check("主閘門檻:兩家族取最大後的 p95 介於 1.645 與 2.6", 1.7 < thr2 < 2.6, thr2)
+    check("主閘門檻:兩家族取最大後的 p95 介於 1.7 與 2.6", 1.7 < thr2 < 2.6, thr2)
+    fp0 = dict(PREREG["data"])
+    check("is_prereg:次數 / 種子 / 資料指紋任一不同 → 否", is_prereg(fp0, 1000, 777) and not is_prereg(fp0, 999, 777) and not is_prereg(fp0, 1000, 778)
+          and not is_prereg(dict(fp0, **{"yahoo_GLD.csv": "x"}), 1000, 777))
+    check("fingerprint:含程式本身的雜湊(改程式就不能沿用舊 null)", len(source_hash()) == 64
+          and fingerprint(fp0, 1000, 777) != fingerprint(fp0, 1000, 778))
 
     days = np.arange(20550, 20550 + 120)
-    dts = pd.to_datetime(days * 86400, unit="s")
-    is_wd = dts.dayofweek < 5
+    dts2 = pd.to_datetime(days * 86400, unit="s")
+    is_wd = dts2.dayofweek < 5
     far_px = 70.0 * np.cumprod(1.0 + np.where(is_wd, 0.001, 0.0))
     roll_every = 30
     gap = 0.02
@@ -1038,7 +1362,9 @@ def selftest():
                            volume=1.0, close_time=days * crypto_panel.DAY_MS + crypto_panel.DAY_MS - 1, quote_volume=1.0))
     fund = pd.DataFrame(dict(fundingTime=np.repeat(days, 3) * crypto_panel.DAY_MS + np.tile([8, 16, 24], 120) * crypto_panel.HOUR_MS,
                              fundingRate=-gap / roll_every / 3.0))
-    mk = lambda px: pd.DataFrame(dict(date=dts[is_wd], close=px[is_wd]))
+
+    def mk(px):
+        return pd.DataFrame(dict(date=dts2[is_wd], close=px[is_wd]))
     mech = perp_mechanism(kl, fund, mk(front_px), mk(far_px * 1.01), mk(far_px))
     check("機制核對:資金費為負 → 多方收到的為正;年化 ≈ 價差年化", mech is not None and mech["fund_received"] > 0
           and abs(mech["fund_ann_received"] - gap / roll_every * 365) < 0.02, mech)
@@ -1053,8 +1379,8 @@ def selftest():
 def main(argv=None):
     ap = argparse.ArgumentParser(description="TradFi 基本面實驗室(B 軌)")
     ap.add_argument("--fetch", action="store_true")
-    ap.add_argument("--null-runs", type=int, default=1000)
-    ap.add_argument("--seed", type=int, default=777)
+    ap.add_argument("--null-runs", type=int, default=PREREG["n_runs"])
+    ap.add_argument("--seed", type=int, default=PREREG["seed"])
     ap.add_argument("--out-dir", default=os.path.join(HERE, "research_out", "fundamental_lab"))
     ap.add_argument("--cache-dir", default=CACHE)
     ap.add_argument("--report-only", action="store_true")
@@ -1067,14 +1393,18 @@ def main(argv=None):
         run_fetch(cache=a.cache_dir)
         return 0
     if a.validate:
-        raw = load_oil(a.cache_dir)
-        raw = raw[raw.index >= raw["F2"].first_valid_index()]
-        v = validate_rolls(raw)
-        o = build_oil_series(raw)
-        print("換月日曆核對(位移: 成立比例):%s → %s" % ({k: round(x, 3) for k, x in v.items()}, "OK" if rolls_ok(v) else "對不上"))
-        print("交易日 %d(%s ~ %s)、到期日 %d、沿用舊報價 %d 日(最久 %d)、報酬無法計算 %d 日" % (
-            len(o), str(o.index[0])[:10], str(o.index[-1])[:10], int(o["is_exp"].sum()), int((o["stale"].values > 0).sum()),
-            int(o["stale"].values.max()), int(np.isnan(o["ret"].values[1:]).sum())))
+        po = prepare_oil(a.cache_dir)
+        v = validate_rolls(po["raw"], po["rows"])
+        how = {}
+        for x in po["detail"]:
+            how[x["how"]] = how.get(x["how"], 0) + 1
+        print("交易日 %d(%s ~ %s);假日補列丟掉 %d 列;換月 %d 個月:%s" % (
+            len(po["raw"]), str(po["raw"].index[0])[:10], str(po["raw"].index[-1])[:10], len(po["filler"]), len(po["rows"]), how))
+        for x in po["detail"]:
+            if x["how"] != "agree":
+                print("  %s  %-8s 採用 %s(c0 %s / c1 %s / c2 %s)" % (x["month"], x["how"], x["pick"], x["c0"], x["c1"], x["c2"]))
+        print("整體錯位核對(位移: 成立比例):%s → %s" % ({k: round(x, 3) for k, x in v.items()}, "OK" if rolls_ok(v) else "對不上"))
+        print("報酬建構:%s" % po["meta"])
         return 0 if rolls_ok(v) else 1
     run(a.out_dir, a.null_runs, a.seed, report_only=a.report_only, cache=a.cache_dir)
     print("報告:%s" % os.path.join(a.out_dir, "report.md"))

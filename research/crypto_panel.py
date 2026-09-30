@@ -9,11 +9,13 @@ except Exception:
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
 import time
 import uuid
+import zipfile
 from datetime import datetime, timezone
 
 import numpy as np
@@ -28,6 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE = os.path.join(HERE, "spot_cache", "crypto_xs")
 FAPI = "https://fapi.binance.com"
 S3 = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
+VISION = "https://data.binance.vision"
 ARCHIVE_PREFIX = "data/futures/um/monthly/klines/"
 DAY_MS = 86_400_000
 HOUR_MS = 3_600_000
@@ -291,6 +294,48 @@ def fetch_funding_pages(symbol, start_ms, now_ms, getter, pace=0.0, sleep=time.s
     return rows
 
 
+def parse_funding_archive_csv(text):
+    out = []
+    for ln in text.splitlines():
+        parts = [x.strip() for x in ln.split(",")]
+        if len(parts) < 3 or not parts[0].isdigit():
+            continue
+        out.append(dict(fundingTime=int(parts[0]), fundingRate=float(parts[2])))
+    return out
+
+
+def _month_range(first_ms, last_ms):
+    a = datetime.fromtimestamp(int(first_ms) / 1000, tz=timezone.utc)
+    b = datetime.fromtimestamp(int(last_ms) / 1000, tz=timezone.utc)
+    y, m = a.year, a.month
+    while (y, m) <= (b.year, b.month):
+        yield y, m
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+
+
+def fetch_funding_archive(base, first_ms, last_ms, http_bytes, pace=0.0, sleep=time.sleep):
+    rows = []
+    for y, m in _month_range(first_ms, last_ms):
+        url = "%s/data/futures/um/monthly/fundingRate/%s/%s-fundingRate-%04d-%02d.zip" % (VISION, base, base, y, m)
+        b = http_bytes(url)
+        if b is None:
+            continue
+        with zipfile.ZipFile(io.BytesIO(b)) as z:
+            for nm in z.namelist():
+                rows += parse_funding_archive_csv(z.read(nm).decode("utf-8", errors="replace"))
+        if pace:
+            sleep(pace)
+    return [r for r in rows if int(first_ms) <= r["fundingTime"] <= int(last_ms)]
+
+
+def _http_bytes(url):
+    r = requests.get(url, timeout=40)
+    if r.status_code == 404:
+        return None
+    r.raise_for_status()
+    return r.content
+
+
 def rows_to_fund_df(rows):
     if not rows:
         return pd.DataFrame(columns=FUND_COLS)
@@ -347,7 +392,8 @@ def update_klines(symbol, now_ms, getter, state, cache=CACHE, pace=0.0, sleep=ti
     return df, "fetched"
 
 
-def update_funding(symbol, first_ms, now_ms, getter, state, kl_final=False, cache=CACHE, pace=0.0, sleep=time.sleep, last_ms=None):
+def update_funding(symbol, first_ms, now_ms, getter, state, kl_final=False, cache=CACHE, pace=0.0, sleep=time.sleep, last_ms=None,
+                   archive_bytes=None):
     path = os.path.join(cache, "fund", safe_name(symbol) + ".csv")
     st = state.setdefault("fund:" + symbol, {})
     old = _read_csv(path, FUND_COLS) if os.path.exists(path) else None
@@ -370,6 +416,9 @@ def update_funding(symbol, first_ms, now_ms, getter, state, kl_final=False, cach
             via = "fetched(base)"
         except InvalidSymbol:
             rows = []
+        if not rows and archive_bytes is not None:
+            rows = fetch_funding_archive(base, max(1, int(first_ms)), int(last_ms) + DAY_MS, archive_bytes, pace=0.2 if pace else 0.0, sleep=sleep)
+            via = "fetched(archive)"
     new = rows_to_fund_df(rows)
     if old is not None and len(old):
         df = pd.concat([old, new], ignore_index=True).drop_duplicates("fundingTime", keep="last") \
@@ -446,7 +495,6 @@ def build_panel_arrays(kl_by_symbol, fund_by_symbol):
             col = np.full(T, np.nan)
             if keep.any():
                 lo, hi = int(fi[keep].min()), int(fi[keep].max())
-                col[lo:hi + 1] = 0.0
                 col[fi[keep]] = fd.values[keep]
                 gaps = int((hi - lo + 1) - keep.sum())
                 if gaps:
@@ -584,7 +632,8 @@ def run_fetch(cache=CACHE, fund_top_k=FUND_TOP_K, log=print, limit=None):
         sub, _ = trim_alive(kl[s])
         first, last = int(sub["open_time"].iloc[0]), int(sub["open_time"].iloc[-1])
         try:
-            _, act = update_funding(s, first, now, paced, state, kl_final=bool(state.get(s, {}).get("final")), cache=cache, last_ms=last)
+            _, act = update_funding(s, first, now, paced, state, kl_final=bool(state.get(s, {}).get("final")), cache=cache, last_ms=last,
+                                    archive_bytes=_http_bytes)
         except RuntimeError as e:
             act = "error"
             ferrors.append([s, str(e)[-120:]])
@@ -800,7 +849,8 @@ def selftest():
           and abs(np.nansum(panel["fund"][:, jA]) - 0.06) < 1e-9, float(np.nansum(panel["fund"][:, jA])))
     fgap = fA[(fA["fundingTime"] < 19100 * DAY_MS) | (fA["fundingTime"] > 19103 * DAY_MS)]
     p2, qa2 = build_panel_arrays({"AAA": kA}, {"AAA": fgap})
-    check("面板:資金費覆蓋區間內缺日 → 0 並計數", qa2["fund_gap_days"].get("AAA", 0) >= 2 and p2["fund"][101, 0] == 0.0, qa2["fund_gap_days"])
+    check("面板:資金費覆蓋區間內缺日 → NaN 並計數(不補 0)", qa2["fund_gap_days"].get("AAA", 0) >= 2 and np.isnan(p2["fund"][101, 0])
+          and np.isfinite(p2["fund"][99, 0]) and np.isfinite(p2["fund"][104, 0]), qa2["fund_gap_days"])
     kD = rows_to_kl_df(_kl_rows(19000, [1.0, 1.0, 9.0, 9.0], [1.0] * 4), now)
     _, qa3 = build_panel_arrays({"DDD": kD}, {})
     check("面板 QA:單日 |報酬| > 500% 列出", len(qa3["big_moves"]) == 1 and qa3["big_moves"][0][0] == "DDD")
@@ -867,6 +917,31 @@ def selftest():
         check("update_funding:…SETTLED 查不到 → 用原名 + 存活時間窗再查", a_old == "fetched(base)" and len(f_old) == 301
               and qseen[0][0] == "BNXUSDTSETTLED" and qseen[1] == ("BNXUSDT", 18100 * DAY_MS)
               and int(f_old["fundingTime"].iloc[-1]) <= 18100 * DAY_MS, (a_old, None if f_old is None else len(f_old), qseen))
+        def mkzip(y, m, n=5, header=True):
+            t0 = int(datetime(y, m, 1, tzinfo=timezone.utc).timestamp() * 1000)
+            body = ("calc_time,funding_interval_hours,last_funding_rate\n" if header else "") + "".join(
+                "%d,8,0.0001\n" % (t0 + i * 8 * HOUR_MS + 7) for i in range(n))
+            bio = io.BytesIO()
+            with zipfile.ZipFile(bio, "w") as z:
+                z.writestr("LITUSDT-fundingRate-%04d-%02d.csv" % (y, m), body)
+            return bio.getvalue()
+        urls = []
+
+        def ab(url):
+            urls.append(url.rsplit("/", 1)[-1])
+            if "2021-03" in url:
+                return None
+            y, m = int(url[-11:-7]), int(url[-6:-4])
+            return mkzip(y, m, header=(m != 4))
+        t_a = int(datetime(2021, 2, 18, tzinfo=timezone.utc).timestamp() * 1000)
+        t_b = int(datetime(2021, 5, 1, 8, tzinfo=timezone.utc).timestamp() * 1000)
+        f_ar, a_ar = update_funding("LITUSDTSETTLED", t_a, 19000 * DAY_MS, lambda u, p_: [], state, kl_final=True, cache=td, pace=0,
+                                    last_ms=t_b - DAY_MS, archive_bytes=ab)
+        check("update_funding:API 兩種名稱都查不到 → 歸檔月檔(逐月、404 跳過、有無表頭皆可、只留時間窗內)",
+              a_ar == "fetched(archive)" and urls == ["LITUSDT-fundingRate-2021-0%d.zip" % k for k in (2, 3, 4, 5)]
+              and len(f_ar) == 5 + 1 and int(f_ar["fundingTime"].iloc[-1]) <= t_b, (a_ar, urls, None if f_ar is None else len(f_ar)))
+        check("parse_funding_archive_csv:表頭 / 空行略過", parse_funding_archive_csv("calc_time,funding_interval_hours,last_funding_rate\n\n1654041600000,8,0.0001\n")
+              == [dict(fundingTime=1654041600000, fundingRate=0.0001)])
         f_none, a_none = update_funding("XYZUSDT", 18000 * DAY_MS, 19000 * DAY_MS, gs, state, cache=td, pace=0, last_ms=18100 * DAY_MS)
         check("update_funding:一般符號查不到 → empty(不拿別的符號頂替)", f_none is None and a_none == "empty")
         meta = save_panel(panel, qa, cache=td)
