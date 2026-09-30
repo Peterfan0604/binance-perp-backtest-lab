@@ -15,6 +15,7 @@ RESEARCH_MODULES = (
     "placebo_gate.py", "promotion_portfolio_check.py", "gen_research_lanes.py",
     "universe_screen.py", "spot_intraday.py", "spot_proxy_research.py",
     "qr_strategies_v2.py", "strategy_lab.py", "perp_session_eda.py",
+    "crypto_panel.py", "xs_lab.py", "fundamental_lab.py",
 )
 
 
