@@ -58,6 +58,23 @@ LANES = [
     dict(name="YH_MU", perp="MUUSDT", interval="1d", src="yahoo", ticker="MU"),
 ]
 
+LANES_EQUITY_VOL = [
+    dict(name="YH_QQQ", perp="QQQUSDT", interval="1d", src="yahoo", ticker="QQQ"),
+    dict(name="YH_NVDA", perp="NVDAUSDT", interval="1d", src="yahoo", ticker="NVDA"),
+    dict(name="YH_INTC", perp="INTCUSDT", interval="1d", src="yahoo", ticker="INTC"),
+    dict(name="YH_MU", perp="MUUSDT", interval="1d", src="yahoo", ticker="MU"),
+    dict(name="YH_GOOGL", perp="GOOGLUSDT", interval="1d", src="yahoo", ticker="GOOGL"),
+    dict(name="YH_MSFT", perp="MSFTUSDT", interval="1d", src="yahoo", ticker="MSFT"),
+    dict(name="YH_AVGO", perp="AVGOUSDT", interval="1d", src="yahoo", ticker="AVGO"),
+    dict(name="YH_TSM", perp="TSMUSDT", interval="1d", src="yahoo", ticker="TSM"),
+    dict(name="YH_LRCX", perp="LRCXUSDT", interval="1d", src="yahoo", ticker="LRCX"),
+]
+LANE_SETS = {"daily_v2": LANES, "equity_vol": LANES_EQUITY_VOL}
+NULL_MODES = ("shared_segment", "legacy")
+DEFAULT_NULL_MODE = "shared_segment"
+DAY_KEY_START = _ms_day = 7305
+DAY_KEY_N = 16_800
+
 CSV_COLS = ("lane", "perp", "asset_class", "interval", "strategy", "cohort", "years", "status", "oos_n", "oos_t",
             "oos_total", "oos_ev", "ci_excl0", "folds_valid", "pstab", "params", "exit_mode", "max_hold_bars",
             "lane_pass", "null_p", "R_total", "R_mean", "fund_daily", "total_after_funding", "R_total_after_funding",
@@ -89,14 +106,22 @@ def lane_key(lane):
     return "%s|%s" % (lane["name"], lane["interval"])
 
 
-def lab_strategies():
+def lab_strategies(registry="v2"):
     out = {}
-    for k, v in qr_strategies.STRATEGIES.items():
-        if set(v.get("asset_classes") or []) == {"crypto"}:
-            continue
-        out[k] = dict(v, cohort="baseline")
-    for k, v in V2.STRATEGIES_V2.items():
-        out[k] = dict(v, cohort="new")
+    if registry == "v2":
+        for k, v in qr_strategies.STRATEGIES.items():
+            if set(v.get("asset_classes") or []) == {"crypto"}:
+                continue
+            out[k] = dict(v, cohort="baseline")
+        for k, v in V2.STRATEGIES_V2.items():
+            out[k] = dict(v, cohort="new")
+    elif registry == "vol":
+        d = qr_strategies.STRATEGIES["donchian"]
+        out["donchian"] = dict(d, cohort="control", asset_classes=["equity"], intervals=["1d"])
+        for k, v in V2.STRATEGIES_VOL.items():
+            out[k] = dict(v, cohort=v.get("cohort", "new"))
+    else:
+        raise ValueError("unknown registry %r" % registry)
     return out
 
 
@@ -251,11 +276,13 @@ def t_of(x):
 
 
 def _task(args):
-    (run_idx, lane, kl, cfg_lane, strategies, block_bars, seed, placebo) = args
+    (run_idx, lane, kl, cfg_lane, strategies, block_bars, seed, placebo, null_mode) = args[:9]
     out = dict(run=run_idx, lane=lane_key(lane), name=lane["name"], interval=lane["interval"], error=None, rows=[], elapsed=0.0)
     t0 = time.time()
     try:
-        if placebo:
+        if placebo and null_mode == "shared_segment":
+            df_in = path_from_perm(kl, segment_day_perm(kl, cfg_lane, day_keys(seed, run_idx)))
+        elif placebo:
             rng = np.random.default_rng(PG.task_seed(seed, run_idx, lane["name"], lane["interval"]))
             df_in = PG.make_placebo_path(kl, block_bars, rng)
         else:
@@ -326,6 +353,78 @@ def block_bars_of(interval):
     return PG.block_bars_for(interval, 24)
 
 
+def day_keys(seed, run_idx):
+    rng = np.random.default_rng([int(seed), int(run_idx), 20260930])
+    return rng.random(DAY_KEY_N)
+
+
+def lane_segments(n, cfg):
+    split = int(n * cfg["train_frac"])
+    mode = qr_engine._wf_validate(cfg)
+    if mode == "single":
+        return [(0, split), (split, n)]
+    _req, folds = qr_engine._wf_resolve_folds(cfg, n - split)
+    return [(0, split)] + [tuple(b) for b in qr_engine._wf_fold_bounds(split, n, folds)]
+
+
+def segment_day_perm(df, cfg, keys):
+    n = len(df)
+    days = (df["open_time"].values.astype("int64") // DAY_MS) - DAY_KEY_START
+    if days.min() < 0 or days.max() >= DAY_KEY_N:
+        raise ValueError("bar 日期超出日期鍵表範圍(1990~2035)")
+    perm = np.empty(n, dtype=np.int64)
+    perm[0] = 0
+    for a, b in lane_segments(n, cfg):
+        a = max(a, 1)
+        if b <= a:
+            continue
+        idx = np.arange(a, b)
+        d = days[a:b]
+        starts = np.flatnonzero(np.r_[True, d[1:] != d[:-1]])
+        ends = np.r_[starts[1:], len(d)]
+        order = np.argsort(keys[d[starts]], kind="stable")
+        out = np.concatenate([idx[starts[k]:ends[k]] for k in order]) if len(starts) else idx
+        perm[a:b] = out
+    return perm
+
+
+def path_from_perm(df, perm):
+    n = len(df)
+    o = np.asarray(df["open"].values, dtype=float)
+    h = np.asarray(df["high"].values, dtype=float)
+    l = np.asarray(df["low"].values, dtype=float)
+    c = np.asarray(df["close"].values, dtype=float)
+    if n == 0:
+        return df.copy().reset_index(drop=True)
+    for name, arr in (("open", o), ("high", h), ("low", l), ("close", c)):
+        if not np.all(np.isfinite(arr)) or np.any(arr <= 0):
+            raise ValueError("%s 含非有限或 <=0 的值" % name)
+    perm = np.asarray(perm, dtype=np.int64)
+    if perm[0] != 0 or len(perm) != n or len(set(perm.tolist())) != n:
+        raise ValueError("perm 必須是 0..n-1 的排列且 perm[0] == 0")
+    lr = np.diff(np.log(c))
+    logc = np.empty(n)
+    logc[0] = math.log(c[0])
+    if n > 1:
+        logc[1:] = logc[0] + np.cumsum(lr[perm[1:] - 1])
+    c_new = np.exp(logc)
+    c_new[0] = c[0]
+    o_new = c_new * (o[perm] / c[perm])
+    h_new = c_new * (h[perm] / c[perm])
+    l_new = c_new * (l[perm] / c[perm])
+    h_new = np.maximum(h_new, np.maximum(o_new, c_new))
+    l_new = np.minimum(l_new, np.minimum(o_new, c_new))
+    out = df.iloc[perm].reset_index(drop=True).copy()
+    for col in ("open_time", "close_time"):
+        if col in df.columns:
+            out[col] = df[col].values
+    out["open"] = o_new
+    out["high"] = h_new
+    out["low"] = l_new
+    out["close"] = c_new
+    return out
+
+
 def lab_fingerprint(plan):
     import hashlib
     items = []
@@ -348,7 +447,7 @@ def threshold_interval(maxima, q=95, n_boot=2000, seed=20260930):
 
 
 def run_real(plan, workers=1, log=print):
-    tasks = [(0, ln, kl, cfg_lane, strats, block_bars_of(ln["interval"]), 0, False) for ln, kl, cfg_lane, strats in plan]
+    tasks = [(0, ln, kl, cfg_lane, strats, block_bars_of(ln["interval"]), 0, False, "legacy") for ln, kl, cfg_lane, strats in plan]
     recs = []
     t0 = time.time()
 
@@ -375,16 +474,19 @@ def run_real(plan, workers=1, log=print):
     return rows, errors
 
 
-def run_null(plan, n_runs, seed, workers=1, min_oos=20, log=print):
+def run_null(plan, n_runs, seed, workers=1, min_oos=20, null_mode=DEFAULT_NULL_MODE, log=print):
     n_runs = int(n_runs)
+    if null_mode not in NULL_MODES:
+        raise ValueError("unknown null_mode %r" % null_mode)
     tasks = []
     for r in range(n_runs):
         for ln, kl, cfg_lane, strats in plan:
-            tasks.append((r, ln, kl, cfg_lane, strats, block_bars_of(ln["interval"]), seed, True))
+            tasks.append((r, ln, kl, cfg_lane, strats, block_bars_of(ln["interval"]), seed, True, null_mode))
     per_run = {r: [] for r in range(n_runs)}
     t0 = time.time()
     done_runs = [0]
     lane_max, fam_max, per_row, per_fam, errors = [None] * n_runs, [None] * n_runs, {}, {}, []
+    fam_by_run = [dict() for _ in range(n_runs)]
 
     def finish(r):
         ts, fams = [], {}
@@ -407,6 +509,7 @@ def run_null(plan, n_runs, seed, workers=1, min_oos=20, log=print):
             pf = pooled_family(items)
             if pf:
                 per_fam.setdefault(fam, []).append(pf["t"])
+                fam_by_run[r][fam] = pf["t"]
                 ft.append(pf["t"])
         lane_max[r] = max(ts) if ts else None
         fam_max[r] = max(ft) if ft else None
@@ -424,9 +527,18 @@ def run_null(plan, n_runs, seed, workers=1, min_oos=20, log=print):
         if len(per_run[rec["run"]]) == n_per_run:
             finish(rec["run"])
     _run_tasks(tasks, workers, done)
-    return dict(n_runs=n_runs, seed=int(seed), lane_max_t=lane_max, family_max_t=fam_max,
+    fam_null = {}
+    for fam, vals in per_fam.items():
+        v = np.asarray(vals, dtype=float)
+        fam_null[fam] = dict(mean=float(v.mean()), sd=(float(v.std(ddof=1)) if len(v) > 1 else 0.0), n=int(len(v)))
+    zmax = []
+    for r in range(n_runs):
+        zs = [(t - fam_null[f]["mean"]) / fam_null[f]["sd"] for f, t in fam_by_run[r].items() if fam_null[f]["sd"] > 0]
+        zmax.append(max(zs) if zs else None)
+    return dict(n_runs=n_runs, seed=int(seed), null_mode=null_mode, lane_max_t=lane_max, family_max_t=fam_max,
                 p95_lane_max_t=PG.percentile(lane_max, 95), p99_lane_max_t=PG.percentile(lane_max, 99),
                 p95_family_max_t=PG.percentile(fam_max, 95), p99_family_max_t=PG.percentile(fam_max, 99),
+                family_null=fam_null, zmax=zmax, p95_zmax=PG.percentile(zmax, 95), p99_zmax=PG.percentile(zmax, 99),
                 per_row=per_row, per_family=per_fam, errors=errors[:50], elapsed_sec=round(time.time() - t0, 1))
 
 
@@ -445,6 +557,19 @@ def family_pass(fam, p95_family_max):
     if p95_family_max is None:
         return None
     return bool(fam["t"] > p95_family_max)
+
+
+def family_pass_std(fam, null):
+    if not fam or fam.get("total_R", 0) <= 0 or fam.get("frac_lanes_pos", 0) < MIN_FRAC_POS:
+        return False
+    if "total_R_after_funding" in fam and not fam["total_R_after_funding"] > 0:
+        return False
+    if not null or null.get("p95_zmax") is None:
+        return None
+    fn = (null.get("family_null") or {}).get("%s|%s" % (fam["strategy"], fam["interval"]))
+    if not fn or not fn.get("sd"):
+        return None
+    return bool((fam["t"] - fn["mean"]) / fn["sd"] > null["p95_zmax"])
 
 
 def build_families(rows):
@@ -487,6 +612,11 @@ def judge(rows, fams, null, min_oos):
         r["null_p"] = null_p((r.get("oos") or {}).get("tstat"), ((null or {}).get("per_row") or {}).get(key))
     for key, f in fams.items():
         f["pass"] = family_pass(f, p95_fam)
+        fn = ((null or {}).get("family_null") or {}).get(key)
+        f["null_mean"] = fn["mean"] if fn else None
+        f["null_sd"] = fn["sd"] if fn else None
+        f["z"] = ((f["t"] - fn["mean"]) / fn["sd"]) if fn and fn.get("sd") else None
+        f["pass_std"] = family_pass_std(f, null)
         f["null_p"] = null_p(f["t"], ((null or {}).get("per_family") or {}).get(key))
         f["fw_p"] = null_p(f["t"], [v for v in ((null or {}).get("family_max_t") or []) if v is not None])
         f["survives_funding"] = bool(f["total_R_after_funding"] > 0)
@@ -606,7 +736,9 @@ def render(rows, fams, null, null_reason, errors, cfg, elapsed=None):
     p95f = (null or {}).get("p95_family_max_t")
     L.append("## 總覽")
     L.append("")
-    L.append("| 項目 | 對照組(既有 8 把) | 新策略(3 把) |")
+    n_ctl = len({r["strategy"] for r in valid if r.get("cohort") != "new"})
+    n_new = len({r["strategy"] for r in valid if r.get("cohort") == "new"})
+    L.append("| 項目 | 對照組(%d 把) | 新策略(%d 把) |" % (n_ctl, n_new))
     L.append("|---|---|---|")
     for label, fn in (
         ("列數(VALID)", lambda rs: "%d" % len(rs)),
@@ -617,13 +749,15 @@ def render(rows, fams, null, null_reason, errors, cfg, elapsed=None):
         ("單 lane 通過", lambda rs: "%d%s" % (sum(1 for r in rs if r.get("lane_pass") is True),
                                            "(待 placebo)" if p95l is None else "")),
     ):
-        L.append("| %s | %s | %s |" % (label, fn([r for r in valid if r.get("cohort") == "baseline"]),
+        L.append("| %s | %s | %s |" % (label, fn([r for r in valid if r.get("cohort") != "new"]),
                                       fn([r for r in valid if r.get("cohort") == "new"])))
     L.append("")
     L.append("| placebo 門檻 | 數值 |")
     L.append("|---|---|")
     if null:
-        L.append("| 次數 | %d |" % null.get("n_runs"))
+        L.append("| 次數 / 重排方式 | %d / %s |" % (null.get("n_runs"), null.get("null_mode", "legacy")))
+        if null.get("p95_zmax") is not None:
+            L.append("| **主閘:家族標準化 z 最大值的 p95 / p99** | **%.2f** / %s |" % (null["p95_zmax"], _f(null.get("p99_zmax"), "%.2f")))
         L.append("| 單 lane:純運氣最大 t 的 p95 / p99 | %s / %s |" % (_f(p95l, "%.2f"), _f(null.get("p99_lane_max_t"), "%.2f")))
         L.append("| 家族:純運氣最大 t 的 p95 / p99 | %s / %s |" % (_f(p95f, "%.2f"), _f(null.get("p99_family_max_t"), "%.2f")))
         il, if_ = threshold_interval(null.get("lane_max_t")), threshold_interval(null.get("family_max_t"))
@@ -644,13 +778,16 @@ def render(rows, fams, null, null_reason, errors, cfg, elapsed=None):
     L.append("")
     L.append("p 值 = 與自己家族的 null 比;整體 p = 與「所有家族最大值」的 null 比(多重比較後)。")
     L.append("")
-    L.append("| 策略 | 週期 | 組別 | lane 數 | 交易筆數 | 正報酬 lane | 總 R | 每年 R | t | 扣資金費後總 R | 扣後 t | p 值 | 整體 p | 通過 | 扣漲幅後總 R | 扣漲幅後 t |")
-    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    L.append("z = (t − 家族自己 null 的平均) ÷ 標準差;**主閘通過 = z > 所有家族 z 最大值的 p95**(第二輪起)。「原始閘」= 第一輪的未標準化規則。")
+    L.append("")
+    L.append("| 策略 | 週期 | 組別 | lane 數 | 交易筆數 | 正報酬 lane | 總 R | 每年 R | t | null 平均 / sd | z | 主閘 | 扣資金費後總 R | 扣後 t | p 值 | 整體 p | 原始閘 | 扣漲幅後總 R | 扣漲幅後 t |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for key, f in sorted(fams.items(), key=lambda kv: -kv[1]["t"]):
-        L.append("| %s | %s | %s | %d | %d | %d/%d | %+.1f | %s | %.2f | %+.1f | %.2f | %s | %s | %s | %s | %s |" % (
+        L.append("| %s | %s | %s | %d | %d | %d/%d | %+.1f | %s | %.2f | %s / %s | %s | %s | %+.1f | %.2f | %s | %s | %s | %s | %s |" % (
             f["strategy"], f["interval"], "新" if f["cohort"] == "new" else "對照", f["n_lanes"], f["n_trades"],
             round(f["frac_lanes_pos"] * f["n_lanes"]), f["n_lanes"], f["total_R"], _f(f.get("R_per_year"), "%+.1f"),
-            f["t"], f["total_R_after_funding"], f["t_after_funding"], _f(f.get("null_p"), "%.2f"), _f(f.get("fw_p"), "%.2f"),
+            f["t"], _f(f.get("null_mean"), "%.2f"), _f(f.get("null_sd"), "%.2f"), _f(f.get("z"), "%.2f"), _MARK[f.get("pass_std")],
+            f["total_R_after_funding"], f["t_after_funding"], _f(f.get("null_p"), "%.2f"), _f(f.get("fw_p"), "%.2f"),
             _MARK[f.get("pass")],
             _f(f.get("total_R_excess"), "%+.1f"), _f(f.get("t_excess"), "%.2f")))
     seen = {}
@@ -686,11 +823,11 @@ def render(rows, fams, null, null_reason, errors, cfg, elapsed=None):
             ("%d / %+.1f%% / %s" % (pc["n"], pc["total"] * 100, ("%.2f" % pc["t"]) if pc["n"] >= 5 else "-")) if pc else "-",
             _MARK[r.get("lane_pass")]))
     L.append("")
-    L.append("## 對照組依 t 排序前 12 列(既有策略搬到 4h / 1d)")
+    L.append("## 對照組依 t 排序前 12 列")
     L.append("")
     L.append("| 策略 | lane | 週期 | OOS 筆 | t | 總報酬 | CI 排除 0 | 總 R | 扣資金費後總報酬 | 單 lane 通過 |")
     L.append("|---|---|---|---|---|---|---|---|---|---|")
-    for r in sorted([r for r in valid if r.get("cohort") == "baseline"], key=lambda r: -float(r["oos"]["tstat"]))[:12]:
+    for r in sorted([r for r in valid if r.get("cohort") != "new"], key=lambda r: -float(r["oos"]["tstat"]))[:12]:
         o, tr = r["oos"], r.get("trades") or []
         L.append("| %s | %s | %s | %d | %.2f | %+.1f%% | %s | %s | %s | %s |" % (
             r["strategy"], r["symbol"], r["interval"], o["n"], o["tstat"], o["total"] * 100,
@@ -704,7 +841,6 @@ def render(rows, fams, null, null_reason, errors, cfg, elapsed=None):
     L.append("")
     L.append("| 週期 | 列數 | t 中位 | t > 0 的比例 |")
     L.append("|---|---|---|---|")
-    L.append("| 15m(AR-26,現貨) | 48 | 見 spot_proxy/report.md | |")
     for k in ("4h", "1d"):
         if k in by:
             L.append("| %s | %d | %.2f | %.0f%% |" % (k, len(by[k]), float(np.median(by[k])), 100 * np.mean(np.asarray(by[k]) > 0)))
@@ -743,10 +879,10 @@ def write_all(out_dir, rows, fams, null, report):
 
 
 def run(lanes=None, workers=4, placebo_runs=0, seed=12345, out_dir=OUT_DIR, intraday_root=None, yahoo_root=None,
-        perp_cache=None, report_only=False, strategies=None, log=print):
+        perp_cache=None, report_only=False, strategies=None, registry="v2", null_mode=DEFAULT_NULL_MODE, log=print):
     lanes = list(lanes or LANES)
     cfg = make_lab_cfg(qr_data.CONFIG, lanes)
-    strategies = strategies or lab_strategies()
+    strategies = strategies or lab_strategies(registry)
     perp_cache = perp_cache or os.path.join(HERE, qr_data.CONFIG.get("cache_dir", "data_cache"))
     slip = qr_engine._load_slippage_table(dict(qr_data.CONFIG))
     min_oos = int(cfg["min_trades_oos"])
@@ -773,10 +909,10 @@ def run(lanes=None, workers=4, placebo_runs=0, seed=12345, out_dir=OUT_DIR, intr
         if plan is None:
             plan, _m = build_plan(lanes, cfg, strategies, slip, intraday_root, yahoo_root, log=log)
         log("[placebo] %d runs × %d lanes" % (int(placebo_runs), len(plan)))
-        null = run_null(plan, int(placebo_runs), seed, workers=workers, min_oos=min_oos, log=log)
+        null = run_null(plan, int(placebo_runs), seed, workers=workers, min_oos=min_oos, null_mode=null_mode, log=log)
         null.update(schema=1, kind="strategy_lab_null", generated_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     lanes=[lane_key(l) for l in lanes], strategies=sorted(strategies), cfg_fingerprint=PG.cfg_fingerprint(cfg),
-                    lab_fingerprint=lab_fingerprint(plan))
+                    lab_fingerprint=lab_fingerprint(plan) + "|" + null_mode)
         _atomic_write_text(null_path, json.dumps(null, ensure_ascii=False, indent=1, default=_jd))
     elif os.path.exists(null_path):
         try:
@@ -788,7 +924,7 @@ def run(lanes=None, workers=4, placebo_runs=0, seed=12345, out_dir=OUT_DIR, intr
             elif null.get("lab_fingerprint"):
                 if plan is None:
                     plan, _m = build_plan(lanes, cfg, strategies, slip, intraday_root, yahoo_root, log=lambda *_a: None)
-                if null["lab_fingerprint"] != lab_fingerprint(plan):
+                if null["lab_fingerprint"] != lab_fingerprint(plan) + "|" + null_mode:
                     null, null_reason = None, "既有 null 的資料版本 / 策略格點 / 時間停損與本次不同 → 需重跑 placebo"
         except Exception as e:
             null, null_reason = None, "null 檔讀取失敗(%s)" % type(e).__name__
@@ -867,6 +1003,48 @@ def selftest():
           and cl["max_hold_bars"] == base["max_hold_bars"])
     check("strategy_cfg:turn_of_month 覆寫為 3、其餘回同一物件",
           strategy_cfg(cl, strategies["turn_of_month"])["max_hold_bars"] == 3 and strategy_cfg(cl, strategies["tsmom"]) is cl)
+
+    sv = lab_strategies("vol")
+    check("registry vol:3 新 + 2 對照(donchian、climax_novol),皆限股票 1d",
+          sorted(k for k, v in sv.items() if v["cohort"] == "new") == ["vol_breakout", "vol_climax", "vol_premium"]
+          and sorted(k for k, v in sv.items() if v["cohort"] == "control") == ["climax_novol", "donchian"]
+          and all(v["asset_classes"] == ["equity"] and v["intervals"] == ["1d"] for v in sv.values()))
+    check("lane set equity_vol:9 檔 Yahoo 日線、類別皆 equity、無重複",
+          len(LANES_EQUITY_VOL) == 9 and all(l["src"] == "yahoo" and qr_strategies.asset_class_of(l["perp"]) == "equity" for l in LANES_EQUITY_VOL)
+          and len({l["name"] for l in LANES_EQUITY_VOL}) == 9)
+    dpp = _syn_lane(1500, 41, DAY_MS, trend=0.001, vol=0.01)
+    dpp["volume"] = 1000.0
+    cl1 = PG.lane_cfg(make_lab_cfg(base, [qqq1]), "QQQUSDT", "1d", {})
+    rng_ = np.random.default_rng(PG.task_seed(5, 0, "X", "1d"))
+    pg_path, pg_perm = PG.make_placebo_path(dpp, 1, rng_, return_perm=True)
+    my_path = path_from_perm(dpp, pg_perm)
+    check("path_from_perm:同一 perm 與 placebo_gate.make_placebo_path 位元相同",
+          all(np.array_equal(pg_path[c].values, my_path[c].values) for c in ("open", "high", "low", "close", "open_time", "volume")))
+    keys = day_keys(5, 0)
+    perm = segment_day_perm(dpp, cl1, keys)
+    segs = lane_segments(len(dpp), cl1)
+    ok_seg = perm[0] == 0 and len(set(perm.tolist())) == len(dpp)
+    for a, b in segs:
+        a = max(a, 1)
+        ok_seg &= set(perm[a:b].tolist()) == set(range(a, b))
+    check("segment_day_perm:第 0 根錨定、每個區段內是排列(漲幅留在各段)、訓練段 + 2 折 = 3 段", ok_seg and len(segs) == 3, segs)
+    check("segment_day_perm:不是恆等排列", not np.array_equal(perm, np.arange(len(dpp))))
+    dpp2 = dpp.copy()
+    dpp2["close"] = dpp2["close"] * 1.5
+    check("segment_day_perm:日曆相同的兩條 lane 得到相同日序(保留跨資產相關)", np.array_equal(perm, segment_day_perm(dpp2, cl1, keys)))
+    check("segment_day_perm:不同 run 的鍵不同 → 排列不同", not np.array_equal(perm, segment_day_perm(dpp, cl1, day_keys(5, 1))))
+    fake = path_from_perm(dpp, perm)
+    lr0 = np.sort(np.diff(np.log(dpp["close"].values)))
+    lr1 = np.sort(np.diff(np.log(fake["close"].values)))
+    sp = int(len(dpp) * base["train_frac"])
+    check("shared_segment 假路徑:報酬多重集合不變、訓練段終點價 = 真實(段內漲幅保留)",
+          np.allclose(lr0, lr1) and abs(math.log(fake["close"].iloc[sp - 1]) - math.log(dpp["close"].iloc[sp - 1])) < 1e-6)
+    fam_ = dict(strategy="a", interval="1d", t=2.0, total_R=5.0, frac_lanes_pos=1.0, total_R_after_funding=4.0)
+    null_ = dict(p95_zmax=1.8, family_null={"a|1d": dict(mean=0.5, sd=0.5, n=30)})
+    check("family_pass_std 決策表:z=3 > 1.8 通過;null 缺家族 → None;sd=0 → None;總 R ≤ 0 → False",
+          family_pass_std(fam_, null_) is True and family_pass_std(dict(fam_, strategy="b"), null_) is None
+          and family_pass_std(fam_, dict(null_, family_null={"a|1d": dict(mean=0.5, sd=0.0, n=30)})) is None
+          and family_pass_std(dict(fam_, total_R=-1.0), null_) is False and family_pass_std(fam_, None) is None)
 
     df = _syn_lane(3000, 21, DAY_MS, trend=0.002, vol=0.012)
     dfp, _fl, _qa = PG._prepare(df, None, None, "YH_TEST", "1d", cl)
@@ -964,9 +1142,11 @@ def selftest():
         check("端到端:QQQ 有永續對照(含資金費)、黃金無永續快取 → None",
               all((r.get("perp_check") or {}).get("funding_included") for r in rows if r["symbol"] == "YH_QQQ" and r["validation_status"] == "VALID")
               and all(r.get("perp_check") is None for r in rows if r["symbol"] == "HD_XAUUSD"))
-        check("端到端:placebo 2 次、兩種門檻都有值、家族已判定",
-              res["null"]["n_runs"] == 2 and res["null"]["p95_lane_max_t"] is not None and res["null"]["p95_family_max_t"] is not None
-              and all(f.get("pass") in (True, False) for f in res["families"].values()))
+        check("端到端:placebo 2 次(shared_segment)、三種門檻都有值、家族已判定(原始閘 + 主閘)",
+              res["null"]["n_runs"] == 2 and res["null"]["null_mode"] == "shared_segment"
+              and res["null"]["p95_lane_max_t"] is not None and res["null"]["p95_family_max_t"] is not None
+              and res["null"]["p95_zmax"] is not None
+              and all(f.get("pass") in (True, False) and f.get("pass_std") in (True, False) for f in res["families"].values()))
         check("端到端:每筆交易帶超額欄、家族帶扣漲幅後的 t",
               all("net_x" in t for r in rows for t in (r.get("trades") or []))
               and all("t_excess" in f for f in res["families"].values()) and "扣漲幅後" in res["report"])
@@ -995,6 +1175,18 @@ def selftest():
         r5 = run(lanes=lanes, out_dir=out, intraday_root=iroot, yahoo_root=yroot, perp_cache=cache, strategies=strat,
                  report_only=True, log=logs.append)
         check("--report-only 遇到 ERROR 列(無 win)不崩", r5 is not None and len(r5["rows"]) == len(rows) + 1)
+        yq = pd.read_csv(os.path.join(yroot, "QQQ_1d.csv"))
+        yq["volume"] = np.random.default_rng(3).lognormal(15, 0.5, len(yq))
+        yq.to_csv(os.path.join(yroot, "QQQ_1d.csv"), index=False)
+        out2 = os.path.join(tmp, "out_vol")
+        r6 = run(lanes=[lanes[1]], workers=1, placebo_runs=2, seed=9, out_dir=out2, intraday_root=iroot, yahoo_root=yroot,
+                 perp_cache=cache, registry="vol", null_mode="shared_segment", log=logs.append)
+        got6 = sorted(r["strategy"] for r in r6["rows"])
+        check("registry vol 端到端:5 把策略都跑、cohort 帶 control", got6 == ["climax_novol", "donchian", "vol_breakout", "vol_climax", "vol_premium"]
+              and {r["cohort"] for r in r6["rows"]} <= {"new", "control"}, got6)
+        check("registry vol:legacy null 與 shared_segment null 指紋不同 → 不互用",
+              run(lanes=[lanes[1]], out_dir=out2, intraday_root=iroot, yahoo_root=yroot, perp_cache=cache, registry="vol",
+                  null_mode="legacy", report_only=True, log=logs.append)["null"] is None)
         pb = perp_bars("QQQUSDT", "1d", cache)
         check("永續轉 K:剔除週末、UTC 對齊", pb is not None and ((pb["open_time"].values // DAY_MS + 3) % 7 < 5).all()
               and (pb["open_time"] % DAY_MS == 0).all())
@@ -1013,11 +1205,15 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=12345)
     ap.add_argument("--out-dir", default=OUT_DIR)
     ap.add_argument("--report-only", action="store_true")
+    ap.add_argument("--lane-set", choices=sorted(LANE_SETS), default="daily_v2")
+    ap.add_argument("--registry", choices=["v2", "vol"], default="v2")
+    ap.add_argument("--null-mode", choices=list(NULL_MODES), default=DEFAULT_NULL_MODE)
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args(argv)
     if a.selftest:
         return selftest()
-    res = run(workers=a.workers, placebo_runs=a.placebo_runs, seed=a.seed, out_dir=a.out_dir, report_only=a.report_only)
+    res = run(lanes=LANE_SETS[a.lane_set], workers=a.workers, placebo_runs=a.placebo_runs, seed=a.seed, out_dir=a.out_dir,
+              report_only=a.report_only, registry=a.registry, null_mode=a.null_mode)
     if res is None:
         return 1
     print("")

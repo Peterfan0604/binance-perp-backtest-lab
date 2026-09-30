@@ -50,6 +50,76 @@ def s_turn_of_month(df, lead=0):
     return pd.Series(nb == target, index=df.index), EMPTY(df)
 
 
+def _vol_ratio(df, n=20):
+    v = df["volume"].astype(float).where(lambda x: x > 0)
+    med = v.rolling(int(n), min_periods=int(n)).median().shift(1)
+    return v / med.where(med > 0)
+
+
+def _ret_z(df, n=20):
+    r = df["close"].astype(float).pct_change()
+    sd = r.rolling(int(n), min_periods=int(n)).std().shift(1)
+    return r / sd.where(sd > 0)
+
+
+def s_vol_breakout(df, dc_n=20, vol_k=1.5):
+    hh = df["high"].rolling(int(dc_n)).max().shift(1)
+    ll = df["low"].rolling(int(dc_n)).min().shift(1)
+    vr = _vol_ratio(df, 20)
+    c = df["close"].astype(float)
+    return ((c > hh) & (vr > float(vol_k))).fillna(False), ((c < ll) & (vr > float(vol_k))).fillna(False)
+
+
+def s_vol_climax(df, vol_k=2.0, z_thr=1.5):
+    vr = _vol_ratio(df, 20)
+    z = _ret_z(df, 20)
+    return ((vr > float(vol_k)) & (z < -float(z_thr))).fillna(False), ((vr > float(vol_k)) & (z > float(z_thr))).fillna(False)
+
+
+def s_climax_novol(df, z_thr=1.5):
+    z = _ret_z(df, 20)
+    return (z < -float(z_thr)).fillna(False), (z > float(z_thr)).fillna(False)
+
+
+def s_vol_premium(df, k_hi=1.5, k_lo=0.67):
+    v = df["volume"].astype(float).where(lambda x: x > 0)
+    v5 = v.rolling(5, min_periods=5).mean()
+    v60 = v.rolling(60, min_periods=60).mean().shift(5)
+    ratio = v5 / v60.where(v60 > 0)
+    return (ratio > float(k_hi)).fillna(False), (ratio < float(k_lo)).fillna(False)
+
+
+STRATEGIES_VOL = {
+    "vol_breakout": dict(
+        fn=s_vol_breakout, family="趨勢", cohort="new",
+        grid=dict(dc_n=[20, 55], vol_k=[1.5, 2.0], atr_mult=[2.0, 3.0], rr=[2.0, 3.0]),
+        hypothesis="放量突破代表機構或知情資金參與,新價格區間較可能被接受;低量突破多半是假突破。用成交量把海龜式突破的假訊號濾掉。",
+        expected_regime="有新資訊(財報、產業消息)驅動的趨勢啟動段。",
+        failure_regime="放量後立即回吐(消息一次出盡)、指數再平衡日的機械性放量。",
+        asset_classes=["equity"], intervals=["1d"]),
+    "vol_climax": dict(
+        fn=s_vol_climax, family="均值回歸", cohort="new",
+        grid=dict(vol_k=[1.5, 2.0], z_thr=[1.0, 1.5], atr_mult=[1.5, 2.5], rr=[1.0, 1.5, 2.0]),
+        hypothesis="放量大跌是被迫賣出(停損、追繳、去槓桿)的集中釋放,賣壓耗竭後價格回升;放量大漲是追價高潮,隨後回落。承接流動性需求者取得補償。",
+        expected_regime="事件驅動的單日極端(財報、指引、宏觀衝擊)後兩週內。",
+        failure_regime="基本面真的改變(大跌後續跌)、連續多日放量的趨勢啟動。",
+        asset_classes=["equity"], intervals=["1d"], max_hold_bars=10),
+    "climax_novol": dict(
+        fn=s_climax_novol, family="均值回歸", cohort="control",
+        grid=dict(z_thr=[1.0, 1.5], atr_mult=[1.5, 2.5], rr=[1.0, 1.5, 2.0]),
+        hypothesis="對照組:vol_climax 拿掉成交量條件。若它與 vol_climax 表現相同,成交量沒有貢獻。",
+        expected_regime="同 vol_climax。", failure_regime="同 vol_climax。",
+        asset_classes=["equity"], intervals=["1d"], max_hold_bars=10),
+    "vol_premium": dict(
+        fn=s_vol_premium, family="動能", cohort="new",
+        grid=dict(k_hi=[1.5, 2.0], k_lo=[0.5, 0.67], atr_mult=[2.0, 3.0], rr=[2.0, 3.0]),
+        hypothesis="成交量異常放大提高股票的能見度,吸引後續買盤(高成交量溢酬);量縮代表關注度下降。持有約 20 個交易日。",
+        expected_regime="資訊事件後的關注度週期。",
+        failure_regime="放量來自賣方主導的事件(財報崩跌),能見度帶來的是賣壓。",
+        asset_classes=["equity"], intervals=["1d"], max_hold_bars=20),
+}
+
+
 _NON_CRYPTO = ["metal", "energy", "equity"]
 
 STRATEGIES_V2 = {
@@ -118,6 +188,8 @@ def selftest():
         results.append((name, bool(ok)))
         print(("  ✓ " if ok else "  ✗ ") + name + (("  " + str(detail)) if detail and not ok else ""))
 
+    import qr_strategies
+    import qr_core
     up = _syn(600, seed=3, drift=0.004, vol=0.004)
     dn = _syn(600, seed=4, drift=-0.004, vol=0.004)
     rw = _syn(1500, seed=5)
@@ -166,6 +238,42 @@ def selftest():
     check("month_last_bday:2024-03 → 03-29、2024-06 → 06-28、2026-02 → 02-27",
           [str(x) for x in month_last_bday(d)] == ["2024-03-29", "2024-06-28", "2026-02-27"], [str(x) for x in month_last_bday(d)])
 
+    rng_v = np.random.default_rng(9)
+    vol_df = rw.copy()
+    vol_df["volume"] = rng_v.lognormal(15, 0.4, len(vol_df))
+    i_sp = 700
+    vol_df.loc[i_sp, "volume"] = vol_df["volume"].iloc[i_sp - 20:i_sp].median() * 5
+    vol_df.loc[i_sp, "close"] = vol_df["close"].iloc[i_sp - 1] * 0.94
+    vol_df.loc[i_sp, "low"] = min(vol_df["low"].iloc[i_sp], vol_df["close"].iloc[i_sp] * 0.999)
+    L, S = s_vol_climax(vol_df, 2.0, 1.5)
+    check("vol_climax:放量大跌那根出多單、不出空單", bool(L.iloc[i_sp]) and not bool(S.iloc[i_sp]))
+    check("vol_climax:同一根若成交量正常 → 無訊號", not bool(s_vol_climax(vol_df.assign(volume=vol_df["volume"].median()), 2.0, 1.5)[0].iloc[i_sp]))
+    Ln, _ = s_climax_novol(vol_df, 1.5)
+    check("climax_novol:只看大跌 → 訊號 ⊇ vol_climax 的多單", bool(Ln.iloc[i_sp]) and bool((Ln | ~L).all()))
+    Lb, Sb = s_vol_breakout(vol_df, 20, 1.5)
+    Ld, Sd = __import__("qr_strategies").s_donchian(vol_df, 20)
+    check("vol_breakout:訊號 ⊆ donchian 突破(多了成交量條件)", bool((Ld | ~Lb).all()) and bool((Sd | ~Sb).all()) and Lb.sum() < Ld.sum())
+    Lp, Sp = s_vol_premium(vol_df, 1.5, 0.67)
+    check("vol_premium:多空互斥、前 65 根無訊號", not (Lp & Sp).any() and not (Lp | Sp).iloc[:65].any())
+    zero_v = vol_df.assign(volume=0.0)
+    check("成交量全 0(HistData)→ 三把成交量策略無訊號", not any(f(zero_v)[0].any() or f(zero_v)[1].any()
+                                                       for f in (s_vol_breakout, s_vol_climax, s_vol_premium)))
+    check("_vol_ratio 不含當根(shift):index 20 有值、index 19 NaN(20 根中位數在 19 就緒,再平移一根)",
+          np.isfinite(_vol_ratio(vol_df).iloc[20]) and not np.isfinite(_vol_ratio(vol_df).iloc[19]))
+    _vr = _vol_ratio(vol_df)
+    _manual = vol_df["volume"].iloc[30] / np.median(vol_df["volume"].iloc[10:30])
+    check("_vol_ratio 手算:index 30 = 當根 ÷ index 10..29 的中位數", abs(_vr.iloc[30] - _manual) < 1e-9, (_vr.iloc[30], _manual))
+    ok_meta_v = True
+    for name, spec in STRATEGIES_VOL.items():
+        ok_meta_v &= spec.get("cohort") in ("new", "control") and spec["asset_classes"] == ["equity"] and spec["intervals"] == ["1d"] \
+            and "atr_mult" in spec["grid"] and len(spec["hypothesis"]) >= 10
+        entry_keys = set(spec["grid"]) - {"atr_mult", "rr"}
+        ok_meta_v &= entry_keys == set(qr_core.split_entry_params(spec["fn"], {k: 0 for k in entry_keys}))
+    check("STRATEGIES_VOL registry 完整、名稱不與既有相撞", ok_meta_v and not (set(STRATEGIES_VOL) & (set(STRATEGIES_V2) | set(qr_strategies.STRATEGIES))))
+    for name, spec in STRATEGIES_VOL.items():
+        params = {k: v[-1] for k, v in spec["grid"].items() if k not in ("atr_mult", "rr")}
+        check("無未來函數:%s 截斷一致" % name, causal(spec["fn"], vol_df, params), params)
+
     for name, spec in STRATEGIES_V2.items():
         grid = {k: v for k, v in spec["grid"].items() if k not in ("atr_mult", "rr")}
         params = {k: v[-1] for k, v in grid.items()}
@@ -176,8 +284,6 @@ def selftest():
         return L.shift(-1, fill_value=False), S.shift(-1, fill_value=False)
     check("失敗注入:偷看下一根的版本必被截斷一致性抓到", not causal(s_bad, rw, dict(look=60, z_in=0.5)))
 
-    import qr_strategies
-    import qr_core
     ok_meta = True
     for name, spec in STRATEGIES_V2.items():
         ok_meta &= callable(spec["fn"]) and len(spec["hypothesis"]) >= 10 and len(spec["expected_regime"]) >= 5 \
@@ -204,4 +310,4 @@ def selftest():
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         sys.exit(selftest())
-    print("日線級新策略(研究沙盒):%s;--selftest 自檢" % ", ".join(STRATEGIES_V2))
+    print("日線級新策略(研究沙盒):%s;成交量策略:%s;--selftest 自檢" % (", ".join(STRATEGIES_V2), ", ".join(STRATEGIES_VOL)))
