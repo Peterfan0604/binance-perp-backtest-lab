@@ -783,7 +783,9 @@ def render(rows, fams, null, null_reason, errors, cfg, elapsed=None):
     L = []
     L.append("# 日線級新策略實驗室 — %s" % datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
     L.append("")
-    L.append("設計與判定規則:`docs/G1提案_日線級新策略_設計與預先登記_2026-09-30.md`(跑結果之前寫死)。")
+    _reg_vol = any(r.get("strategy") in V2.STRATEGIES_VOL for r in rows)
+    L.append("設計與判定規則:`docs/%s`(跑結果之前寫死)。" % (
+        "G1提案_成交量策略_預先登記_2026-09-30.md" if _reg_vol else "G1提案_日線級新策略_設計與預先登記_2026-09-30.md"))
     L.append("走查同永續研究(anchored %s 折、同成本);現貨無資金費,改以對應永續的實際平均資金費事後扣除。" % cfg.get("wf_folds"))
     L.append("")
     valid = [r for r in rows if r.get("validation_status") == "VALID" and (r.get("oos") or {}).get("tstat") is not None]
@@ -872,7 +874,10 @@ def render(rows, fams, null, null_reason, errors, cfg, elapsed=None):
         L.append("")
         L.append("## 資產本身的漲幅(訓練段 vs OOS 段,年化)")
         L.append("")
-        L.append("OOS 段漲幅高於訓練段時,偏多的策略光靠持有就賺;placebo 重排整段歷史,假路徑 OOS 段的漲幅 = 全期平均,對偏多策略偏鬆。")
+        if (null or {}).get("null_mode") == "shared_segment":
+            L.append("OOS 段漲幅高於訓練段時,偏多的策略光靠持有就賺;本輪 placebo 在各段內重排,假路徑保留各段漲幅(null 已含此效果)。")
+        else:
+            L.append("OOS 段漲幅高於訓練段時,偏多的策略光靠持有就賺;placebo 重排整段歷史,假路徑 OOS 段的漲幅 = 全期平均,對偏多策略偏鬆。")
         L.append("")
         L.append("| lane | 週期 | 訓練段 | OOS 段 |")
         L.append("|---|---|---|---|")
