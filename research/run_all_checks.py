@@ -172,6 +172,10 @@ def main():
     steps.append(("Gate35 fundamental_lab", rc == 0,
                   _sentinel(out, r"fundamental_lab:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
 
+    rc, out, err, dt = _run(["xs_posthoc.py", "--selftest"])
+    steps.append(("Gate36 xs_posthoc", rc == 0,
+                  _sentinel(out, r"xs_posthoc:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
     rc, out, err, dt = _run(["verify_integrity.py"])
     steps.append(("Anchor verify_integrity", rc == 0,
                   _sentinel(out, r"(PASS|FAIL)") or ("rc=%d" % rc), dt))
