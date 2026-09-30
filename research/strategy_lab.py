@@ -65,12 +65,13 @@ LANES_EQUITY_VOL = [
     dict(name="YH_MU", perp="MUUSDT", interval="1d", src="yahoo", ticker="MU"),
     dict(name="YH_GOOGL", perp="GOOGLUSDT", interval="1d", src="yahoo", ticker="GOOGL"),
     dict(name="YH_MSFT", perp="MSFTUSDT", interval="1d", src="yahoo", ticker="MSFT"),
-    dict(name="YH_AVGO", perp="AVGOUSDT", interval="1d", src="yahoo", ticker="AVGO"),
     dict(name="YH_TSM", perp="TSMUSDT", interval="1d", src="yahoo", ticker="TSM"),
     dict(name="YH_LRCX", perp="LRCXUSDT", interval="1d", src="yahoo", ticker="LRCX"),
 ]
 LANE_SETS = {"daily_v2": LANES, "equity_vol": LANES_EQUITY_VOL}
 NULL_MODES = ("shared_segment", "legacy")
+VOLUME_NORM_BARS = 252
+CONTROL_OF = {"vol_breakout": "donchian", "vol_climax": "climax_novol"}
 DEFAULT_NULL_MODE = "shared_segment"
 DAY_KEY_START = _ms_day = 7305
 DAY_KEY_N = 16_800
@@ -206,7 +207,7 @@ def pooled_family(items):
     keep = cnt > 0
     port = tot[keep] / cnt[keep]
     m = int(len(port))
-    if m < 2:
+    if m < 2 or n_tr_days == 0:
         return None
     mean = float(port.mean())
     sd = float(port.std(ddof=1))
@@ -280,6 +281,7 @@ def _task(args):
     out = dict(run=run_idx, lane=lane_key(lane), name=lane["name"], interval=lane["interval"], error=None, rows=[], elapsed=0.0)
     t0 = time.time()
     try:
+        kl = normalize_volume(kl)
         if placebo and null_mode == "shared_segment":
             df_in = path_from_perm(kl, segment_day_perm(kl, cfg_lane, day_keys(seed, run_idx)))
         elif placebo:
@@ -351,6 +353,33 @@ def build_plan(lanes, cfg, strategies, slip, intraday_root=None, yahoo_root=None
 
 def block_bars_of(interval):
     return PG.block_bars_for(interval, 24)
+
+
+def assert_shared_calendar(plan):
+    by_iv = {}
+    for ln, kl, _c, _s in plan:
+        by_iv.setdefault(ln["interval"], []).append((lane_key(ln), set((kl["open_time"].values.astype("int64") // DAY_MS).tolist())))
+    bad = []
+    for iv, items in by_iv.items():
+        ref_key, ref = items[0]
+        for k, days in items[1:]:
+            if days != ref:
+                bad.append("%s vs %s:差 %d 天" % (k, ref_key, len(days ^ ref)))
+    if bad:
+        raise ValueError("shared_segment 需要同週期 lane 的日曆一致:" + ";".join(bad[:6]))
+    return True
+
+
+def normalize_volume(df, n=VOLUME_NORM_BARS):
+    if "volume" not in df.columns:
+        return df
+    v = df["volume"].astype(float)
+    if not (v > 0).any():
+        return df
+    base = v.where(v > 0).rolling(int(n), min_periods=max(2, int(n) // 2)).median().shift(1)
+    out = df.copy()
+    out["volume"] = (v / base.where(base > 0)).values
+    return out
 
 
 def day_keys(seed, run_idx):
@@ -487,6 +516,7 @@ def run_null(plan, n_runs, seed, workers=1, min_oos=20, null_mode=DEFAULT_NULL_M
     done_runs = [0]
     lane_max, fam_max, per_row, per_fam, errors = [None] * n_runs, [None] * n_runs, {}, {}, []
     fam_by_run = [dict() for _ in range(n_runs)]
+    fam_trades_by_run = [dict() for _ in range(n_runs)]
 
     def finish(r):
         ts, fams = [], {}
@@ -502,8 +532,9 @@ def run_null(plan, n_runs, seed, workers=1, min_oos=20, null_mode=DEFAULT_NULL_M
                 if row.get("n") is not None and int(row["n"]) >= int(min_oos):
                     ts.append(float(row["tstat"]))
                     per_row.setdefault("%s|%s" % (rec["lane"], row["strategy"]), []).append(float(row["tstat"]))
-                fams.setdefault("%s|%s" % (row["strategy"], rec["interval"]), []).append(
-                    (row["win"][0], row["win"][1], row["daily"]))
+                fkey = "%s|%s" % (row["strategy"], rec["interval"])
+                fams.setdefault(fkey, []).append((row["win"][0], row["win"][1], row["daily"]))
+                fam_trades_by_run[r][fkey] = fam_trades_by_run[r].get(fkey, 0) + int(row.get("n") or 0)
         ft = []
         for fam, items in fams.items():
             pf = pooled_family(items)
@@ -530,15 +561,23 @@ def run_null(plan, n_runs, seed, workers=1, min_oos=20, null_mode=DEFAULT_NULL_M
     fam_null = {}
     for fam, vals in per_fam.items():
         v = np.asarray(vals, dtype=float)
-        fam_null[fam] = dict(mean=float(v.mean()), sd=(float(v.std(ddof=1)) if len(v) > 1 else 0.0), n=int(len(v)))
-    zmax = []
+        tr = [fam_trades_by_run[r].get(fam) for r in range(n_runs) if fam in fam_trades_by_run[r]]
+        fam_null[fam] = dict(mean=float(v.mean()), sd=(float(v.std(ddof=1)) if len(v) > 1 else 0.0), n=int(len(v)),
+                             n_trades_mean=(float(np.mean(tr)) if tr else None))
+    all_fams = set(fam_null)
+    zmax, n_missing_runs = [], 0
     for r in range(n_runs):
+        if set(fam_by_run[r]) != all_fams:
+            n_missing_runs += 1
+            zmax.append(None)
+            continue
         zs = [(t - fam_null[f]["mean"]) / fam_null[f]["sd"] for f, t in fam_by_run[r].items() if fam_null[f]["sd"] > 0]
         zmax.append(max(zs) if zs else None)
     return dict(n_runs=n_runs, seed=int(seed), null_mode=null_mode, lane_max_t=lane_max, family_max_t=fam_max,
                 p95_lane_max_t=PG.percentile(lane_max, 95), p99_lane_max_t=PG.percentile(lane_max, 99),
                 p95_family_max_t=PG.percentile(fam_max, 95), p99_family_max_t=PG.percentile(fam_max, 99),
                 family_null=fam_null, zmax=zmax, p95_zmax=PG.percentile(zmax, 95), p99_zmax=PG.percentile(zmax, 99),
+                n_runs_missing_family=n_missing_runs,
                 per_row=per_row, per_family=per_fam, errors=errors[:50], elapsed_sec=round(time.time() - t0, 1))
 
 
@@ -617,6 +656,22 @@ def judge(rows, fams, null, min_oos):
         f["null_sd"] = fn["sd"] if fn else None
         f["z"] = ((f["t"] - fn["mean"]) / fn["sd"]) if fn and fn.get("sd") else None
         f["pass_std"] = family_pass_std(f, null)
+        f["null_n_trades_mean"] = fn.get("n_trades_mean") if fn else None
+        f["trade_ratio_vs_null"] = (f["n_trades"] / fn["n_trades_mean"]) if fn and fn.get("n_trades_mean") else None
+    for key, f in fams.items():
+        ctl_key = "%s|%s" % (CONTROL_OF.get(f["strategy"], ""), f["interval"])
+        ctl = fams.get(ctl_key) if f["strategy"] in CONTROL_OF else None
+        f["control"] = ctl_key if ctl else None
+        f["control_z"] = ctl.get("z") if ctl else None
+        f["beats_control"] = ((f["z"] > ctl["z"]) if (ctl and f.get("z") is not None and ctl.get("z") is not None) else None)
+        f["excess_pos"] = (f["t_excess"] > 0) if f.get("t_excess") is not None else None
+        pp = f["pass_std"]
+        if pp is True:
+            if f["excess_pos"] is not True:
+                pp = False
+            elif ctl and f["beats_control"] is not True:
+                pp = False
+        f["pass_prereg"] = pp
         f["null_p"] = null_p(f["t"], ((null or {}).get("per_family") or {}).get(key))
         f["fw_p"] = null_p(f["t"], [v for v in ((null or {}).get("family_max_t") or []) if v is not None])
         f["survives_funding"] = bool(f["total_R_after_funding"] > 0)
@@ -758,6 +813,11 @@ def render(rows, fams, null, null_reason, errors, cfg, elapsed=None):
         L.append("| 次數 / 重排方式 | %d / %s |" % (null.get("n_runs"), null.get("null_mode", "legacy")))
         if null.get("p95_zmax") is not None:
             L.append("| **主閘:家族標準化 z 最大值的 p95 / p99** | **%.2f** / %s |" % (null["p95_zmax"], _f(null.get("p99_zmax"), "%.2f")))
+            iz = threshold_interval(null.get("zmax"))
+            if iz:
+                L.append("| 主閘 p95 的抽樣區間(5%%~95%%) | %.2f ~ %.2f |" % iz)
+            if null.get("n_runs_missing_family"):
+                L.append("| 缺家族而不計入門檻的 run | %d |" % null["n_runs_missing_family"])
         L.append("| 單 lane:純運氣最大 t 的 p95 / p99 | %s / %s |" % (_f(p95l, "%.2f"), _f(null.get("p99_lane_max_t"), "%.2f")))
         L.append("| 家族:純運氣最大 t 的 p95 / p99 | %s / %s |" % (_f(p95f, "%.2f"), _f(null.get("p99_family_max_t"), "%.2f")))
         il, if_ = threshold_interval(null.get("lane_max_t")), threshold_interval(null.get("family_max_t"))
@@ -778,18 +838,32 @@ def render(rows, fams, null, null_reason, errors, cfg, elapsed=None):
     L.append("")
     L.append("p 值 = 與自己家族的 null 比;整體 p = 與「所有家族最大值」的 null 比(多重比較後)。")
     L.append("")
-    L.append("z = (t − 家族自己 null 的平均) ÷ 標準差;**主閘通過 = z > 所有家族 z 最大值的 p95**(第二輪起)。「原始閘」= 第一輪的未標準化規則。")
+    L.append("z = (t − 家族自己 null 的平均) ÷ 標準差。**主閘通過 = z > 所有家族 z 最大值的 p95,且扣漲幅後超額 t > 0,且(有對照組時)z 高於對照組**"
+             "(預先登記 §4)。「原始閘」= 第一輪的未標準化規則。交易數比 = 真資料 OOS 筆數 ÷ null 平均(0.7~1.4 之外表示 null 跑的不是同一把策略)。")
     L.append("")
-    L.append("| 策略 | 週期 | 組別 | lane 數 | 交易筆數 | 正報酬 lane | 總 R | 每年 R | t | null 平均 / sd | z | 主閘 | 扣資金費後總 R | 扣後 t | p 值 | 整體 p | 原始閘 | 扣漲幅後總 R | 扣漲幅後 t |")
-    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    L.append("| 策略 | 週期 | 組別 | lane 數 | 交易筆數 | 交易數比 | 正報酬 lane | 總 R | 每年 R | t | null 平均 / sd | z | 主閘 | 扣資金費後總 R | 扣後 t | p 值 | 整體 p | 原始閘 | 扣漲幅後總 R | 扣漲幅後 t |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for key, f in sorted(fams.items(), key=lambda kv: -kv[1]["t"]):
-        L.append("| %s | %s | %s | %d | %d | %d/%d | %+.1f | %s | %.2f | %s / %s | %s | %s | %+.1f | %.2f | %s | %s | %s | %s | %s |" % (
+        L.append("| %s | %s | %s | %d | %d | %s | %d/%d | %+.1f | %s | %.2f | %s / %s | %s | %s | %+.1f | %.2f | %s | %s | %s | %s | %s |" % (
             f["strategy"], f["interval"], "新" if f["cohort"] == "new" else "對照", f["n_lanes"], f["n_trades"],
+            _f(f.get("trade_ratio_vs_null"), "%.2f"),
             round(f["frac_lanes_pos"] * f["n_lanes"]), f["n_lanes"], f["total_R"], _f(f.get("R_per_year"), "%+.1f"),
-            f["t"], _f(f.get("null_mean"), "%.2f"), _f(f.get("null_sd"), "%.2f"), _f(f.get("z"), "%.2f"), _MARK[f.get("pass_std")],
+            f["t"], _f(f.get("null_mean"), "%.2f"), _f(f.get("null_sd"), "%.2f"), _f(f.get("z"), "%.2f"),
+            _MARK[f.get("pass_prereg", f.get("pass_std"))],
             f["total_R_after_funding"], f["t_after_funding"], _f(f.get("null_p"), "%.2f"), _f(f.get("fw_p"), "%.2f"),
             _MARK[f.get("pass")],
             _f(f.get("total_R_excess"), "%+.1f"), _f(f.get("t_excess"), "%.2f")))
+    ctl_rows = [f for f in fams.values() if f.get("control")]
+    if ctl_rows:
+        L.append("")
+        L.append("## 新策略 vs 對照組(同一套 null 的 z;成交量有貢獻 = 新策略 z 高於對照組)")
+        L.append("")
+        L.append("| 新策略 | z | 對照組 | 對照組 z | 新策略較高 | 扣漲幅後超額 t > 0 | 主閘 |")
+        L.append("|---|---|---|---|---|---|---|")
+        for f in sorted(ctl_rows, key=lambda x: x["strategy"]):
+            L.append("| %s | %s | %s | %s | %s | %s | %s |" % (
+                f["strategy"], _f(f.get("z"), "%.2f"), f["control"].split("|")[0], _f(f.get("control_z"), "%.2f"),
+                _MARK[f.get("beats_control")], _MARK[f.get("excess_pos")], _MARK[f.get("pass_prereg")]))
     seen = {}
     for r in valid:
         if r.get("drift"):
@@ -845,19 +919,30 @@ def render(rows, fams, null, null_reason, errors, cfg, elapsed=None):
         if k in by:
             L.append("| %s | %d | %.2f | %.0f%% |" % (k, len(by[k]), float(np.median(by[k])), 100 * np.mean(np.asarray(by[k]) > 0)))
     L.append("")
-    L.append("## 已知的方法限制(2026-09-30 獨立審查;都讓門檻偏鬆或檢定力偏低,不影響「沒有通過」的結論)")
-    L.append("")
-    L.append("| 項目 | 影響 |")
-    L.append("|---|---|")
-    L.append("| placebo 重排整段歷史,假路徑 OOS 段只有全期平均漲幅 | 對偏多策略偏鬆;8 條日線 lane 的家族閘誤報率約 10%(名目 5%) |")
-    L.append("| 各 lane 獨立重排,真實資產卻高度相關(金銀 0.79、WTI-Brent 0.89、股票 0.47~0.70) | 家族 t 的離散度被低估,趨勢家族偏鬆 |")
-    L.append("| 30 次的 p95 門檻抽樣誤差大 | 門檻附近的判定不穩 |")
-    L.append("| 所有家族共用一個最大值門檻,但各家族 null 的平均差很多 | 對多空對稱與 4h 家族偏嚴(漏報) |")
-    L.append("| dip_long 就是對照組 rsi2 的做多那一半(同格點) | 「新策略贏對照組」只代表拿掉空單,不是新優勢 |")
-    L.append("| turn_of_month 不含假日表 | 260 個月漏掉 11 個月、5 次晚一天進場(檢定力下降) |")
-    L.append("| Brent 序列含換月跳空(84 次 > 1%) | 可能美化 Brent 上的趨勢策略 |")
-    L.append("| 走查在每折測試段重算指標 | 日線每折開頭 18~36% 的 K 線無法出訊號(檢定力下降) |")
-    L.append("| 時間停損:研究路徑 max_hold=3 持有 4 根,實盤死區計數持有 3 根 | 晉升前須對齊 |")
+    nm_ = (null or {}).get("null_mode", "legacy")
+    if nm_ == "legacy":
+        L.append("## 已知的方法限制(第一輪 legacy 重排;2026-09-30 獨立審查;都讓門檻偏鬆或檢定力偏低)")
+        L.append("")
+        L.append("| 項目 | 影響 |")
+        L.append("|---|---|")
+        L.append("| placebo 重排整段歷史,假路徑 OOS 段只有全期平均漲幅 | 對偏多策略偏鬆;8 條日線 lane 的家族閘誤報率約 10%(名目 5%) |")
+        L.append("| 各 lane 獨立重排,真實資產卻高度相關(金銀 0.79、WTI-Brent 0.89、股票 0.47~0.70) | 家族 t 的離散度被低估,趨勢家族偏鬆 |")
+        L.append("| 30 次的 p95 門檻抽樣誤差大 | 門檻附近的判定不穩 |")
+        L.append("| 所有家族共用一個最大值門檻,但各家族 null 的平均差很多 | 對多空對稱與 4h 家族偏嚴(漏報) |")
+        L.append("| dip_long 就是對照組 rsi2 的做多那一半(同格點) | 「新策略贏對照組」只代表拿掉空單,不是新優勢 |")
+        L.append("| turn_of_month 不含假日表 | 260 個月漏掉 11 個月、5 次晚一天進場(檢定力下降) |")
+        L.append("| Brent 序列含換月跳空(84 次 > 1%) | 可能美化 Brent 上的趨勢策略 |")
+        L.append("| 走查在每折測試段重算指標 | 日線每折開頭 18~36% 的 K 線無法出訊號(檢定力下降) |")
+        L.append("| 時間停損:研究路徑 max_hold=3 持有 4 根,實盤死區計數持有 3 根 | 晉升前須對齊 |")
+    else:
+        L.append("## 本輪方法(shared_segment)與仍存在的限制")
+        L.append("")
+        L.append("| 項目 | 說明 |")
+        L.append("|---|---|")
+        L.append("| placebo | 訓練段與每個 OOS 折內各自重排(各段漲幅保留);所有 lane 共用日期亂數鍵(日曆一致 → 跨資產相關保留;build_plan 對日曆不一致 fail-loud) |")
+        L.append("| 成交量 | 真資料與 null 都先除以前 252 根中位數(平穩化),null 才跑同一把策略;「交易數比」欄檢查 |")
+        L.append("| 主閘 | 各家族以自身 null 標準化後取最大值的 p95(模擬 FWER 5.6%%);次數 %d |" % (null or {}).get("n_runs", 0))
+        L.append("| 仍存在 | 不含假日表;每折重算指標(檢定力下降);選股偏誤(都是今天有名的科技股);Yahoo 日線為正規盤 |")
     if errors:
         L.append("")
         L.append("## 錯誤")
@@ -900,7 +985,9 @@ def run(lanes=None, workers=4, placebo_runs=0, seed=12345, out_dir=OUT_DIR, intr
         if not plan:
             log("[錯誤] 沒有任何 lane 可跑")
             return None
-        log("[走查] %d lanes、%d 個 (lane, 策略) 組合、workers=%d" % (len(plan), sum(len(p[3]) for p in plan), workers))
+        if null_mode == "shared_segment":
+            assert_shared_calendar(plan)
+        log("[走查] %d lanes、%d 個 (lane, 策略) 組合、workers=%d、null_mode=%s" % (len(plan), sum(len(p[3]) for p in plan), workers, null_mode))
         rows, errs = run_real(plan, workers=workers, log=log)
         errors += errs
     null_path = os.path.join(out_dir, "placebo_null.json")
@@ -912,7 +999,7 @@ def run(lanes=None, workers=4, placebo_runs=0, seed=12345, out_dir=OUT_DIR, intr
         null = run_null(plan, int(placebo_runs), seed, workers=workers, min_oos=min_oos, null_mode=null_mode, log=log)
         null.update(schema=1, kind="strategy_lab_null", generated_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     lanes=[lane_key(l) for l in lanes], strategies=sorted(strategies), cfg_fingerprint=PG.cfg_fingerprint(cfg),
-                    lab_fingerprint=lab_fingerprint(plan) + "|" + null_mode)
+                    lab_fingerprint=lab_fingerprint(plan) + "|" + null_mode + "|voln%d" % VOLUME_NORM_BARS)
         _atomic_write_text(null_path, json.dumps(null, ensure_ascii=False, indent=1, default=_jd))
     elif os.path.exists(null_path):
         try:
@@ -924,7 +1011,7 @@ def run(lanes=None, workers=4, placebo_runs=0, seed=12345, out_dir=OUT_DIR, intr
             elif null.get("lab_fingerprint"):
                 if plan is None:
                     plan, _m = build_plan(lanes, cfg, strategies, slip, intraday_root, yahoo_root, log=lambda *_a: None)
-                if null["lab_fingerprint"] != lab_fingerprint(plan) + "|" + null_mode:
+                if null["lab_fingerprint"] != lab_fingerprint(plan) + "|" + null_mode + "|voln%d" % VOLUME_NORM_BARS:
                     null, null_reason = None, "既有 null 的資料版本 / 策略格點 / 時間停損與本次不同 → 需重跑 placebo"
         except Exception as e:
             null, null_reason = None, "null 檔讀取失敗(%s)" % type(e).__name__
@@ -1009,9 +1096,30 @@ def selftest():
           sorted(k for k, v in sv.items() if v["cohort"] == "new") == ["vol_breakout", "vol_climax", "vol_premium"]
           and sorted(k for k, v in sv.items() if v["cohort"] == "control") == ["climax_novol", "donchian"]
           and all(v["asset_classes"] == ["equity"] and v["intervals"] == ["1d"] for v in sv.values()))
-    check("lane set equity_vol:9 檔 Yahoo 日線、類別皆 equity、無重複",
-          len(LANES_EQUITY_VOL) == 9 and all(l["src"] == "yahoo" and qr_strategies.asset_class_of(l["perp"]) == "equity" for l in LANES_EQUITY_VOL)
-          and len({l["name"] for l in LANES_EQUITY_VOL}) == 9)
+    check("lane set equity_vol:8 檔 Yahoo 日線(AVGO 因日曆不同移除)、類別皆 equity、無重複",
+          len(LANES_EQUITY_VOL) == 8 and all(l["src"] == "yahoo" and qr_strategies.asset_class_of(l["perp"]) == "equity" for l in LANES_EQUITY_VOL)
+          and len({l["name"] for l in LANES_EQUITY_VOL}) == 8 and "YH_AVGO" not in {l["name"] for l in LANES_EQUITY_VOL})
+    la_ = _syn_lane(300, 1, DAY_MS)
+    lb_ = _syn_lane(300, 2, DAY_MS)
+    lc_ = _syn_lane(280, 3, DAY_MS)
+    plan_ok = [(dict(name="A", perp="QQQUSDT", interval="1d"), la_, None, {}), (dict(name="B", perp="MUUSDT", interval="1d"), lb_, None, {})]
+    plan_bad = plan_ok + [(dict(name="C", perp="INTCUSDT", interval="1d"), lc_, None, {})]
+    ok_cal = assert_shared_calendar(plan_ok)
+    try:
+        assert_shared_calendar(plan_bad)
+        raised = False
+    except ValueError as e:
+        raised = "差" in str(e)
+    check("assert_shared_calendar:日曆相同通過、不同 → ValueError(fail-loud)", ok_cal and raised)
+    vv = _syn_lane(600, 4, DAY_MS)
+    vv["volume"] = np.r_[np.full(300, 100.0), np.full(300, 1000.0)]
+    nv = normalize_volume(vv)
+    check("normalize_volume:前 126 根 NaN(未就緒)、水準 10 倍的兩段各自 ≈ 1(平穩化)",
+          nv["volume"].iloc[:126].isna().all() and abs(nv["volume"].iloc[250] - 1.0) < 1e-9 and abs(nv["volume"].iloc[590] - 1.0) < 1e-9
+          and nv["volume"].iloc[300] > 5, (nv["volume"].iloc[250], nv["volume"].iloc[300], nv["volume"].iloc[590]))
+    zv = _syn_lane(300, 5, DAY_MS)
+    check("normalize_volume:全 0 成交量 → 原樣", normalize_volume(zv)["volume"].eq(0).all())
+    check("pooled_family:有 lane 但零交易 → None(不得以 t=0 進 null)", pooled_family([(0, 9, {})]) is None)
     dpp = _syn_lane(1500, 41, DAY_MS, trend=0.001, vol=0.01)
     dpp["volume"] = 1000.0
     cl1 = PG.lane_cfg(make_lab_cfg(base, [qqq1]), "QQQUSDT", "1d", {})
@@ -1041,6 +1149,16 @@ def selftest():
           np.allclose(lr0, lr1) and abs(math.log(fake["close"].iloc[sp - 1]) - math.log(dpp["close"].iloc[sp - 1])) < 1e-6)
     fam_ = dict(strategy="a", interval="1d", t=2.0, total_R=5.0, frac_lanes_pos=1.0, total_R_after_funding=4.0)
     null_ = dict(p95_zmax=1.8, family_null={"a|1d": dict(mean=0.5, sd=0.5, n=30)})
+    fams_ = {"vol_breakout|1d": dict(strategy="vol_breakout", interval="1d", t=2.5, t_excess=0.5),
+             "donchian|1d": dict(strategy="donchian", interval="1d", t=2.9, t_excess=0.1),
+             "vol_premium|1d": dict(strategy="vol_premium", interval="1d", t=2.5, t_excess=-0.2)}
+    for f_ in fams_.values():
+        f_.update(total_R=1.0, frac_lanes_pos=1.0, total_R_after_funding=1.0, n_trades=10)
+    _rows, fj = judge([], fams_, dict(p95_zmax=1.0, family_null={k: dict(mean=0.0, sd=1.0, n=300, n_trades_mean=10.0) for k in fams_}), 20)
+    check("pass_prereg:新策略 z 未高於對照組 → 不通過;超額 t ≤ 0 → 不通過;對照組本身只看主閘",
+          fj["vol_breakout|1d"]["pass_prereg"] is False and fj["vol_breakout|1d"]["beats_control"] is False
+          and fj["vol_premium|1d"]["pass_prereg"] is False and fj["donchian|1d"]["pass_prereg"] is True
+          and fj["vol_breakout|1d"]["trade_ratio_vs_null"] == 1.0, {k: v.get("pass_prereg") for k, v in fj.items()})
     check("family_pass_std 決策表:z=3 > 1.8 通過;null 缺家族 → None;sd=0 → None;總 R ≤ 0 → False",
           family_pass_std(fam_, null_) is True and family_pass_std(dict(fam_, strategy="b"), null_) is None
           and family_pass_std(fam_, dict(null_, family_null={"a|1d": dict(mean=0.5, sd=0.0, n=30)})) is None
@@ -1167,7 +1285,8 @@ def selftest():
         r4 = run(lanes=lanes, out_dir=out, intraday_root=iroot, yahoo_root=yroot, perp_cache=cache, strategies=strat2,
                  report_only=True, log=logs.append)
         check("null 指紋:策略格點改了 → 不沿用舊 null", r4["null"] is None and "格點" in (r4["null_reason"] or ""), r4["null_reason"])
-        check("家族帶整體 p 值、報告含方法限制段", all("fw_p" in f for f in res["families"].values()) and "已知的方法限制" in res["report"])
+        check("家族帶整體 p 值、報告含方法說明段", all("fw_p" in f for f in res["families"].values())
+              and ("已知的方法限制" in res["report"] or "本輪方法(shared_segment)" in res["report"]))
         rows_bad = json.load(open(os.path.join(out, "results.json"), encoding="utf-8"))
         rows_bad.append(dict(symbol="YH_QQQ", interval="1d", perp="QQQUSDT", strategy="x", validation_status="ERROR", err="boom"))
         with open(os.path.join(out, "results.json"), "w", encoding="utf-8") as fh:
@@ -1184,6 +1303,10 @@ def selftest():
         got6 = sorted(r["strategy"] for r in r6["rows"])
         check("registry vol 端到端:5 把策略都跑、cohort 帶 control", got6 == ["climax_novol", "donchian", "vol_breakout", "vol_climax", "vol_premium"]
               and {r["cohort"] for r in r6["rows"]} <= {"new", "control"}, got6)
+        check("registry vol 端到端:家族帶對照組比較、交易數比、pass_prereg;報告有新 vs 對照表",
+              r6["families"]["vol_breakout|1d"].get("control") == "donchian|1d" and "beats_control" in r6["families"]["vol_breakout|1d"]
+              and all("pass_prereg" in f for f in r6["families"].values()) and "新策略 vs 對照組" in r6["report"]
+              and r6["null"].get("n_runs_missing_family") is not None)
         check("registry vol:legacy null 與 shared_segment null 指紋不同 → 不互用",
               run(lanes=[lanes[1]], out_dir=out2, intraday_root=iroot, yahoo_root=yroot, perp_cache=cache, registry="vol",
                   null_mode="legacy", report_only=True, log=logs.append)["null"] is None)

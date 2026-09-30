@@ -156,6 +156,10 @@ def main():
     steps.append(("Gate31 strategy_lab", rc == 0,
                   _sentinel(out, r"strategy_lab:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
 
+    rc, out, err, dt = _run(["perp_session_eda.py", "--selftest"])
+    steps.append(("Gate32 perp_session_eda", rc == 0,
+                  _sentinel(out, r"perp_session_eda:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
     rc, out, err, dt = _run(["verify_integrity.py"])
     steps.append(("Anchor verify_integrity", rc == 0,
                   _sentinel(out, r"(PASS|FAIL)") or ("rc=%d" % rc), dt))
