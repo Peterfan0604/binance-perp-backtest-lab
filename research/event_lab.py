@@ -35,8 +35,9 @@ BLOCK_EVENTS = int(os.environ.get("EVENT_LAB_BLOCK", 4))
 METHOD_VERSION = "event_lab-3"
 
 PREREG = dict(n_runs=300, seed=777, delay=1, seasoned=True,
-              panel_sha256=None,
-              fnspid_raw_sha256=None, lm_sha256=None,
+              panel_sha256="68dd241e8d757c1d052c80dd22b1ec3b15a550398f710e4f068348b213e3dcc6",
+              fnspid_raw_sha256="5d4c018036bd82ca821da71b7a9c0c7db3289642e0fc6f897ea69f4a0c5135c3",
+              lm_sha256="8fc9dbfc2e66e0c1a99e8f03fb30f5e255f7bd401d33b63facd2c85a2d061729",
               gdelt_query_sha256=hashlib.sha256(json.dumps(equity_panel.GDELT_QUERY, sort_keys=True).encode("utf-8")).hexdigest())
 
 FAMILIES = {
