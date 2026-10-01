@@ -32,7 +32,7 @@ DELAY = 1
 MIN_GAP = 60
 GDELT_MIN_COVERAGE = 0.90
 BLOCK_EVENTS = int(os.environ.get("EVENT_LAB_BLOCK", 4))
-METHOD_VERSION = "event_lab-2"
+METHOD_VERSION = "event_lab-3"
 
 PREREG = dict(n_runs=300, seed=777, delay=1, seasoned=True,
               panel_sha256=None,
@@ -148,8 +148,11 @@ def prepare(panel, seasoned=True, trade_only=False, delay=DELAY):
         I = I[np.argsort(ev_d0[I], kind="stable")]
         nxt_all[I[:-1]] = ev_d0[I[1:]]
     hi_lo = np.where(np.isfinite(panel["high"]) & np.isfinite(panel["low"]) & has, (panel["high"] - panel["low"]) / close, np.nan)
+    b_ew = rolling_beta(ew[:, None], mkt, BETA_WIN, BETA_MIN)[:, 0]
+    ew_resid = np.full(T, np.nan)
+    ew_resid[1:] = ew[1:] - b_ew[:-1] * mkt[1:]
     return dict(days=days, symbols=np.array([str(s) for s in panel["symbols"]], dtype=object), close=close, ret=ret, mkt=mkt, alive=alive,
-                abn=abn, sigma_prev=sigma_prev, ew=ew, rbeta=rolling_beta(ret, mkt, BETA_WIN, BETA_MIN), range_=hi_lo,
+                abn=abn, sigma_prev=sigma_prev, ew=ew, ew_resid=ew_resid, rbeta=rolling_beta(ret, mkt, BETA_WIN, BETA_MIN), range_=hi_lo,
                 ev_j=ev_j[valid], ev_d0=ev_d0[valid], ev_timing=ev_t[valid], sear=sear[valid], ev_next=nxt_all[valid], n_events_raw=int(len(ev_j)),
                 tone_fn=panel["tone_fn"].astype(float), tone_gd=panel["tone_gd"].astype(float), n_fn=panel["n_fn"].astype(float),
                 trade=panel["trade"].astype(bool), seasoned=bool(seasoned), trade_only=bool(trade_only), delay=int(delay),
@@ -243,7 +246,11 @@ def active_slice(W):
 
 def hedge_series(W, prep):
     bp = np.einsum("ij,ij->i", W[:-1], prep["rbeta"][:-1])
-    return bp * np.nan_to_num(prep["mkt"][1:], nan=0.0), bp
+    h = bp * np.nan_to_num(prep["mkt"][1:], nan=0.0)
+    if prep.get("ew_resid") is not None:
+        net = W[:-1].sum(axis=1)
+        h = h + net * np.nan_to_num(prep["ew_resid"][1:], nan=0.0)
+    return h, bp
 
 
 def resid_t2(y, x1, x2, lag=NW_LAG):
@@ -1001,6 +1008,11 @@ def selftest():
     check("價格對照 E2p 有部位", rp["active"] and "t_stat_spy_only" in rp)
     yy = np.random.default_rng(1).normal(0, 1, 500); x1 = np.random.default_rng(2).normal(0, 1, 500); x2 = np.random.default_rng(3).normal(0, 1, 500)
     check("resid_t2:加入兩因子後 t 有限、純噪音 |t| < 3", abs(resid_t2(yy + 0.5 * x1 + 0.5 * x2, x1, x2)) < 3.0)
+    Wtest = build_weights(prep, "E1", dict(q=1.0, H=60))
+    h_full, _ = hedge_series(Wtest, prep)
+    prep_no = dict(prep); prep_no["ew_resid"] = None
+    h_spy, _ = hedge_series(Wtest, prep_no)
+    check("板塊對沖:ew_resid 事前殘差存在、E1 淨曝險非零時對沖序列不同", np.isfinite(prep["ew_resid"][300:]).all() and not np.allclose(h_full, h_spy))
     fake = {"all": {-3: dict(t=0.5), -2: dict(t=3.5), -1: dict(t=6.0)}}
     check("timestamp_leak:d0−2 的 t > 3 → 疑似往前錯;d0−1 不算", timestamp_leak(fake) and not timestamp_leak({"all": {-2: dict(t=1.0), -3: dict(t=None), -1: dict(t=9.0)}}))
     prims = primary_configs()
