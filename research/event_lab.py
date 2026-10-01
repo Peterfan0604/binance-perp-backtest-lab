@@ -31,7 +31,8 @@ N_MIN_EVENTS = 10
 DELAY = 1
 MIN_GAP = 60
 GDELT_MIN_COVERAGE = 0.90
-METHOD_VERSION = "event_lab-1"
+BLOCK_EVENTS = 8
+METHOD_VERSION = "event_lab-2"
 
 PREREG = dict(n_runs=300, seed=777, delay=1, seasoned=True,
               panel_sha256=None,
@@ -45,7 +46,12 @@ FAMILIES = {
                 label="新聞語調(FNSPID 標題 × LM 字典)"),
     "E2b": dict(kind="news", src="tone_gd", grid=[dict(L=L, H=H) for L in (1, 5, 20) for H in (1, 5, 20)], primary=dict(L=5, H=5), min_grid_pos=7,
                 label="新聞語調(GDELT)"),
+    "E2p": dict(kind="price", grid=[dict(L=L, H=H) for L in (1, 5, 20) for H in (1, 5, 20)], primary=dict(L=5, H=5), min_grid_pos=7,
+                label="價格對照(最近 L 日報酬的逐檔 z)", gated=False),
 }
+for _f, _s in FAMILIES.items():
+    _s.setdefault("gated", True)
+GATED = [f for f, s_ in FAMILIES.items() if s_["gated"]]
 
 
 def cfg_id(fam, p):
@@ -66,6 +72,14 @@ def all_configs(fams=None):
 
 def primary_configs(fams=None):
     return [dict(family=f, id=cfg_id(f, s["primary"]), **s["primary"]) for f, s in FAMILIES.items() if not fams or f in fams]
+
+
+def local_id(cid):
+    return cid + "@local"
+
+
+def control_id(fam, p):
+    return cfg_id("E2p", dict(L=p["L"], H=p["H"]))
 
 
 def _days_since(days, first_any):
@@ -110,7 +124,11 @@ def prepare(panel, seasoned=True, trade_only=False, delay=DELAY):
     if trade_only:
         alive &= panel["trade"].astype(bool)[None, :]
     abn = ret - mkt[:, None]
-    sig60 = pd.DataFrame(abn).rolling(VOL_WIN, min_periods=VOL_MIN).std().values
+    ev_j0, ev_d00 = panel["ev_j"].astype(int), panel["ev_d0"].astype(int)
+    abn_sig = abn.copy()
+    ok0 = (ev_d00 >= 0) & (ev_d00 < T)
+    abn_sig[ev_d00[ok0], ev_j0[ok0]] = np.nan
+    sig60 = pd.DataFrame(abn_sig).rolling(VOL_WIN, min_periods=VOL_MIN).std().values
     sigma_prev = np.full(abn.shape, np.nan)
     sigma_prev[2:] = sig60[:-2]
     cnt = alive.sum(axis=1)
@@ -124,22 +142,32 @@ def prepare(panel, seasoned=True, trade_only=False, delay=DELAY):
         if alive[d, j] and np.isfinite(abn[d, j]) and np.isfinite(sigma_prev[d, j]) and sigma_prev[d, j] > 0:
             sear[i] = abn[d, j] / sigma_prev[d, j]
     valid = np.isfinite(sear)
+    nxt_all = np.full(len(ev_j), T, dtype=np.int64)
+    for j in np.unique(ev_j):
+        I = np.where(ev_j == j)[0]
+        I = I[np.argsort(ev_d0[I], kind="stable")]
+        nxt_all[I[:-1]] = ev_d0[I[1:]]
     hi_lo = np.where(np.isfinite(panel["high"]) & np.isfinite(panel["low"]) & has, (panel["high"] - panel["low"]) / close, np.nan)
     return dict(days=days, symbols=np.array([str(s) for s in panel["symbols"]], dtype=object), close=close, ret=ret, mkt=mkt, alive=alive,
                 abn=abn, sigma_prev=sigma_prev, ew=ew, rbeta=rolling_beta(ret, mkt, BETA_WIN, BETA_MIN), range_=hi_lo,
-                ev_j=ev_j[valid], ev_d0=ev_d0[valid], ev_timing=ev_t[valid], sear=sear[valid], n_events_raw=int(len(ev_j)),
+                ev_j=ev_j[valid], ev_d0=ev_d0[valid], ev_timing=ev_t[valid], sear=sear[valid], ev_next=nxt_all[valid], n_events_raw=int(len(ev_j)),
                 tone_fn=panel["tone_fn"].astype(float), tone_gd=panel["tone_gd"].astype(float), n_fn=panel["n_fn"].astype(float),
                 trade=panel["trade"].astype(bool), seasoned=bool(seasoned), trade_only=bool(trade_only), delay=int(delay),
                 cik=panel.get("cik"))
 
 
-def event_target_weights(ev_j, ev_d0, sear, q, H, T, N, n_min=N_MIN_EVENTS):
+def event_target_weights(ev_j, ev_d0, sear, q, H, T, N, n_min=N_MIN_EVENTS, ev_next=None, delay=DELAY):
     S = np.zeros((T, N))
     cnt = np.zeros(T)
-    for j, d, s in zip(ev_j, ev_d0, sear):
+    nxt = [None] * len(ev_j) if ev_next is None else ev_next
+    for j, d, s, nx in zip(ev_j, ev_d0, sear, nxt):
         if not np.isfinite(s) or abs(s) < q:
             continue
         a, b = int(d), min(int(d) + int(H), T)
+        if nx is not None:
+            b = min(b, int(nx) - 1 - int(delay))
+        if b <= a:
+            continue
         S[a:b, j] += np.sign(s)
         cnt[a:b] += 1.0
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -165,6 +193,21 @@ def news_signal(prep, src, L):
     return rolling_mean_L(z, L)
 
 
+def price_signal(prep, L):
+    c = prep["close"]
+    L = int(L)
+    r = np.full(c.shape, np.nan)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r[L:] = c[L:] / c[:-L] - 1.0
+    return rolling_z(np.where(np.isfinite(r), r, np.nan))
+
+
+def family_signal(prep, fam, L):
+    if FAMILIES[fam]["kind"] == "news":
+        return news_signal(prep, FAMILIES[fam]["src"], L)
+    return price_signal(prep, L)
+
+
 def news_target_weights(sig, alive):
     return cap_weights(target_weights(sig, alive, q=Q, min_names=MIN_NAMES))
 
@@ -183,10 +226,10 @@ def build_weights(prep, fam, p, delay=None, sig=None, sear=None):
     T, N = prep["ret"].shape
     if FAMILIES[fam]["kind"] == "event":
         s = prep["sear"] if sear is None else sear
-        tw = event_target_weights(prep["ev_j"], prep["ev_d0"], s, p["q"], p["H"], T, N)
+        tw = event_target_weights(prep["ev_j"], prep["ev_d0"], s, p["q"], p["H"], T, N, ev_next=prep.get("ev_next"), delay=delay)
     else:
         if sig is None:
-            sig = news_signal(prep, FAMILIES[fam]["src"], p["L"])
+            sig = family_signal(prep, fam, p["L"])
         tw = overlap(news_target_weights(sig, prep["alive"]), p["H"])
     return exec_weights(tw, prep["alive"], delay)
 
@@ -203,8 +246,23 @@ def hedge_series(W, prep):
     return bp * np.nan_to_num(prep["mkt"][1:], nan=0.0), bp
 
 
-def stat_t(series, hedge, mkt):
-    return resid_t(series - hedge, mkt)
+def resid_t2(y, x1, x2, lag=NW_LAG):
+    y, x1, x2 = np.asarray(y, dtype=float), np.asarray(x1, dtype=float), np.asarray(x2, dtype=float)
+    m = np.isfinite(y) & np.isfinite(x1) & np.isfinite(x2)
+    if m.sum() < 30:
+        return resid_t(y, x1)
+    Y, X = y[m], np.column_stack([np.ones(m.sum()), x1[m], x2[m]])
+    try:
+        b, *_ = np.linalg.lstsq(X, Y, rcond=None)
+    except Exception:
+        return resid_t(y, x1)
+    return nw_t(Y - X[:, 1:] @ b[1:], lag)
+
+
+def stat_t(series, hedge, mkt, ew=None):
+    if ew is None:
+        return resid_t(series - hedge, mkt)
+    return resid_t2(series - hedge, mkt, ew)
 
 
 def perf(x):
@@ -220,7 +278,7 @@ def range_cost(W, prep, frac):
     drift = np.zeros_like(W)
     drift[1:] = W[:-1] * (1.0 + r[1:])
     dW = np.abs(W - drift)[:-1]
-    rg = np.nan_to_num(prep["range_"][:-1], nan=0.0004 / max(frac, 1e-9))
+    rg = np.nan_to_num(prep["range_"][:-1], nan=0.0002 / max(frac, 1e-9))
     return np.einsum("ij,ij->i", dW, rg * frac)
 
 
@@ -249,14 +307,14 @@ def evaluate(prep, fam, p, cost=COST, delay=None, sig=None, sear=None, with_cont
     half = n // 2
     a_m, b_m, _ = alpha_beta(net, m)
     a_e, b_e, _ = alpha_beta(net, e)
-    out.update(t_stat=stat_t(net, h, m), t_plain=nw_t(net), t_gross=stat_t(gross, h, m), ann_ret=pf["ann_ret"], ann_vol=pf["ann_vol"], sharpe=pf["sharpe"], maxdd=pf["maxdd"],
+    out.update(t_stat=stat_t(net, h, m, e), t_plain=nw_t(net), t_gross=stat_t(gross, h, m, e), t_stat_spy_only=stat_t(net, h, m), ann_ret=pf["ann_ret"], ann_vol=pf["ann_vol"], sharpe=pf["sharpe"], maxdd=pf["maxdd"],
                n_days=n, first_day=str(d[0]) if len(d) else None, last_day=str(d[-1]) if len(d) else None,
                half1_ann=float(net[:half].mean() * ANN) if half > 0 else 0.0, half2_ann=float(net[half:].mean() * ANN) if half > 0 else 0.0,
                half_split_day=str(d[half]) if half < n else None,
                alpha_mkt=a_m, beta_mkt=b_m, alpha_ew=a_e, beta_ew=b_e,
                ann_gross=float(gross.mean() * ANN), ann_cost=float(c.mean() * ANN),
                ann_ret_cost2x=float((gross - 2.0 * c).mean() * ANN), ann_ret_cost3x=float((gross - 3.0 * c).mean() * ANN),
-               t_cost2x=stat_t(gross - 2.0 * c, h, m),
+               t_cost2x=stat_t(gross - 2.0 * c, h, m, e),
                ann_hedged=float((net - h).mean() * ANN), beta_exante=float(np.mean(bp[sl])),
                turnover_ann=float(sim["turn"][sl].mean() * ANN), gross_exposure=float(sim["gross_exposure"][sl].mean()),
                net_exposure=float((sim["long_gross"][sl] - sim["short_gross"][sl]).mean()),
@@ -288,47 +346,64 @@ def ex_top_k(prep, fam, p, k=5, cost=COST):
         sear[np.isin(prep["ev_j"], idx)] = np.nan
         r = evaluate(prep, fam, p, cost=cost, sear=sear)
     else:
-        sig = news_signal(prep, FAMILIES[fam]["src"], p["L"])
+        sig = family_signal(prep, fam, p["L"])
         sig[:, idx] = np.nan
         r = evaluate(prep, fam, p, cost=cost, sig=sig)
     return dict(active=r.get("active", False), removed=top, ann_ret=r.get("ann_ret"), t_stat=r.get("t_stat"), sharpe=r.get("sharpe"))
 
 
-def permute_events(prep, rng):
+def permute_events(prep, rng, block=None):
     s = prep["sear"].copy()
+    d0 = prep["ev_d0"]
     for j in np.unique(prep["ev_j"]):
         I = np.where(prep["ev_j"] == j)[0]
-        if len(I) > 1:
-            s[I] = s[I][rng.permutation(len(I))]
+        if len(I) < 2:
+            continue
+        I = I[np.argsort(d0[I], kind="stable")]
+        groups = [I] if not block else [I[b0:b0 + int(block)] for b0 in range(0, len(I), int(block))]
+        for G in groups:
+            if len(G) > 1:
+                s[G] = prep["sear"][G][rng.permutation(len(G))]
     return s
+
+
+def null_stat(W, prep, s0, cost=COST):
+    r = np.nan_to_num(prep["ret"], nan=0.0)
+    gross = np.einsum("ij,ij->i", W[:-1], r[1:])
+    drift = np.zeros_like(W)
+    drift[1:] = W[:-1] * (1.0 + r[1:])
+    net = gross - cost * np.abs(W - drift).sum(axis=1)[:-1]
+    hedge, _ = hedge_series(W, prep)
+    return stat_t(net[s0:], hedge[s0:], prep["mkt"][1:][s0:], prep["ew"][1:][s0:])
 
 
 def run_null(prep, configs, n_runs, seed, start_index, log=None):
     rng = np.random.default_rng(int(seed))
     sigs, idxs = {}, {}
     for c in configs:
-        if FAMILIES[c["family"]]["kind"] == "news":
+        if FAMILIES[c["family"]]["kind"] != "event":
             k = (c["family"], c["L"])
             if k not in sigs:
-                sigs[k] = news_signal(prep, FAMILIES[c["family"]]["src"], c["L"])
+                sigs[k] = family_signal(prep, c["family"], c["L"])
                 idxs[k] = rotation_index(sigs[k])
-    out = {c["id"]: [] for c in configs}
-    r = np.nan_to_num(prep["ret"], nan=0.0)
-    mkt = prep["mkt"][1:]
+    out = {}
+    for c in configs:
+        out[c["id"]] = []
+        if FAMILIES[c["family"]]["kind"] == "event":
+            out[local_id(c["id"])] = []
     t0 = time.time()
     for run in range(int(n_runs)):
         u = rng.random()
-        sear_p = permute_events(prep, rng)
+        sear_g = permute_events(prep, rng)
+        sear_l = permute_events(prep, rng, block=BLOCK_EVENTS)
         rot = {k: rotate_signal(s, idxs[k], u, min_gap=MIN_GAP) for k, s in sigs.items()}
         for c in configs:
-            if FAMILIES[c["family"]]["kind"] == "event":
-                W = build_weights(prep, c["family"], c, sear=sear_p)
-            else:
-                W = build_weights(prep, c["family"], c, sig=rot[(c["family"], c["L"])])
-            gross = np.einsum("ij,ij->i", W[:-1], r[1:])
-            hedge, _ = hedge_series(W, prep)
             s0 = start_index[c["id"]]
-            out[c["id"]].append(stat_t(gross[s0:], hedge[s0:], mkt[s0:]))
+            if FAMILIES[c["family"]]["kind"] == "event":
+                out[c["id"]].append(null_stat(build_weights(prep, c["family"], c, sear=sear_g), prep, s0))
+                out[local_id(c["id"])].append(null_stat(build_weights(prep, c["family"], c, sear=sear_l), prep, s0))
+            else:
+                out[c["id"]].append(null_stat(build_weights(prep, c["family"], c, sig=rot[(c["family"], c["L"])]), prep, s0))
         if log and ((run + 1) % 25 == 0 or run + 1 == n_runs):
             log("  null %d / %d(%.0f 秒)" % (run + 1, n_runs, time.time() - t0))
     return out
@@ -349,8 +424,9 @@ def max_z_threshold(null, ids, stats, pct=95.0):
 
 
 def judge(real_by_id, null, fams):
+    gated = [f for f in fams if FAMILIES[f]["gated"]]
     prim = {f: cfg_id(f, FAMILIES[f]["primary"]) for f in fams}
-    ids = [prim[f] for f in fams]
+    ids = [prim[f] for f in gated]
     stats = null_stats(null, list(null.keys()))
     thr, zmax = max_z_threshold(null, ids, stats)
     out = {}
@@ -358,9 +434,9 @@ def judge(real_by_id, null, fams):
         spec = FAMILIES[f]
         r = real_by_id[prim[f]]
         grid_ids = [cfg_id(f, g) for g in spec["grid"]]
-        grid_pos = sum(1 for g in grid_ids if real_by_id[g].get("active") and real_by_id[g]["ann_ret"] > 0)
+        grid_pos = sum(1 for g in grid_ids if real_by_id.get(g, {}).get("active") and real_by_id[g]["ann_ret"] > 0)
         if not r.get("active"):
-            out[f] = dict(primary=prim[f], active=False, pass_prereg=False, grid_pos=grid_pos, grid_n=len(grid_ids))
+            out[f] = dict(primary=prim[f], active=False, pass_prereg=False, grid_pos=grid_pos, grid_n=len(grid_ids), gated=spec["gated"])
             continue
         st = stats[prim[f]]
         z = z_of(r["t_stat"], st)
@@ -369,43 +445,78 @@ def judge(real_by_id, null, fams):
         c3 = grid_pos >= spec["min_grid_pos"]
         c4 = r["alpha_mkt"] > 0 and r["alpha_ew"] > 0
         c5 = r["ann_ret_cost2x"] > 0
-        out[f] = dict(primary=prim[f], active=True, z=z, threshold=thr, c1_gate=bool(c1), c2_halves=bool(c2), c3_grid=bool(c3),
-                      c4_alpha=bool(c4), c5_cost2x=bool(c5), grid_pos=int(grid_pos), grid_n=len(grid_ids), min_grid_pos=spec["min_grid_pos"],
-                      pass_prereg=bool(c1 and c2 and c3 and c4 and c5), null_mean=st["mean"], null_sd=st["sd"], null_sd_used=max(st["sd"], 1.0))
+        d = dict(primary=prim[f], active=True, gated=spec["gated"], z=z, threshold=thr, c1_gate=bool(c1), c2_halves=bool(c2), c3_grid=bool(c3),
+                 c4_alpha=bool(c4), c5_cost2x=bool(c5), grid_pos=int(grid_pos), grid_n=len(grid_ids), min_grid_pos=spec["min_grid_pos"],
+                 null_mean=st["mean"], null_sd=st["sd"], null_sd_used=max(st["sd"], 1.0))
+        extra = True
+        if spec["kind"] == "event":
+            lid = local_id(prim[f])
+            if lid in stats:
+                zl = z_of(r["t_stat"], stats[lid])
+                d.update(z_local=zl, c1_local=bool(zl > thr), null_mean_local=stats[lid]["mean"], null_sd_local=stats[lid]["sd"])
+                extra = bool(zl > thr)
+            else:
+                d.update(z_local=None, c1_local=None)
+        elif spec["kind"] == "news":
+            cid = control_id("E2p", spec["primary"])
+            rc = real_by_id.get(cid)
+            if rc and rc.get("active") and cid in stats:
+                zc = z_of(rc["t_stat"], stats[cid])
+                d.update(z_control=zc, c6_vs_price=bool(z > zc))
+                extra = bool(z > zc)
+            else:
+                d.update(z_control=None, c6_vs_price=None)
+        d["pass_prereg"] = bool(spec["gated"] and c1 and c2 and c3 and c4 and c5 and extra)
+        out[f] = d
     return out, thr, zmax, stats
 
 
-def event_regression(prep, H=60):
+def event_regression(prep, H=60, cluster="quarter", demean="firm"):
     abn = prep["abn"]
     T = abn.shape[0]
+    nxt = prep.get("ev_next")
     rows = []
-    for j, d, s in zip(prep["ev_j"], prep["ev_d0"], prep["sear"]):
-        a, b = int(d) + 2, int(d) + 2 + int(H)
-        if b > T:
+    for i, (j, d, s) in enumerate(zip(prep["ev_j"], prep["ev_d0"], prep["sear"])):
+        a = int(d) + 2
+        b = min(int(d) + 2 + int(H), T)
+        if nxt is not None:
+            b = min(b, int(nxt[i]))
+        if b - a < int(0.5 * H):
             continue
         seg = abn[a:b, j]
-        if np.isfinite(seg).sum() < int(0.8 * H):
+        if np.isfinite(seg).sum() < int(0.8 * (b - a)):
             continue
         rows.append((int(j), int(d), float(s), float(np.nansum(seg))))
     if len(rows) < 50:
         return dict(n=len(rows))
     df = pd.DataFrame(rows, columns=["j", "d0", "sear", "car"])
     df["sear_c"] = np.clip(df["sear"], -10, 10)
-    g = df.groupby("j")
+    dt = pd.to_datetime(prep["days"][df["d0"].values])
+    df["year"] = dt.year
+    df["q"] = pd.PeriodIndex(dt, freq="Q").astype(str)
+    g = df.groupby(["j"] if demean == "firm" else ["j", "year"])
     x = (df["sear_c"] - g["sear_c"].transform("mean")).values
     y = (df["car"] - g["car"].transform("mean")).values
     sxx = float(x @ x)
     beta = float(x @ y) / sxx if sxx > 0 else 0.0
     e = y - beta * x
-    cl = pd.DataFrame(dict(d0=df["d0"].values, s=x * e)).groupby("d0")["s"].sum().values
+    ckey = df["d0"].values if cluster == "d0" else df["q"].values
+    cl = pd.DataFrame(dict(c=ckey, s=x * e)).groupby("c")["s"].sum().values
     var = float((cl ** 2).sum()) / (sxx ** 2) if sxx > 0 else 0.0
     se = math.sqrt(var) if var > 0 else float("nan")
     dec = df.copy()
     dec["dec"] = pd.qcut(dec["sear"].rank(method="first"), 10, labels=False)
     dtab = dec.groupby("dec").agg(sear=("sear", "mean"), car=("car", "mean"), n=("car", "size")).reset_index()
-    return dict(n=int(len(df)), beta_per_sigma=beta, se=se, t=(beta / se) if se and se > 0 else 0.0,
+    return dict(n=int(len(df)), beta_per_sigma=beta, se=se, t=(beta / se) if se and se > 0 else 0.0, n_clusters=int(len(cl)),
+                cluster=cluster, demean=demean,
                 deciles=[dict(dec=int(r.dec), sear=float(r.sear), car=float(r.car), n=int(r.n)) for r in dtab.itertuples()],
                 top_minus_bottom=float(dtab["car"].iloc[-1] - dtab["car"].iloc[0]))
+
+
+def event_regression_variants(prep, H=60):
+    return {"firm,d0": event_regression(prep, H, cluster="d0", demean="firm"),
+            "firm,quarter": event_regression(prep, H, cluster="quarter", demean="firm"),
+            "firm×year,quarter": event_regression(prep, H, cluster="quarter", demean="firm_year")}
 
 
 def lag_profile_event(prep, p, ks=(0, 1, 2, 5, 10, 20), cost=COST):
@@ -418,7 +529,7 @@ def lag_profile_event(prep, p, ks=(0, 1, 2, 5, 10, 20), cost=COST):
 
 def lag_profile_news(prep, fam, p, ks=(-1, 0, 1, 2, 3, 5, 10, 20), cost=COST):
     out = {}
-    sig = news_signal(prep, FAMILIES[fam]["src"], p["L"])
+    sig = family_signal(prep, fam, p["L"])
     for k in ks:
         delay = prep["delay"] + int(k) - 1
         if delay < 0:
@@ -431,23 +542,32 @@ def lag_profile_news(prep, fam, p, ks=(-1, 0, 1, 2, 3, 5, 10, 20), cost=COST):
     return out
 
 
-def timestamp_check(prep, src="tone_fn"):
+def timestamp_check(prep, src="tone_fn", offs=(-3, -2, -1, 0, 1, 2, 3)):
     tone = prep[src]
     T = tone.shape[0]
+    groups = {"all": np.ones(len(prep["sear"]), dtype=bool)}
+    for tname in ("pre", "post", "intraday"):
+        groups[tname] = (prep["ev_timing"] == tname)
     out = {}
-    for off in (-2, -1, 0, 1, 2):
-        xs, ys = [], []
-        for j, d, s in zip(prep["ev_j"], prep["ev_d0"], prep["sear"]):
-            t = int(d) + off
-            if 0 <= t < T and np.isfinite(tone[t, j]):
-                xs.append(tone[t, j]); ys.append(s)
-        n = len(xs)
-        if n > 30:
-            c = float(np.corrcoef(xs, ys)[0, 1])
-            out[off] = dict(n=n, corr=c, t=float(c * math.sqrt((n - 2) / max(1e-12, 1 - c * c))))
-        else:
-            out[off] = dict(n=n, corr=None, t=None)
+    for gname, m in groups.items():
+        out[gname] = {}
+        for off in offs:
+            xs, ys = [], []
+            for j, d, s in zip(prep["ev_j"][m], prep["ev_d0"][m], prep["sear"][m]):
+                t = int(d) + off
+                if 0 <= t < T and np.isfinite(tone[t, j]):
+                    xs.append(tone[t, j]); ys.append(s)
+            n = len(xs)
+            if n > 30:
+                c = float(np.corrcoef(xs, ys)[0, 1])
+                out[gname][int(off)] = dict(n=n, corr=c, t=float(c * math.sqrt((n - 2) / max(1e-12, 1 - c * c))))
+            else:
+                out[gname][int(off)] = dict(n=n, corr=None, t=None)
     return out
+
+
+def timestamp_leak(ts, t_crit=3.0):
+    return any(((ts.get("all", {}).get(k) or {}).get("t") or 0.0) > t_crit for k in (-2, -3))
 
 
 def source_agreement(prep):
@@ -472,7 +592,8 @@ def _sha_file(path):
 
 
 def source_hash():
-    return _sha_file(os.path.abspath(__file__))[:32] + _sha_file(os.path.abspath(equity_panel.__file__))[:32]
+    import xs_lab
+    return "".join(_sha_file(os.path.abspath(m.__file__))[:32] for m in (sys.modules[__name__], equity_panel, xs_lab))
 
 
 def fingerprint(panel_sha, n_runs, seed, delay, seasoned, fams):
@@ -502,22 +623,30 @@ def render(ctx):
         L.append("")
         L.append("未執行的家族:" + "; ".join("%s(%s)" % (k, v) for k, v in ctx["skipped"].items()))
     L.append("")
-    L.append("## 1. 主閘(主參數;門檻 z %.2f,抽樣區間 %.2f ~ %.2f)" % (thr, iv[0], iv[1]))
+    L.append("## 1. 主閘(主參數;門檻 z %.2f,抽樣區間 %.2f ~ %.2f;門檻由 %s 的主參數決定)" % (thr, iv[0], iv[1], ", ".join(ctx.get("gated", []))))
     L.append("")
-    L.append("| 家族 | 主參數 | 年化淨 | Sharpe | 扣市場後 t | 一般 t | null 平均 / sd(用) | z | 兩半 | 格點為正 | alpha SPY / 等權 | 成本 ×2 | 判定 |")
-    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    L.append("| 家族 | 主參數 | 年化淨 | Sharpe | 扣市場後 t | 一般 t | null 平均 / sd(用) | z | 第二個 null / 對照 | 兩半 | 格點為正 | alpha SPY / 等權 | 成本 ×2 | 判定 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for f in ctx["fams"]:
         j = fam[f]
         r = real[j["primary"]]
         if not j.get("active"):
-            L.append("| `%s` | %s | — | — | — | — | — | — | — | %d / %d | — | — | 無部位 |" % (f, j["primary"], j["grid_pos"], j["grid_n"]))
+            L.append("| `%s` | %s | — | — | — | — | — | — | — | — | %d / %d | — | — | 無部位 |" % (f, j["primary"], j["grid_pos"], j["grid_n"]))
             continue
-        L.append("| `%s` | %s | %s | %s | %s | %s | %.2f / %.2f | **%.2f** | %s / %s | %d / %d | %s / %s | %s | %s |" % (
+        if FAMILIES[f]["kind"] == "event":
+            second = ("區塊內 null:z %.2f(null %.2f / %.2f)%s" % (j["z_local"], j["null_mean_local"], max(j["null_sd_local"], 1.0), _yn(j["c1_local"]))) if j.get("z_local") is not None else "—"
+        elif FAMILIES[f]["kind"] == "news":
+            second = ("價格對照 z %.2f %s" % (j["z_control"], _yn(j["c6_vs_price"]))) if j.get("z_control") is not None else "無對照"
+        else:
+            second = "(對照,不判定)"
+        verdict = ("**通過**" if j["pass_prereg"] else "未通過") if j.get("gated") else "只報告"
+        L.append("| `%s` | %s | %s | %s | %s | %s | %.2f / %.2f | **%.2f** | %s | %s / %s | %d / %d | %s / %s | %s | %s |" % (
             f, j["primary"], _pct(r["ann_ret"]), _num(r["sharpe"]), _num(r["t_stat"]), _num(r["t_plain"]), j["null_mean"], j["null_sd_used"], j["z"],
-            _pct(r["half1_ann"]), _pct(r["half2_ann"]), j["grid_pos"], j["grid_n"], _pct(r["alpha_mkt"]), _pct(r["alpha_ew"]),
-            _pct(r["ann_ret_cost2x"]), "**通過**" if j["pass_prereg"] else "未通過"))
+            second, _pct(r["half1_ann"]), _pct(r["half2_ann"]), j["grid_pos"], j["grid_n"], _pct(r["alpha_mkt"]), _pct(r["alpha_ew"]),
+            _pct(r["ann_ret_cost2x"]), verdict))
     L.append("")
-    L.append("條件:1 z > 門檻;2 兩半皆正;3 格點 ≥ 75% 為正;4 對 SPY 與對 universe 等權的 alpha 皆正;5 成本加倍仍正。z 的 null 標準差低於 1 以 1 計。")
+    L.append("條件:1 z > 門檻(E1 另需區塊內 null 的 z 也 > 門檻);2 兩半皆正;3 格點 ≥ 75% 為正;4 對 SPY 與對 universe 等權的 alpha 皆正;5 成本加倍仍正;"
+             "6(E2)z 高於同建構的價格對照。z 的 null 標準差低於 1 以 1 計;null 與真實策略同樣扣成本;統計量對 SPY 與 universe 等權兩因子殘差化。")
     L.append("")
     L.append("## 2. 格點")
     L.append("")
@@ -559,12 +688,14 @@ def render(ctx):
     L.append("")
     L.append("## 4. 事先登記的診斷")
     L.append("")
-    er = ctx.get("event_reg") or {}
+    erv = ctx.get("event_reg") or {}
+    er = erv.get("firm,quarter") or {}
     if er.get("n", 0) >= 50:
-        L.append("- **E1 事件層迴歸**(n %d;CAR[d0+2, d0+61] 對 sEAR,公司固定效果,依 d0 叢聚):每 1σ 反應之後 60 日 CAR %+.2f%%(se %.2f%%,t %.2f);十分位最高 − 最低 %+.2f%%。" % (
-            er["n"], 100 * er["beta_per_sigma"], 100 * er["se"], er["t"], 100 * er["top_minus_bottom"]))
+        L.append("- **E1 事件層迴歸**(CAR[d0+2, min(d0+61, 下一次 d0−1)] 對 sEAR;n %d):每 1σ 反應之後的 CAR,三種設定:%s。十分位最高 − 最低 %+.2f%%。" % (
+            er["n"], "; ".join("%s → %+.2f%%(se %.2f%%,t %.2f,叢數 %d)" % (k, 100 * v["beta_per_sigma"], 100 * v["se"], v["t"], v["n_clusters"])
+                                for k, v in erv.items() if v.get("n", 0) >= 50), 100 * er["top_minus_bottom"]))
         L.append("")
-        L.append("| sEAR 十分位 | 平均 sEAR | 之後 60 日平均 CAR | n |")
+        L.append("| sEAR 十分位 | 平均 sEAR | 之後平均 CAR | n |")
         L.append("|---|---|---|---|")
         for d in er["deciles"]:
             L.append("| %d | %.2f | %s | %d |" % (d["dec"] + 1, d["sear"], _pct(d["car"]), d["n"]))
@@ -578,15 +709,27 @@ def render(ctx):
                 f, "; ".join("k %d → t %s / %s" % (k, _num(v["t"]) if v else "—", _pct(v["ann"]) if v else "—") for k, v in lp[f].items())))
     ts = ctx.get("ts_check") or {}
     if ts:
-        L.append("- **FNSPID 時間戳檢查**(事件層 tone 與 sEAR 的相關):" + "; ".join(
-            "d0%+d → r %s(t %s,n %d)" % (k, _num(v["corr"]) if v["corr"] is not None else "—", _num(v["t"]) if v["t"] is not None else "—", v["n"]) for k, v in ts.items()))
+        L.append("- **FNSPID 時間戳檢查**(事件層 tone 與 sEAR 的相關;post = 收盤後送件,新聞稿在 d0−1 收盤後發 → d0−1 為正是正常;未來函數看 d0−2 / d0−3,規則 t > 3 → E2a 不評估;本次 %s):" % (
+            "疑似往前錯" if timestamp_leak(ts) else "乾淨"))
+        L.append("")
+        L.append("| 時機 | " + " | ".join("d0%+d" % k for k in (-3, -2, -1, 0, 1, 2, 3)) + " |")
+        L.append("|---|" + "---|" * 7)
+        for g in ("all", "pre", "post", "intraday"):
+            row = ts.get(g) or {}
+            cells = []
+            for k in (-3, -2, -1, 0, 1, 2, 3):
+                v = row.get(k) or {}
+                cells.append(("%s(t %s,n %d)" % (_num(v.get("corr")), _num(v.get("t")), v.get("n", 0))) if v.get("corr") is not None else ("—(n %d)" % v.get("n", 0)))
+            L.append("| %s | %s |" % (g, " | ".join(cells)))
+        L.append("")
     sa = ctx.get("source_agreement") or {}
     L.append("- 兩個新聞來源同公司同日語調的相關:%s(n %s)。" % (_num(sa.get("corr")) if sa.get("corr") is not None else "—", sa.get("n")))
     L.append("- E1 的 `intraday` 事件比例:%s。" % ctx.get("intraday_share"))
     L.append("")
     L.append("## 5. 說明")
     L.append("")
-    L.append("- null 的統計量不扣成本;真實策略扣成本。E1 null = 逐檔事件內重排;E2 null = 逐檔時間旋轉(至少離原位 60 天)。")
+    L.append("- null 與真實策略同樣扣成本(AR-35 F4)。E1 null = 逐檔事件內重排(整家)+ 相鄰 %d 個事件區塊內重排(第二個 null,AR-35 F1);E2 / E2p null = 逐檔時間旋轉(至少離原位 60 天)。" % BLOCK_EVENTS)
+    L.append("- E1 持有到 min(d0+H, 下一次財報前一天);σ 視窗排除財報日本身(AR-35 F3 / F9 / F12)。E2 的 c6:z 高於「最近 L 日報酬的逐檔 z」的同建構對照(AR-35 F15)。")
     L.append("- 門檻 = 每次 run 取各家族主參數 z 的最大值的 p95;抽樣區間用 2,000 次 bootstrap。")
     L.append("- 回測跑在股票正規盤日線;幣安永續的盤後流動性、資金費、軋空不在裡面(預先登記 §6)。")
     return "\n".join(L) + "\n"
@@ -612,9 +755,14 @@ def run(out_dir, n_runs, seed, delay=DELAY, seasoned=True, report_only=False, ca
         meta = equity_panel.load_meta(cache)
     panel_sha = meta["sha256"]
     skipped = _skip_reason(panel, meta)
-    fams = [f for f in FAMILIES if f not in skipped]
-    log("家族:%s;跳過:%s" % (fams, skipped))
     prep = prepare(panel, seasoned=seasoned, delay=delay)
+    ts = timestamp_check(prep, "tone_fn") if "E2a" not in skipped else {}
+    if ts and timestamp_leak(ts):
+        skipped["E2a"] = "FNSPID 時間戳檢查:d0−2 / d0−3 的語調與反應顯著同向(t > 3)→ 疑似往前錯"
+    fams = [f for f in FAMILIES if f not in skipped]
+    if not any(f in fams for f in ("E2a", "E2b")):
+        fams = [f for f in fams if f != "E2p"]
+    log("家族:%s;跳過:%s" % (fams, skipped))
     configs = all_configs(fams)
     prims = primary_configs(fams)
     real = {}
@@ -650,11 +798,10 @@ def run(out_dir, n_runs, seed, delay=DELAY, seasoned=True, report_only=False, ca
     lag = {}
     if "E1" in fams:
         lag["E1"] = lag_profile_event(prep, FAMILIES["E1"]["primary"])
-    for f in ("E2a", "E2b"):
+    for f in ("E2a", "E2b", "E2p"):
         if f in fams:
             lag[f] = lag_profile_news(prep, f, FAMILIES[f]["primary"])
-    ev_reg = event_regression(prep) if "E1" in fams else {}
-    ts = timestamp_check(prep, "tone_fn") if "E2a" in fams else {}
+    ev_reg = event_regression_variants(prep) if "E1" in fams else {}
     sa = source_agreement(prep)
     intraday = float(np.mean(prep["ev_timing"] == "intraday")) if len(prep["ev_timing"]) else None
     ctx = dict(generated_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), panel_sha=panel_sha, n_runs=int(n_runs), seed=int(seed),
@@ -664,7 +811,7 @@ def run(out_dir, n_runs, seed, delay=DELAY, seasoned=True, report_only=False, ca
                gd_days=int(np.isfinite(panel["tone_gd"]).sum()),
                gd_complete=sum(1 for s in panel["symbols"] if (meta.get("gdelt_status") or {}).get(str(s), {}).get("complete")),
                fams=fams, skipped=skipped, fam=fam, real=real, threshold=thr, threshold_interval=iv, configs=configs, side=side,
-               n_trade=int(prep["trade"].sum()), lag=lag, event_reg=ev_reg, ts_check=ts, source_agreement=sa,
+               n_trade=int(prep["trade"].sum()), lag=lag, event_reg=ev_reg, ts_check=ts, source_agreement=sa, gated=[f for f in fams if FAMILIES[f]["gated"]],
                intraday_share=("%.0f%%" % (100 * intraday)) if intraday is not None else "—", fingerprint=fp)
     text = render(ctx)
     os.makedirs(out_dir, exist_ok=True)
@@ -766,8 +913,10 @@ def syn_panel(T=2600, N=60, seed=1, pead_edge=0.0, tone_edge=0.0, tone_react=0.5
 
 def selftest():
     fails = []
+    n_total = [0]
 
     def check(name, cond):
+        n_total[0] += 1
         print(("  ok   " if cond else "  FAIL ") + name)
         if not cond:
             fails.append(name)
@@ -776,6 +925,10 @@ def selftest():
     W = event_target_weights(np.array([0, 1]), np.array([2, 3]), np.array([2.0, -1.5]), q=1.0, H=3, T=T, N=N, n_min=10)
     check("事件權重:列 d0..d0+H−1、1/max(n,10)", abs(W[2, 0] - 0.1) < 1e-12 and abs(W[4, 0] - 0.1) < 1e-12 and W[5, 0] == 0
           and abs(W[3, 1] + 0.1) < 1e-12 and W[2, 1] == 0)
+    Wn = event_target_weights(np.array([0, 0]), np.array([2, 6]), np.array([2.0, 2.0]), q=1.0, H=10, T=T, N=N, ev_next=np.array([6, T]), delay=1)
+    check("持有到下一次財報前一天(delay 1):決策列只到下一次 d0−3", Wn[3, 0] > 0 and Wn[4, 0] == 0 and Wn[5, 0] == 0 and Wn[6, 0] > 0)
+    Wn0 = event_target_weights(np.array([0, 0]), np.array([2, 6]), np.array([2.0, 2.0]), q=1.0, H=10, T=T, N=N, ev_next=np.array([6, T]), delay=0)
+    check("持有到下一次財報前一天(delay 0):決策列到下一次 d0−2", Wn0[4, 0] > 0 and Wn0[5, 0] == 0)
     W2 = event_target_weights(np.array([0, 1]), np.array([2, 2]), np.array([0.8, -1.5]), q=1.0, H=3, T=T, N=N)
     check("|sEAR| < q 不進場", W2[2, 0] == 0 and abs(W2[2, 1] + 0.1) < 1e-12)
     ev_j = np.arange(12); ev_d0 = np.full(12, 2); s = np.full(12, 2.0)
@@ -811,19 +964,39 @@ def selftest():
     sp = permute_events(prep, rng)
     okp = all(sorted(sp[prep["ev_j"] == j]) == sorted(prep["sear"][prep["ev_j"] == j]) for j in np.unique(prep["ev_j"]))
     check("事件內重排:每家多重集合不變、整體順序變", okp and not np.allclose(sp, prep["sear"]))
+    spl = permute_events(prep, rng, block=BLOCK_EVENTS)
+    okb = True
+    for j in np.unique(prep["ev_j"]):
+        I = np.where(prep["ev_j"] == j)[0]
+        I = I[np.argsort(prep["ev_d0"][I], kind="stable")]
+        for b0 in range(0, len(I), BLOCK_EVENTS):
+            G = I[b0:b0 + BLOCK_EVENTS]
+            okb &= sorted(spl[G]) == sorted(prep["sear"][G])
+    check("區塊內重排:每家每 8 個相鄰事件的多重集合不變", okb and not np.allclose(spl, prep["sear"]))
+    check("ev_next:每個事件的下一次 d0 大於自己、最後一個為 T", (prep["ev_next"] > prep["ev_d0"]).all() and (prep["ev_next"] == prep["ret"].shape[0]).sum() >= 1)
+    rp = evaluate(prep, "E2p", dict(L=5, H=5))
+    check("價格對照 E2p 有部位", rp["active"] and "t_stat_spy_only" in rp)
+    yy = np.random.default_rng(1).normal(0, 1, 500); x1 = np.random.default_rng(2).normal(0, 1, 500); x2 = np.random.default_rng(3).normal(0, 1, 500)
+    check("resid_t2:加入兩因子後 t 有限、純噪音 |t| < 3", abs(resid_t2(yy + 0.5 * x1 + 0.5 * x2, x1, x2)) < 3.0)
+    fake = {"all": {-3: dict(t=0.5), -2: dict(t=3.5), -1: dict(t=6.0)}}
+    check("timestamp_leak:d0−2 的 t > 3 → 疑似往前錯;d0−1 不算", timestamp_leak(fake) and not timestamp_leak({"all": {-2: dict(t=1.0), -3: dict(t=None), -1: dict(t=9.0)}}))
     prims = primary_configs()
     start = {c["id"]: (active_slice(build_weights(prep, c["family"], c)) or slice(0, None)).start for c in prims}
     null = run_null(prep, prims, 12, 5, start)
-    check("null 回傳 3 家族 × 12", all(len(null[c["id"]]) == 12 for c in prims))
+    e1id = cfg_id("E1", FAMILIES["E1"]["primary"])
+    check("null 回傳 4 家族 × 12 + E1 區塊內", all(len(null[c["id"]]) == 12 for c in prims) and len(null[local_id(e1id)]) == 12)
     real = {c["id"]: evaluate(prep, c["family"], c) for c in all_configs()}
     fam, thr, zmax, stats = judge(real, null, list(FAMILIES))
-    check("judge 回傳三家族、門檻有限", set(fam) == set(FAMILIES) and np.isfinite(thr))
+    check("judge 回傳四家族、門檻有限、E2p 只報告", set(fam) == set(FAMILIES) and np.isfinite(thr) and fam["E2p"]["gated"] is False and fam["E2p"]["pass_prereg"] is False)
+    check("E1 有 z_local / c1_local;E2 有 z_control / c6", fam["E1"].get("z_local") is not None and fam["E2a"].get("z_control") is not None and fam["E2b"].get("c6_vs_price") is not None)
     check("z 用 sd 下限 1", all(fam[f]["null_sd_used"] >= 1.0 for f in fam if fam[f].get("active")))
     pe, me = syn_panel(T=2000, N=50, seed=7, pead_edge=0.05)
     pp = prepare(pe)
     re_ = evaluate(pp, "E1", dict(q=1.0, H=60))
     er = event_regression(pp)
-    check("PEAD 世界:E1 t > 3、事件迴歸 beta ≈ 0.05/σ", re_["t_stat"] > 3.0 and 0.02 < er["beta_per_sigma"] < 0.09 and er["t"] > 3)
+    check("PEAD 世界:E1 t > 3、事件迴歸 beta ≈ 0.05/σ(年-季叢聚)", re_["t_stat"] > 3.0 and 0.02 < er["beta_per_sigma"] < 0.09 and er["t"] > 3)
+    erv = event_regression_variants(pp)
+    check("事件迴歸三種設定都有 n 與 t", all(v.get("n", 0) > 50 and np.isfinite(v["t"]) for v in erv.values()))
     re0 = evaluate(prep, "E1", dict(q=1.0, H=60))
     er0 = event_regression(prep)
     check("無優勢世界:E1 |t| < 2.5、事件迴歸 |t| < 2.5", abs(re0["t_stat"]) < 2.5 and abs(er0["t"]) < 2.5)
@@ -834,7 +1007,8 @@ def selftest():
     lp = lag_profile_news(prep, "E2b", dict(L=1, H=1))
     check("反應型語調:用明天訊號毛 t > 5、正常 delay 毛 |t| < 3", lp[-1]["t"] > 5.0 and abs(lp[1]["t"]) < 3.0)
     tsk = timestamp_check(prep, "tone_fn")
-    check("時間戳檢查:d0 當天相關為正、d0−1 不為正", tsk[0]["corr"] > 0.2 and (tsk[-1]["corr"] is None or tsk[-1]["corr"] < 0.1))
+    check("時間戳檢查:d0 當天相關為正、d0−2 不為正、依時機分組", tsk["all"][0]["corr"] > 0.2 and (tsk["all"][-2]["corr"] is None or tsk["all"][-2]["corr"] < 0.1)
+          and "post" in tsk and not timestamp_leak(tsk))
     xt = ex_top_k(prep, "E1", dict(q=1.0, H=60))
     check("ex_top_k 回傳 5 家", xt["active"] and len(xt["removed"]) == 5)
     Wx = build_weights(prep, "E1", dict(q=1.0, H=60))
@@ -843,7 +1017,7 @@ def selftest():
     with tempfile.TemporaryDirectory() as td:
         ctx = run(td, n_runs=6, seed=1, panel=panel, meta=meta, log=lambda *a, **k: None)
         ok_files = all(os.path.exists(os.path.join(td, f)) for f in ("report.md", "results.json", "null.json", "daily_primary.csv"))
-        check("run:四個輸出檔、三家族", ok_files and set(ctx["fams"]) == set(FAMILIES))
+        check("run:四個輸出檔、三家族 + 價格對照", ok_files and set(ctx["fams"]) == set(FAMILIES) and set(ctx["gated"]) == set(GATED))
         ctx2 = run(td, n_runs=6, seed=1, panel=panel, meta=meta, report_only=True, log=lambda *a, **k: None)
         check("report_only 沿用 null(指紋相同)", ctx2["fingerprint"] == ctx["fingerprint"])
         with open(os.path.join(td, "results.json"), encoding="utf-8") as f:
@@ -854,6 +1028,7 @@ def selftest():
     check("GDELT 覆蓋 < 90% → E2b 未執行", "E2b" in sk and "E2a" not in sk)
     check("is_prereg:PREREG 未填 → False", not is_prereg(meta["sha256"], 300, 777, 1, True))
     print("selftest: %d 項失敗" % len(fails))
+    print("event_lab: %d/%d 通過" % (n_total[0] - len(fails), n_total[0]))
     return len(fails) == 0
 
 

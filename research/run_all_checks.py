@@ -176,6 +176,14 @@ def main():
     steps.append(("Gate36 xs_posthoc", rc == 0,
                   _sentinel(out, r"xs_posthoc:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
 
+    rc, out, err, dt = _run(["equity_panel.py", "--selftest"])
+    steps.append(("Gate37 equity_panel", rc == 0,
+                  _sentinel(out, r"equity_panel:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["event_lab.py", "--selftest"])
+    steps.append(("Gate38 event_lab", rc == 0,
+                  _sentinel(out, r"event_lab:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
     rc, out, err, dt = _run(["verify_integrity.py"])
     steps.append(("Anchor verify_integrity", rc == 0,
                   _sentinel(out, r"(PASS|FAIL)") or ("rc=%d" % rc), dt))

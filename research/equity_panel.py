@@ -23,7 +23,7 @@ PRICE_START = "2009-01-01"
 EVENT_START = "2010-01-01"
 END_DATE = "2026-09-30"
 GDELT_START = "2017-01-01"
-GDELT_CHUNK_YEARS = 2
+GDELT_CHUNK_YEARS = 10
 SEC_UA = "backtst-research admin@backtst.local"
 SEC_PACE = 0.12
 YAHOO_PACE = 0.5
@@ -49,7 +49,7 @@ HEADLINE_EXCLUDE_RE = re.compile(
 GDELT_QUERY = {
     "AAOI": '"Applied Optoelectronics"', "AAPL": '"Apple Inc"', "ADBE": '"Adobe"', "AGPU": '"Axe Compute"',
     "ALAB": '"Astera Labs"', "AMAT": '"Applied Materials"', "AMC": '"AMC Entertainment"',
-    "AMD": '("Advanced Micro Devices" OR "AMD")', "AMZN": '("Amazon.com" OR "Amazon Web Services" OR "Amazon Inc")',
+    "AMD": '"Advanced Micro Devices"', "AMZN": '("Amazon.com" OR "Amazon Web Services" OR "Amazon Inc")',
     "ANET": '"Arista Networks"', "APLD": '"Applied Digital"', "APP": '"AppLovin"', "ARM": '"Arm Holdings"',
     "ASML": '"ASML"', "ASTS": '"AST SpaceMobile"', "AVGO": '"Broadcom"', "AXTI": '"AXT Inc"', "BABA": '"Alibaba"',
     "BE": '"Bloom Energy"', "BMNR": '"Bitmine"', "BNC": '"CEA Industries"', "BOT": '"RoboStrategy"',
@@ -62,7 +62,7 @@ GDELT_QUERY = {
     "FWDI": '"Forward Industries"', "GEV": '"GE Vernova"', "GLW": '"Corning Inc"', "GME": '"GameStop"',
     "GOOGL": '("Alphabet Inc" OR "Google")', "GPRO": '"GoPro"', "GS": '"Goldman Sachs"', "GTLB": '"GitLab"',
     "HD": '"Home Depot"', "HIMS": '"Hims & Hers"', "HOOD": '"Robinhood"', "HPE": '"Hewlett Packard Enterprise"',
-    "HUT": '"Hut 8"', "IBM": '("IBM" OR "International Business Machines")', "INTC": '"Intel Corp"', "IONQ": '"IonQ"',
+    "HUT": '"Hut 8"', "IBM": '("International Business Machines" OR "IBM Corp")', "INTC": '"Intel Corp"', "IONQ": '"IonQ"',
     "IREN": '("IREN" OR "Iris Energy")', "JPM": '("JPMorgan" OR "JP Morgan")', "KLAC": '"KLA Corp"', "KO": '"Coca-Cola"',
     "LITE": '"Lumentum"', "LLY": '"Eli Lilly"', "LRCX": '"Lam Research"', "MARA": '("Marathon Digital" OR "MARA Holdings")',
     "MDB": '"MongoDB"', "META": '"Meta Platforms"', "MRK": '"Merck"', "MRNA": '"Moderna"', "MRVL": '"Marvell"',
@@ -523,19 +523,27 @@ def gdelt_get(query, s, e, session=None, pace=GDELT_PACE, backoff=GDELT_BACKOFF)
     if requests is None:
         raise RuntimeError("requests 不可用")
     params = dict(query="%s sourcelang:english" % query, mode="timelinetone", format="json", startdatetime=s, enddatetime=e)
-    last = None
+    last = "no response"
     for k in range(len(backoff) + 1):
-        r = (session or requests).get(GDELT_URL, params=params, headers={"User-Agent": "Mozilla/5.0 backtst-research"}, timeout=180)
-        last = r
+        try:
+            r = (session or requests).get(GDELT_URL, params=params, headers={"User-Agent": "Mozilla/5.0 backtst-research"}, timeout=180)
+        except Exception as e:
+            last = "%s: %s" % (type(e).__name__, str(e)[:80])
+            if k < len(backoff):
+                time.sleep(backoff[k])
+            continue
+        last = "HTTP %s %s" % (r.status_code, r.text[:120])
         if r.status_code == 200:
             time.sleep(pace)
             try:
                 return parse_gdelt_timeline(r.json()), r.text
             except Exception:
                 return None, r.text[:200]
+        if r.status_code != 429:
+            return None, last
         if k < len(backoff):
             time.sleep(backoff[k])
-    return None, "HTTP %s %s" % (last.status_code, last.text[:120])
+    return None, last
 
 
 def fetch_gdelt(cache=CACHE, bases=None, session=None, max_minutes=None):
@@ -810,8 +818,10 @@ def _fake_company_tickers():
 
 def selftest():
     fails = []
+    n_total = [0]
 
     def check(name, cond):
+        n_total[0] += 1
         print(("  ok   " if cond else "  FAIL ") + name)
         if not cond:
             fails.append(name)
@@ -886,6 +896,7 @@ def selftest():
         n_all, n_keep, df = filter_fnspid(raw, ["A", "BRKB"], os.path.join(td_, "out.csv"), chunksize=2)
         check("FNSPID 過濾:4 列留 3、去重後 2、BRK-B → BRKB", n_all == 4 and n_keep == 3 and len(df) == 2 and set(df["base"]) == {"A", "BRKB"})
     print("selftest: %d 項失敗" % len(fails))
+    print("equity_panel: %d/%d 通過" % (n_total[0] - len(fails), n_total[0]))
     return len(fails) == 0
 
 
