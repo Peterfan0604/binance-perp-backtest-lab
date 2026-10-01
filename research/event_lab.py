@@ -374,7 +374,12 @@ def null_stat(W, prep, s0, cost=COST):
     drift[1:] = W[:-1] * (1.0 + r[1:])
     net = gross - cost * np.abs(W - drift).sum(axis=1)[:-1]
     hedge, _ = hedge_series(W, prep)
-    return stat_t(net[s0:], hedge[s0:], prep["mkt"][1:][s0:], prep["ew"][1:][s0:])
+    m, e = prep["mkt"][1:][s0:], prep["ew"][1:][s0:]
+    return stat_t(net[s0:], hedge[s0:], m, e), stat_t(gross[s0:], hedge[s0:], m, e)
+
+
+def gross_id(cid):
+    return cid + "#gross"
 
 
 def run_null(prep, configs, n_runs, seed, start_index, log=None):
@@ -387,10 +392,18 @@ def run_null(prep, configs, n_runs, seed, start_index, log=None):
                 sigs[k] = family_signal(prep, c["family"], c["L"])
                 idxs[k] = rotation_index(sigs[k])
     out = {}
+    keys = []
     for c in configs:
-        out[c["id"]] = []
+        keys.append(c["id"])
         if FAMILIES[c["family"]]["kind"] == "event":
-            out[local_id(c["id"])] = []
+            keys.append(local_id(c["id"]))
+    for k in keys:
+        out[k] = []
+        out[gross_id(k)] = []
+
+    def _put(k, pair):
+        out[k].append(pair[0])
+        out[gross_id(k)].append(pair[1])
     t0 = time.time()
     for run in range(int(n_runs)):
         u = rng.random()
@@ -400,25 +413,34 @@ def run_null(prep, configs, n_runs, seed, start_index, log=None):
         for c in configs:
             s0 = start_index[c["id"]]
             if FAMILIES[c["family"]]["kind"] == "event":
-                out[c["id"]].append(null_stat(build_weights(prep, c["family"], c, sear=sear_g), prep, s0))
-                out[local_id(c["id"])].append(null_stat(build_weights(prep, c["family"], c, sear=sear_l), prep, s0))
+                _put(c["id"], null_stat(build_weights(prep, c["family"], c, sear=sear_g), prep, s0))
+                _put(local_id(c["id"]), null_stat(build_weights(prep, c["family"], c, sear=sear_l), prep, s0))
             else:
-                out[c["id"]].append(null_stat(build_weights(prep, c["family"], c, sig=rot[(c["family"], c["L"])]), prep, s0))
+                _put(c["id"], null_stat(build_weights(prep, c["family"], c, sig=rot[(c["family"], c["L"])]), prep, s0))
         if log and ((run + 1) % 25 == 0 or run + 1 == n_runs):
             log("  null %d / %d(%.0f 秒)" % (run + 1, n_runs, time.time() - t0))
     return out
 
 
-def z_of(t, st):
+def null_center(stats, cid):
+    st = stats[cid]
+    g = stats.get(gross_id(cid))
+    if g is None:
+        return max(st["mean"], 0.0)
+    return max(g["mean"], 0.0) + (st["mean"] - g["mean"])
+
+
+def z_of(t, st, center=None):
     sd = max(st.get("sd", 0.0), 1.0)
-    return float((t - max(st["mean"], 0.0)) / sd)
+    c = max(st["mean"], 0.0) if center is None else float(center)
+    return float((t - c) / sd)
 
 
 def max_z_threshold(null, ids, stats, pct=95.0):
     z = []
     for i in ids:
         sd = max(stats[i]["sd"], 1.0)
-        z.append((np.asarray(null[i], dtype=float) - max(stats[i]["mean"], 0.0)) / sd)
+        z.append((np.asarray(null[i], dtype=float) - null_center(stats, i)) / sd)
     zmax = np.max(np.vstack(z), axis=0)
     return float(np.percentile(zmax, pct)), zmax
 
@@ -439,7 +461,7 @@ def judge(real_by_id, null, fams):
             out[f] = dict(primary=prim[f], active=False, pass_prereg=False, grid_pos=grid_pos, grid_n=len(grid_ids), gated=spec["gated"])
             continue
         st = stats[prim[f]]
-        z = z_of(r["t_stat"], st)
+        z = z_of(r["t_stat"], st, null_center(stats, prim[f]))
         c1 = z > thr
         c2 = r["half1_ann"] > 0 and r["half2_ann"] > 0
         c3 = grid_pos >= spec["min_grid_pos"]
@@ -447,12 +469,13 @@ def judge(real_by_id, null, fams):
         c5 = r["ann_ret_cost2x"] > 0
         d = dict(primary=prim[f], active=True, gated=spec["gated"], z=z, threshold=thr, c1_gate=bool(c1), c2_halves=bool(c2), c3_grid=bool(c3),
                  c4_alpha=bool(c4), c5_cost2x=bool(c5), grid_pos=int(grid_pos), grid_n=len(grid_ids), min_grid_pos=spec["min_grid_pos"],
-                 null_mean=st["mean"], null_sd=st["sd"], null_sd_used=max(st["sd"], 1.0))
+                 null_mean=st["mean"], null_sd=st["sd"], null_sd_used=max(st["sd"], 1.0), null_center=null_center(stats, prim[f]),
+                 null_mean_gross=(stats.get(gross_id(prim[f])) or {}).get("mean"))
         extra = True
         if spec["kind"] == "event":
             lid = local_id(prim[f])
             if lid in stats:
-                zl = z_of(r["t_stat"], stats[lid])
+                zl = z_of(r["t_stat"], stats[lid], null_center(stats, lid))
                 d.update(z_local=zl, c1_local=bool(zl > thr), null_mean_local=stats[lid]["mean"], null_sd_local=stats[lid]["sd"])
                 extra = bool(zl > thr)
             else:
@@ -461,7 +484,7 @@ def judge(real_by_id, null, fams):
             cid = control_id("E2p", spec["primary"])
             rc = real_by_id.get(cid)
             if rc and rc.get("active") and cid in stats:
-                zc = z_of(rc["t_stat"], stats[cid])
+                zc = z_of(rc["t_stat"], stats[cid], null_center(stats, cid))
                 d.update(z_control=zc, c6_vs_price=bool(z > zc))
                 extra = bool(z > zc)
             else:
@@ -625,7 +648,7 @@ def render(ctx):
     L.append("")
     L.append("## 1. 主閘(主參數;門檻 z %.2f,抽樣區間 %.2f ~ %.2f;門檻由 %s 的主參數決定)" % (thr, iv[0], iv[1], ", ".join(ctx.get("gated", []))))
     L.append("")
-    L.append("| 家族 | 主參數 | 年化淨 | Sharpe | 扣市場後 t | 一般 t | null 平均 / sd(用) | z | 第二個 null / 對照 | 兩半 | 格點為正 | alpha SPY / 等權 | 成本 ×2 | 判定 |")
+    L.append("| 家族 | 主參數 | 年化淨 | Sharpe | 扣市場後 t | 一般 t | null 淨平均(z 扣的中心)/ sd(用) | z | 第二個 null / 對照 | 兩半 | 格點為正 | alpha SPY / 等權 | 成本 ×2 | 判定 |")
     L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for f in ctx["fams"]:
         j = fam[f]
@@ -640,13 +663,13 @@ def render(ctx):
         else:
             second = "(對照,不判定)"
         verdict = ("**通過**" if j["pass_prereg"] else "未通過") if j.get("gated") else "只報告"
-        L.append("| `%s` | %s | %s | %s | %s | %s | %.2f / %.2f | **%.2f** | %s | %s / %s | %d / %d | %s / %s | %s | %s |" % (
-            f, j["primary"], _pct(r["ann_ret"]), _num(r["sharpe"]), _num(r["t_stat"]), _num(r["t_plain"]), j["null_mean"], j["null_sd_used"], j["z"],
+        L.append("| `%s` | %s | %s | %s | %s | %s | %.2f(扣 %.2f)/ %.2f | **%.2f** | %s | %s / %s | %d / %d | %s / %s | %s | %s |" % (
+            f, j["primary"], _pct(r["ann_ret"]), _num(r["sharpe"]), _num(r["t_stat"]), _num(r["t_plain"]), j["null_mean"], j["null_center"], j["null_sd_used"], j["z"],
             second, _pct(r["half1_ann"]), _pct(r["half2_ann"]), j["grid_pos"], j["grid_n"], _pct(r["alpha_mkt"]), _pct(r["alpha_ew"]),
             _pct(r["ann_ret_cost2x"]), verdict))
     L.append("")
     L.append("條件:1 z > 門檻(E1 另需區塊內 null 的 z 也 > 門檻);2 兩半皆正;3 格點 ≥ 75% 為正;4 對 SPY 與對 universe 等權的 alpha 皆正;5 成本加倍仍正;"
-             "6(E2)z 高於同建構的價格對照。z 的 null 標準差低於 1 以 1 計;null 與真實策略同樣扣成本;統計量對 SPY 與 universe 等權兩因子殘差化。")
+             "6(E2)z 高於同建構的價格對照。z 的 null 標準差低於 1 以 1 計;null 與真實策略同樣扣成本(z 扣的中心 = max(毛 null 平均, 0) + 成本拖累);統計量對 SPY 與 universe 等權兩因子殘差化。")
     L.append("")
     L.append("## 2. 格點")
     L.append("")
@@ -984,7 +1007,11 @@ def selftest():
     start = {c["id"]: (active_slice(build_weights(prep, c["family"], c)) or slice(0, None)).start for c in prims}
     null = run_null(prep, prims, 12, 5, start)
     e1id = cfg_id("E1", FAMILIES["E1"]["primary"])
-    check("null 回傳 4 家族 × 12 + E1 區塊內", all(len(null[c["id"]]) == 12 for c in prims) and len(null[local_id(e1id)]) == 12)
+    check("null 回傳 4 家族 × 12 + E1 區塊內 + 毛 t", all(len(null[c["id"]]) == 12 for c in prims) and len(null[local_id(e1id)]) == 12
+          and len(null[gross_id(e1id)]) == 12 and np.mean(null[gross_id(e1id)]) > np.mean(null[e1id]))
+    st_ = null_stats(null, list(null.keys()))
+    check("null 中心 = max(毛平均, 0) + 成本拖累", abs(null_center(st_, e1id) - (max(st_[gross_id(e1id)]["mean"], 0.0) + st_[e1id]["mean"] - st_[gross_id(e1id)]["mean"])) < 1e-12
+          and null_center({"x": dict(mean=-0.5, sd=1.0)}, "x") == 0.0)
     real = {c["id"]: evaluate(prep, c["family"], c) for c in all_configs()}
     fam, thr, zmax, stats = judge(real, null, list(FAMILIES))
     check("judge 回傳四家族、門檻有限、E2p 只報告", set(fam) == set(FAMILIES) and np.isfinite(thr) and fam["E2p"]["gated"] is False and fam["E2p"]["pass_prereg"] is False)
