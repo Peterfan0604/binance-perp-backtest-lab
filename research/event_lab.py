@@ -31,7 +31,7 @@ N_MIN_EVENTS = 10
 DELAY = 1
 MIN_GAP = 60
 GDELT_MIN_COVERAGE = 0.90
-BLOCK_EVENTS = 8
+BLOCK_EVENTS = int(os.environ.get("EVENT_LAB_BLOCK", 4))
 METHOD_VERSION = "event_lab-2"
 
 PREREG = dict(n_runs=300, seed=777, delay=1, seasoned=True,

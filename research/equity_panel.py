@@ -27,8 +27,8 @@ GDELT_CHUNK_YEARS = 10
 SEC_UA = "backtst-research admin@backtst.local"
 SEC_PACE = 0.12
 YAHOO_PACE = 0.5
-GDELT_PACE = 6.0
-GDELT_BACKOFF = (20, 40, 80, 160)
+GDELT_PACE = 10.0
+GDELT_BACKOFF = (45, 60, 90, 120, 180, 240)
 TRADE_VOL_USDT = 200_000.0
 MIN_PRICE_ROWS = 50
 EVENT_DEDUP_DAYS = 5
@@ -51,31 +51,31 @@ GDELT_QUERY = {
     "ALAB": '"Astera Labs"', "AMAT": '"Applied Materials"', "AMC": '"AMC Entertainment"',
     "AMD": '"Advanced Micro Devices"', "AMZN": '("Amazon.com" OR "Amazon Web Services" OR "Amazon Inc")',
     "ANET": '"Arista Networks"', "APLD": '"Applied Digital"', "APP": '"AppLovin"', "ARM": '"Arm Holdings"',
-    "ASML": '"ASML"', "ASTS": '"AST SpaceMobile"', "AVGO": '"Broadcom"', "AXTI": '"AXT Inc"', "BABA": '"Alibaba"',
+    "ASML": '"ASML Holding"', "ASTS": '"AST SpaceMobile"', "AVGO": '"Broadcom"', "AXTI": '"AXT Inc"', "BABA": '"Alibaba"',
     "BE": '"Bloom Energy"', "BMNR": '"Bitmine"', "BNC": '"CEA Industries"', "BOT": '"RoboStrategy"',
     "BRKB": '"Berkshire Hathaway"', "BSP": '"Bending Spoons"', "BX": '"Blackstone"', "CAT": '"Caterpillar Inc"',
     "CBRS": '"Cerebras"', "CIEN": '"Ciena"', "COHR": '"Coherent Corp"', "COIN": '"Coinbase"', "COST": '"Costco"',
     "CRCL": '"Circle Internet"', "CRDO": '"Credo Technology"', "CRM": '"Salesforce"', "CRWD": '"CrowdStrike"',
     "CRWV": '"CoreWeave"', "CSCO": '"Cisco"', "CVNA": '"Carvana"', "CYPH": '"Cypherpunk Technologies"',
     "DDOG": '"Datadog"', "DELL": '"Dell Technologies"', "DIS": '"Walt Disney"', "DJT": '"Trump Media"',
-    "DKNG": '"DraftKings"', "EBAY": '"eBay"', "FLEX": '"Flex Ltd"', "FLNC": '"Fluence Energy"',
+    "DKNG": '"DraftKings"', "EBAY": '"eBay Inc"', "FLEX": '"Flex Ltd"', "FLNC": '"Fluence Energy"',
     "FWDI": '"Forward Industries"', "GEV": '"GE Vernova"', "GLW": '"Corning Inc"', "GME": '"GameStop"',
     "GOOGL": '("Alphabet Inc" OR "Google")', "GPRO": '"GoPro"', "GS": '"Goldman Sachs"', "GTLB": '"GitLab"',
     "HD": '"Home Depot"', "HIMS": '"Hims & Hers"', "HOOD": '"Robinhood"', "HPE": '"Hewlett Packard Enterprise"',
-    "HUT": '"Hut 8"', "IBM": '("International Business Machines" OR "IBM Corp")', "INTC": '"Intel Corp"', "IONQ": '"IonQ"',
-    "IREN": '("IREN" OR "Iris Energy")', "JPM": '("JPMorgan" OR "JP Morgan")', "KLAC": '"KLA Corp"', "KO": '"Coca-Cola"',
+    "HUT": '("Hut 8 Corp" OR "Hut 8 Mining")', "IBM": '("International Business Machines" OR "IBM Corp")', "INTC": '"Intel Corp"', "IONQ": '"IonQ Inc"',
+    "IREN": '("IREN Ltd" OR "Iris Energy")', "JPM": '("JPMorgan" OR "JP Morgan")', "KLAC": '"KLA Corp"', "KO": '"Coca-Cola"',
     "LITE": '"Lumentum"', "LLY": '"Eli Lilly"', "LRCX": '"Lam Research"', "MARA": '("Marathon Digital" OR "MARA Holdings")',
     "MDB": '"MongoDB"', "META": '"Meta Platforms"', "MRK": '"Merck"', "MRNA": '"Moderna"', "MRVL": '"Marvell"',
     "MSFT": '"Microsoft"', "MSTR": '("MicroStrategy" OR "Strategy Inc")', "MU": '"Micron"', "NBIS": '"Nebius"',
     "NET": '"Cloudflare"', "NFLX": '"Netflix"', "NOK": '"Nokia"', "NOW": '"ServiceNow"', "NVDA": '"Nvidia"',
-    "NVO": '"Novo Nordisk"', "OKLO": '"Oklo"', "ONDS": '"Ondas"', "ORCL": '"Oracle Corp"', "OURA": '"Oura"',
+    "NVO": '"Novo Nordisk"', "OKLO": '"Oklo Inc"', "ONDS": '"Ondas"', "ORCL": '"Oracle Corp"', "OURA": '"Oura Ring"',
     "PANW": '"Palo Alto Networks"', "PATH": '"UiPath"', "PAYP": '"PayPay"', "PDD": '("PDD Holdings" OR "Pinduoduo")',
     "PENG": '"Penguin Solutions"', "PLTR": '"Palantir"', "PYPL": '"PayPal"', "QCOM": '"Qualcomm"', "RDDT": '"Reddit"',
     "RIVN": '"Rivian"', "RKLB": '"Rocket Lab"', "RUM": '"Rumble"', "SHAZ": '"SharonAI"', "SHOP": '"Shopify"',
     "SKHY": '"SK hynix"', "SMCI": '("Super Micro Computer" OR "Supermicro")', "SNDK": '"SanDisk"', "SNOW": '"Snowflake Inc"',
-    "SOFI": '"SoFi"', "SONY": '"Sony"', "SPCX": '"SpaceX"', "TEAM": '"Atlassian"', "TEM": '"Tempus AI"', "TER": '"Teradyne"',
-    "TSLA": '"Tesla"', "TSM": '("TSMC" OR "Taiwan Semiconductor")', "TTWO": '"Take-Two"', "TWST": '"Twist Bioscience"',
-    "TXN": '"Texas Instruments"', "UBER": '"Uber"', "USAR": '"USA Rare Earth"', "V": '"Visa Inc"', "VRT": '"Vertiv"',
+    "SOFI": '"SoFi Technologies"', "SONY": '("Sony Group" OR "Sony Corp")', "SPCX": '"SpaceX"', "TEAM": '"Atlassian"', "TEM": '"Tempus AI"', "TER": '"Teradyne"',
+    "TSLA": '"Tesla"', "TSM": '("Taiwan Semiconductor" OR "TSMC Ltd")', "TTWO": '"Take-Two"', "TWST": '"Twist Bioscience"',
+    "TXN": '"Texas Instruments"', "UBER": '"Uber Technologies"', "USAR": '"USA Rare Earth"', "V": '"Visa Inc"', "VRT": '"Vertiv"',
     "VST": '"Vistra"', "WDC": '"Western Digital"', "WEN": '"Wendy\'s"', "WMT": '"Walmart"', "XOM": '("Exxon Mobil" OR "ExxonMobil")',
     "ZM": '("Zoom Video" OR "Zoom Communications")', "ZS": '"Zscaler"',
 }
@@ -492,6 +492,31 @@ def fetch_fnspid(cache=CACHE, keep_raw=False):
     return meta
 
 
+def chunk_key(s, e):
+    return "%s_%s" % (s[:8], e[:8])
+
+
+def chunks_cover(chunks, start=GDELT_START, end=END_DATE):
+    segs = []
+    for k, v in (chunks or {}).items():
+        if v.get("ok") and "_" in k:
+            a, b = k.split("_")
+            segs.append((a, b))
+    segs.sort()
+    cur = start.replace("-", "")
+    endk = end.replace("-", "")
+    for a, b in segs:
+        if a > cur:
+            if (datetime.strptime(a, "%Y%m%d") - datetime.strptime(cur, "%Y%m%d")).days > 1:
+                return False
+        if b >= cur:
+            nxt = (datetime.strptime(b, "%Y%m%d") + timedelta(days=1)).strftime("%Y%m%d")
+            cur = max(cur, nxt)
+        if cur > endk:
+            return True
+    return cur > endk
+
+
 def gdelt_chunks(start=GDELT_START, end=END_DATE, years=GDELT_CHUNK_YEARS):
     y0, y1 = int(start[:4]), int(end[:4])
     out = []
@@ -552,10 +577,26 @@ def fetch_gdelt(cache=CACHE, bases=None, session=None, max_minutes=None):
     uni = load_universe(cache)
     if bases:
         uni = [u for u in uni if u["base"] in set(bases)]
-    chunks = gdelt_chunks()
     t0 = time.time()
     n_done = n_fail = 0
+
+    def _fetch_one(u, st, s, e, p):
+        key = chunk_key(s, e)
+        df, raw = gdelt_get(u["gdelt_query"], s, e, session)
+        if df is None:
+            st["chunks"][key] = dict(ok=False, err=str(raw)[:200], at=_now())
+            log("  %-6s %s 失敗 %s" % (u["base"], key, str(raw)[:80]))
+            ok = False
+        else:
+            st["chunks"][key] = dict(ok=True, n=int(len(df)), n_finite=int(df["tone"].notna().sum()), at=_now(),
+                                     data=[[d, (None if not np.isfinite(t) else round(float(t), 4))] for d, t in zip(df["day"], df["tone"])])
+            log("  %-6s %s %d 天(有值 %d)" % (u["base"], key, len(df), int(df["tone"].notna().sum())))
+            ok = True
+        _atomic_write_json(p, st)
+        return ok
+
     for u in uni:
+        u = dict(u, gdelt_query=GDELT_QUERY.get(u["base"], u["gdelt_query"]))
         p = os.path.join(gdir, "%s.json" % u["base"])
         st = dict(base=u["base"], query=u["gdelt_query"], chunks={})
         if os.path.exists(p):
@@ -563,25 +604,31 @@ def fetch_gdelt(cache=CACHE, bases=None, session=None, max_minutes=None):
                 st = json.load(f)
             if st.get("query") != u["gdelt_query"]:
                 st = dict(base=u["base"], query=u["gdelt_query"], chunks={})
-        for s, e in chunks:
-            key = "%s_%s" % (s[:8], e[:8])
-            if st["chunks"].get(key, {}).get("ok"):
+        if chunks_cover(st["chunks"]):
+            continue
+        if max_minutes and (time.time() - t0) / 60.0 > max_minutes:
+            log("達時間上限,停止(可續跑)")
+            return n_done, n_fail
+        full = gdelt_chunks()
+        ok_full = False
+        for s, e in full:
+            if st["chunks"].get(chunk_key(s, e), {}).get("ok"):
+                ok_full = True
                 continue
-            if max_minutes and (time.time() - t0) / 60.0 > max_minutes:
-                log("達時間上限,停止(可續跑)")
-                _atomic_write_json(p, st)
-                return n_done, n_fail
-            df, raw = gdelt_get(u["gdelt_query"], s, e, session)
-            if df is None:
-                st["chunks"][key] = dict(ok=False, err=str(raw)[:200], at=_now())
-                n_fail += 1
-                log("  %-6s %s 失敗 %s" % (u["base"], key, str(raw)[:80]))
-            else:
-                st["chunks"][key] = dict(ok=True, n=int(len(df)), n_finite=int(df["tone"].notna().sum()), at=_now(),
-                                         data=[[d, (None if not np.isfinite(t) else round(float(t), 4))] for d, t in zip(df["day"], df["tone"])])
-                n_done += 1
-                log("  %-6s %s %d 天(有值 %d)" % (u["base"], key, len(df), int(df["tone"].notna().sum())))
-            _atomic_write_json(p, st)
+            ok_full = _fetch_one(u, st, s, e, p)
+        if not ok_full and not chunks_cover(st["chunks"]):
+            for s, e in gdelt_chunks(years=1):
+                key = chunk_key(s, e)
+                if st["chunks"].get(key, {}).get("ok"):
+                    continue
+                err = str(st["chunks"].get(chunk_key(*full[0]), {}).get("err", ""))
+                if "phrase is too short" in err:
+                    break
+                _fetch_one(u, st, s, e, p)
+        if chunks_cover(st["chunks"]):
+            n_done += 1
+        else:
+            n_fail += 1
     return n_done, n_fail
 
 
@@ -596,12 +643,16 @@ def load_gdelt_daily(cache=CACHE):
             continue
         with open(os.path.join(gdir, fn), encoding="utf-8") as f:
             st = json.load(f)
-        ok = all(c.get("ok") for c in st["chunks"].values()) and len(st["chunks"]) == len(gdelt_chunks())
+        ok = chunks_cover(st["chunks"])
         status[st["base"]] = dict(complete=bool(ok), n_chunks_ok=sum(1 for c in st["chunks"].values() if c.get("ok")))
-        for c in st["chunks"].values():
+        seen = set()
+        for k in sorted(st["chunks"], key=lambda x: (len(x) < 18, x)):
+            c = st["chunks"][k]
             if c.get("ok"):
                 for d, t in c["data"]:
-                    rows.append((st["base"], d, float("nan") if t is None else float(t)))
+                    if (st["base"], d) not in seen:
+                        seen.add((st["base"], d))
+                        rows.append((st["base"], d, float("nan") if t is None else float(t)))
     return pd.DataFrame(rows, columns=["base", "day", "tone"]), status
 
 
@@ -873,9 +924,15 @@ def selftest():
     j = {"timeline": [{"series": "Average Tone", "data": [{"date": "20230101T000000Z", "value": -0.86}, {"date": "20230102T000000Z", "value": 0}]}]}
     g = parse_gdelt_timeline(j)
     check("GDELT 0 → NaN", len(g) == 2 and math.isnan(g["tone"].iloc[1]) and g["day"].iloc[0] == "2023-01-01")
+    cov = chunks_cover({"20170101_20261231": dict(ok=True)}, "2017-01-01", "2026-09-30")
+    cov2 = chunks_cover({"20170101_20181231": dict(ok=True), "20190101_20201231": dict(ok=True), "20210101_20261231": dict(ok=True)}, "2017-01-01", "2026-09-30")
+    cov3 = chunks_cover({"20170101_20181231": dict(ok=True), "20210101_20261231": dict(ok=True)}, "2017-01-01", "2026-09-30")
+    cov4 = chunks_cover({"20170101_20261231": dict(ok=False)}, "2017-01-01", "2026-09-30")
+    check("GDELT 覆蓋判定:整段 / 分段相接 = 齊;有缺年 / 失敗 = 不齊", cov and cov2 and not cov3 and not cov4)
     ch = gdelt_chunks("2017-01-01", "2026-09-30", 2)
     check("GDELT 區段 5 段、尾段到 20260930", len(ch) == 5 and ch[0] == ("20170101000000", "20181231235959") and ch[-1] == ("20250101000000", "20260930235959"))
-    check("GDELT 查詢表涵蓋 130 家", len(GDELT_QUERY) == 130 and all(q.startswith(('"', '(')) for q in GDELT_QUERY.values()))
+    check("GDELT 查詢表涵蓋 130 家、片語都 ≥ 5 字元", len(GDELT_QUERY) == 130 and all(q.startswith(('"', '(')) for q in GDELT_QUERY.values())
+          and all(len(ph) >= 5 for q in GDELT_QUERY.values() for ph in re.findall(r'"([^"]+)"', q)))
     pnl = dict(days=np.array(["2020-01-02", "2020-01-03"], dtype="datetime64[D]"), symbols=np.array(["A"], dtype=object),
                close=np.array([[1.0], [1.1]]), high=np.array([[1.0], [1.2]]), low=np.array([[0.9], [1.0]]), mkt_close=np.array([3.0, 3.1]),
                tone_fn=np.array([[np.nan], [0.5]]), n_fn=np.zeros((2, 1)), tone_gd=np.full((2, 1), np.nan),

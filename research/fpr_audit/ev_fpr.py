@@ -181,45 +181,6 @@ def _init():
         pass
 
 
-def permute_events_safe(prep, rng, block=None, H=60, tries=200):
-    s = prep["sear"].copy()
-    d0 = prep["ev_d0"]
-    for j in np.unique(prep["ev_j"]):
-        I = np.where(prep["ev_j"] == j)[0]
-        I = I[np.argsort(d0[I], kind="stable")]
-        n = len(I)
-        if n < 2:
-            continue
-        nxt_in = np.zeros(n, dtype=bool)
-        nxt_in[:-1] = (d0[I[1:]] - d0[I[:-1]]) <= H + 1
-        groups = [np.arange(n)] if not block else [np.arange(b0, min(n, b0 + int(block))) for b0 in range(0, n, int(block))]
-        for G in groups:
-            if len(G) < 2:
-                continue
-            for _ in range(int(tries)):
-                p = G[rng.permutation(len(G))]
-                bad = nxt_in[G] & (p == G + 1)
-                if not bad.any():
-                    break
-            s[I[G]] = prep["sear"][I[p]]
-    return s
-
-
-def run_null_e1(prep, cfg, n_runs, seed, s0, block=None):
-    import event_lab as el
-    rng = np.random.default_rng(int(seed))
-    r = np.nan_to_num(prep["ret"], nan=0.0)
-    mkt = prep["mkt"][1:]
-    out = []
-    for _ in range(int(n_runs)):
-        sp = permute_events_safe(prep, rng, block=block, H=int(cfg["H"]))
-        W = el.build_weights(prep, "E1", cfg, sear=sp)
-        gross = np.einsum("ij,ij->i", W[:-1], r[1:])
-        hedge, _ = el.hedge_series(W, prep)
-        out.append(el.stat_t(gross[s0:], hedge[s0:], mkt[s0:]))
-    return out
-
-
 def run_world(scen, seed, n_null, kw=None):
     import event_lab as el
     t0 = time.time()
@@ -234,31 +195,25 @@ def run_world(scen, seed, n_null, kw=None):
     null = el.run_null(prep, prims, n_null, 777, si)
     fam, thr, zmax, stats = el.judge(real, null, fams)
     iv = el.threshold_interval(zmax)
-    e1 = el.cfg_id("E1", el.FAMILIES["E1"]["primary"])
-    alts = {}
-    for name, blk in (("fix", None), ("loc", 8)):
-        null_alt = dict(null); null_alt[e1] = run_null_e1(prep, el.FAMILIES["E1"]["primary"], n_null, 778, si[e1], block=blk)
-        alts[name] = el.judge(real, null_alt, fams)
-    er = el.event_regression(prep)
-    out = dict(scen=scen, seed=seed, thr=thr, thr_iv=list(iv), thr_fix=alts["fix"][1], thr_loc=alts["loc"][1], sec=round(time.time() - t0, 1), n_null=n_null,
+    er = el.event_regression_variants(prep)
+    out = dict(scen=scen, seed=seed, method=el.METHOD_VERSION, thr=thr, thr_iv=list(iv), sec=round(time.time() - t0, 1), n_null=n_null,
                n_events=int(len(prep["sear"])), n_days=int(len(prep["days"])),
                sear_med_abs=float(np.median(np.abs(prep["sear"]))), sear_pos=float((prep["sear"] > 0).mean()),
-               er_t=er.get("t"), er_beta=er.get("beta_per_sigma"), er_n=er.get("n"),
-               fams=fams)
+               er={k: dict(t=v.get("t"), beta=v.get("beta_per_sigma"), n=v.get("n"), n_clusters=v.get("n_clusters")) for k, v in er.items()},
+               fams=fams, gated=[f for f in fams if el.FAMILIES[f]["gated"]])
     for f, j in fam.items():
-        r = real[j["primary"]]; st = stats[j["primary"]]
-        d = dict(active=j.get("active"), z=j.get("z"), c1=j.get("c1_gate"), c2=j.get("c2_halves"), c3=j.get("c3_grid"), c4=j.get("c4_alpha"),
-                 c5=j.get("c5_cost2x"), passed=j.get("pass_prereg"), grid_pos=j.get("grid_pos"),
-                 t_stat=r.get("t_stat"), t_plain=r.get("t_plain"), t_gross=r.get("t_gross"), null_mean=st["mean"], null_sd=st["sd"],
-                 ann_ret=r.get("ann_ret"), ann_gross=r.get("ann_gross"), ann_cost=r.get("ann_cost"), sharpe=r.get("sharpe"),
-                 beta_mkt=r.get("beta_mkt"), beta_exante=r.get("beta_exante"), net_exposure=r.get("net_exposure"),
+        r = real[j["primary"]]
+        st = stats.get(j["primary"], {})
+        d = dict(active=j.get("active"), gated=j.get("gated"), z=j.get("z"), c1=j.get("c1_gate"), c2=j.get("c2_halves"), c3=j.get("c3_grid"),
+                 c4=j.get("c4_alpha"), c5=j.get("c5_cost2x"), passed=j.get("pass_prereg"), grid_pos=j.get("grid_pos"),
+                 z_local=j.get("z_local"), c1_local=j.get("c1_local"), null_mean_local=j.get("null_mean_local"), null_sd_local=j.get("null_sd_local"),
+                 z_control=j.get("z_control"), c6=j.get("c6_vs_price"),
+                 t_stat=r.get("t_stat"), t_plain=r.get("t_plain"), t_gross=r.get("t_gross"), t_spy_only=r.get("t_stat_spy_only"),
+                 null_mean=st.get("mean"), null_sd=st.get("sd"),
+                 ann_ret=r.get("ann_ret"), ann_gross=r.get("ann_gross"), ann_cost=r.get("ann_cost"), ann_vol=r.get("ann_vol"), sharpe=r.get("sharpe"),
+                 beta_mkt=r.get("beta_mkt"), beta_ew=r.get("beta_ew"), beta_exante=r.get("beta_exante"), net_exposure=r.get("net_exposure"),
                  gross_exposure=r.get("gross_exposure"), days_in_market=r.get("days_in_market"), turnover_ann=r.get("turnover_ann"),
                  n_days=r.get("n_days"), alpha_mkt=r.get("alpha_mkt"), alpha_ew=r.get("alpha_ew"))
-        if f == "E1":
-            for name, (fa, _t, _z, sa) in alts.items():
-                ja = fa["E1"]
-                d.update({"z_" + name: ja.get("z"), "c1_" + name: ja.get("c1_gate"), "passed_" + name: ja.get("pass_prereg"),
-                          "null_mean_" + name: sa[e1]["mean"], "null_sd_" + name: sa[e1]["sd"]})
         out[f] = d
     return out
 
@@ -280,6 +235,18 @@ def wilson(k, n, z=1.96):
     return ((c - h) / d, (c + h) / d)
 
 
+def _pct(k, n, ci=True):
+    if n == 0:
+        return "—"
+    lo, hi = wilson(k, n)
+    return ("%.1f%% [%.1f, %.1f]" % (100 * k / n, 100 * lo, 100 * hi)) if ci else "%.1f%%" % (100 * k / n)
+
+
+def _sd(a):
+    a = np.asarray(a, dtype=float)
+    return float(a.std(ddof=1)) if len(a) > 1 else 0.0
+
+
 def summarize(path):
     rows = [json.loads(l) for l in open(path, encoding="utf-8")]
     errs = [r for r in rows if "error" in r]
@@ -288,11 +255,12 @@ def summarize(path):
     if not n:
         print("%s: 無結果(錯誤 %d)" % (path, len(errs)))
         return
-    fams = ("E1", "E2a", "E2b")
-    a = sum(any(r[f].get("c1") for f in fams) for r in rows); lo, hi = wilson(a, n)
-    b = sum(any(r[f].get("passed") for f in fams) for r in rows); lo2, hi2 = wilson(b, n)
-    print("=== %s: %d worlds(錯誤 %d)| 任一家族過主閘 %d = %.1f%% [%.1f, %.1f] | 任一家族 pass_prereg %d = %.1f%% [%.1f, %.1f] | 門檻中位 %.2f(區間中位 %.2f~%.2f)| %.0f s/world | 事件 %.0f | |sEAR| 中位 %.2f" % (
-        rows[0]["scen"], n, len(errs), a, 100 * a / n, 100 * lo, 100 * hi, b, 100 * b / n, 100 * lo2, 100 * hi2,
+    gated = rows[0].get("gated") or ["E1", "E2a", "E2b"]
+    fams = [f for f in ("E1", "E2a", "E2b", "E2p") if f in rows[0]]
+    a = sum(any(r[f].get("c1") for f in gated) for r in rows)
+    b = sum(any(r[f].get("passed") for f in gated) for r in rows)
+    print("=== %s(%s): %d worlds(錯誤 %d)| 任一有閘家族過主閘 %s | 任一家族 pass_prereg %s | 門檻中位 %.2f(區間中位 %.2f~%.2f)| %.0f s/world | 事件 %.0f | |sEAR| 中位 %.2f" % (
+        rows[0]["scen"], rows[0].get("method", "?"), n, len(errs), _pct(a, n), _pct(b, n),
         np.median([r["thr"] for r in rows]), np.median([r["thr_iv"][0] for r in rows]), np.median([r["thr_iv"][1] for r in rows]),
         np.mean([r["sec"] for r in rows]), np.mean([r["n_events"] for r in rows]), np.mean([r["sear_med_abs"] for r in rows])), flush=True)
     for f in fams:
@@ -301,10 +269,10 @@ def summarize(path):
             print("   %-4s 無部位(%d 世界)" % (f, n)); continue
         z = np.array([r[f]["z"] for r in act]); c1 = sum(bool(r[f]["c1"]) for r in act); ps = sum(bool(r[f]["passed"]) for r in act)
         sd = np.array([r[f]["null_sd"] for r in act])
-        l1, h1 = wilson(c1, n)
-        print("   %-4s 有部位 %d/%d | c1 %3d (%.1f%% [%.1f, %.1f]) pass %3d (%.1f%%) | z 平均 %+.2f sd %.2f | t 平均 %+.2f sd %.2f | null 平均 %+.2f;null sd 平均 %.2f(分位 10/50/90:%.2f/%.2f/%.2f;<1 比例 %.0f%%)| 年化淨 %+.1f%% 毛 %+.1f%% Sharpe %+.2f | 曝險 %.2f 淨 %+.2f 在場 %.0f%% 換手 %.1f | c2 %.0f%% c3 %.0f%% c4 %.0f%% c5 %.0f%%" % (
-            f, len(act), n, c1, 100 * c1 / n, 100 * l1, 100 * h1, ps, 100 * ps / n, z.mean(), z.std(ddof=1),
-            np.mean([r[f]["t_stat"] for r in act]), np.std([r[f]["t_stat"] for r in act], ddof=1),
+        print("   %-4s 有部位 %d/%d | c1 %3d (%s) pass %3d (%.1f%%) | z 平均 %+.2f sd %.2f | t 平均 %+.2f sd %.2f(毛 %+.2f;只對 SPY %+.2f)| null 平均 %+.2f;null sd 平均 %.2f(分位 10/50/90:%.2f/%.2f/%.2f;<1 比例 %.0f%%)| 年化淨 %+.1f%% 毛 %+.1f%% Sharpe %+.2f | 曝險 %.2f 淨 %+.2f 在場 %.0f%% 換手 %.1f | c2 %.0f%% c3 %.0f%% c4 %.0f%% c5 %.0f%%" % (
+            f, len(act), n, c1, _pct(c1, n), ps, 100 * ps / n, z.mean(), _sd(z),
+            np.mean([r[f]["t_stat"] for r in act]), _sd([r[f]["t_stat"] for r in act]),
+            np.mean([r[f]["t_gross"] for r in act]), np.mean([(r[f]["t_spy_only"] or 0.0) for r in act]),
             np.mean([r[f]["null_mean"] for r in act]), sd.mean(), *np.percentile(sd, [10, 50, 90]), 100 * (sd < 1).mean(),
             100 * np.mean([r[f]["ann_ret"] for r in act]), 100 * np.mean([r[f]["ann_gross"] for r in act]), np.mean([r[f]["sharpe"] for r in act]),
             np.mean([r[f]["gross_exposure"] for r in act]), np.mean([r[f]["net_exposure"] for r in act]), 100 * np.mean([r[f]["days_in_market"] for r in act]),
@@ -312,16 +280,28 @@ def summarize(path):
             100 * np.mean([bool(r[f]["c2"]) for r in act]), 100 * np.mean([bool(r[f]["c3"]) for r in act]),
             100 * np.mean([bool(r[f]["c4"]) for r in act]), 100 * np.mean([bool(r[f]["c5"]) for r in act])), flush=True)
         if f == "E1":
-            for name, label in (("fix", "整家重排 + 排除持有窗內下一次財報(fix)"), ("loc", "相鄰 8 事件內重排 + 同排除(local)")):
-                za = np.array([r[f]["z_" + name] for r in act]); c1a = sum(bool(r[f]["c1_" + name]) for r in act); pa = sum(bool(r[f]["passed_" + name]) for r in act)
-                la, ha = wilson(c1a, n)
-                print("        對照 null %s:c1 %3d (%.1f%% [%.1f, %.1f]) pass %3d (%.1f%%) | z 平均 %+.2f sd %.2f | null 平均 %+.2f sd 平均 %.2f | 門檻中位 %.2f" % (
-                    label, c1a, 100 * c1a / n, 100 * la, 100 * ha, pa, 100 * pa / n, za.mean(), za.std(ddof=1), np.mean([r[f]["null_mean_" + name] for r in act]),
-                    np.mean([r[f]["null_sd_" + name] for r in act]), np.median([r["thr_" + name] for r in rows])), flush=True)
-            ert = np.array([r["er_t"] for r in rows if r.get("er_t") is not None])
-            if len(ert):
-                print("        事件層迴歸(登記的診斷):t 平均 %+.2f sd %.2f(|t|>2 比例 %.0f%%);beta/σ 平均 %+.4f" % (
-                    ert.mean(), ert.std(ddof=1), 100 * (np.abs(ert) > 2).mean(), np.mean([r["er_beta"] for r in rows if r.get("er_beta") is not None])), flush=True)
+            zl = [r[f]["z_local"] for r in act if r[f].get("z_local") is not None]
+            c1l = sum(bool(r[f].get("c1_local")) for r in act); both = sum(bool(r[f]["c1"]) and bool(r[f].get("c1_local")) for r in act)
+            if zl:
+                print("        區塊內重排 null:c1_local %3d (%s) | 整家 + 區塊 都過 %3d (%.1f%%) | z_local 平均 %+.2f sd %.2f | null_local 平均 %+.2f sd 平均 %.2f" % (
+                    c1l, _pct(c1l, n), both, 100 * both / n, np.mean(zl), _sd(zl),
+                    np.mean([r[f]["null_mean_local"] for r in act if r[f].get("null_mean_local") is not None]),
+                    np.mean([r[f]["null_sd_local"] for r in act if r[f].get("null_sd_local") is not None])), flush=True)
+            for k in ("firm,d0", "firm,quarter", "firm\u00d7year,quarter"):
+                ert = [r["er"][k]["t"] for r in rows if r.get("er", {}).get(k, {}).get("t") is not None]
+                if ert:
+                    ert = np.array(ert)
+                    print("        事件層迴歸 %-18s:t 平均 %+.2f sd %.2f(|t|>2 比例 %.0f%%);beta/σ 平均 %+.4f;叢數 %.0f" % (
+                        k, ert.mean(), _sd(ert), 100 * (np.abs(ert) > 2).mean(),
+                        np.mean([r["er"][k]["beta"] for r in rows if r.get("er", {}).get(k, {}).get("beta") is not None]),
+                        np.mean([r["er"][k]["n_clusters"] for r in rows if r.get("er", {}).get(k, {}).get("n_clusters") is not None])), flush=True)
+        if f in ("E2a", "E2b"):
+            zc = [r[f]["z_control"] for r in act if r[f].get("z_control") is not None]
+            c6 = sum(bool(r[f].get("c6")) for r in act); c1c6 = sum(bool(r[f]["c1"]) and bool(r[f].get("c6")) for r in act)
+            if zc:
+                print("        價格對照:c6(z > 對照 z)%3d (%.1f%%) | c1 且 c6 %3d (%.1f%%) | 對照 z 平均 %+.2f sd %.2f | z − 對照 z 平均 %+.2f" % (
+                    c6, 100 * c6 / n, c1c6, 100 * c1c6 / n, np.mean(zc), _sd(zc),
+                    np.mean([r[f]["z"] - r[f]["z_control"] for r in act if r[f].get("z_control") is not None])), flush=True)
 
 
 def _parse_kw(args):
@@ -345,9 +325,9 @@ if __name__ == "__main__":
         sys.exit(0)
     scen, n_worlds, n_null, workers = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), min(int(sys.argv[4]), 3)
     kw = _parse_kw(sys.argv[5:])
-    tag = scen + ("".join("_%s%g" % (k, v) for k, v in sorted(kw.items())) if kw else "")
+    tag = scen + ("".join("_%s%g" % (k, v) for k, v in sorted(kw.items())) if kw else "") + os.environ.get("EV_TAG", "")
     seed0 = 200000
-    path = os.path.join(HERE, "ev_%s.jsonl" % tag)
+    path = os.path.join(HERE, "ev2_%s.jsonl" % tag)
     done = set()
     if os.path.exists(path):
         for ln in open(path, encoding="utf-8"):
