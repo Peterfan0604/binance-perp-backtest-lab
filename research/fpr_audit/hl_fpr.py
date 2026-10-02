@@ -336,21 +336,22 @@ def world(seed, with_open=False, **kw):
 RF = dict(chase_lo=0.0008, chase_hi=0.0022, chase_dn=1.0, A_sd=0.0002, A_phi=0.9, mania_p=0.005, mania_lo=0.001, mania_hi=0.006, mania_pos=0.35)
 
 SCEN = {
-    "W1_base":     dict(fix_sflip=True),
+    "W1_base":     dict(),
     "W2_garch":    dict(garch=True),
-    "W3_bounce":   dict(bounce=(-0.10, -0.05), fix_open=True),
-    "W4_reversal": dict(rev_phi=-0.10, rev_L=48, chase_lo=0.0036, chase_hi=0.0066, A_sd=0.00011, mania_p=0.0005, fix_sflip=True),
+    "W3_bounce":   dict(bounce=(-0.10, -0.05)),
+    "W4_reversal": dict(rev_phi=-0.10, rev_L=48, chase_lo=0.0036, chase_hi=0.0066, A_sd=0.00011, mania_p=0.0005),
     "W5_newdrift": dict(new_drift=-0.5),
     "W6_settle":   dict(settle_x=0.0015, hod_amp=0.0005),
-    "W7_spike":    dict(spike_rate=1.0, fix_open=True),
+    "W7_spike":    dict(spike_rate=1.0),
     "W8_delist":   dict(delist_decline=True, p_dead_init=0.40, p_dead_new=0.50),
-    "P1_rev":      dict(jump_rev=0.2, fix_open=True),
-    "P2_f":        dict(f_edge=0.01, fix_sflip=True),
+    "P1_rev":      dict(jump_rev=0.2),
+    "P2_f":        dict(f_edge=0.01),
     "P3_l":        dict(new_drift=-0.5, l_edge=0.05),
-    "W1r_base":    dict(RF, fix_sflip=True),
-    "W4r_reversal": dict(RF, rev_phi=-0.10, rev_L=48, fix_sflip=True),
-    "P2r_f":       dict(RF, f_edge=0.01, fix_sflip=True),
+    "W1r_base":    dict(RF),
+    "W4r_reversal": dict(RF, rev_phi=-0.10, rev_L=48),
+    "P2r_f":       dict(RF, f_edge=0.01),
 }
+TRUE_FAMS = {"W4_reversal": ("R",), "W4r_reversal": ("R",), "P1_rev": ("R",), "P2_f": ("F",), "P2r_f": ("F",), "P3_l": ("L",)}
 
 
 def _init():
@@ -371,29 +372,58 @@ def gate(hl, prep, n_null, seed=777):
     real = {c["id"]: hl.evaluate(prep, c["family"], c) for c in cfgs}
     si = {c["id"]: real[c["id"]].get("s0", 0) for c in prims}
     null = hl.run_null(prep, prims, n_null, seed, si)
-    pR = dict(family="R", id=hl.cfg_id("R", hl.FAMILIES["R"]["primary"]), **hl.FAMILIES["R"]["primary"])
-    nov = hl.evaluate(prep, "R", pR, vol_filter=False)
-    extra = {"R": dict(novol_ann=(nov["ann_ret"] if nov.get("active") else -1.0))}
+    pR = dict(hl.FAMILIES["R"]["primary"])
+    vol = {}
+    for vm in hl.VOL_MULT_ALT:
+        vol[vm] = hl.evaluate(prep, "R", pR, vol_mult=vm)
+    pF = dict(hl.FAMILIES["F"]["primary"])
+    tF, jF, dF = hl.events_for(prep, "F", pF)
+    c8 = hl.f_increment_t(prep, tF, jF, dF, int(pF["H"]), control=True)
+    c8r = hl.f_increment_t(prep, tF, jF, dF, int(pF["H"]), control=False)
+
+    def _ann(x):
+        return x.get("ann_ret", -1.0) if isinstance(x, dict) and x.get("active") else -1.0
+    extra = {"R": dict(vol2_ann=_ann(vol.get(2.0)), vol5_ann=_ann(vol.get(5.0))), "F": dict(c8_t=c8, c8_t_raw=c8r)}
     fam, thr, zmax, stats = hl.judge(real, null, fams, extra=extra)
     iv = hl.threshold_interval(zmax)
-    return dict(real=real, null=null, fam=fam, thr=thr, iv=iv, stats=stats, nov=nov, prims=prims, si=si, fams=fams)
+    diag = {}
+    try:
+        ids = [c["id"] + "@rot" for c in prims if real[c["id"]].get("active")]
+        Z = []
+        for i in ids:
+            gs = stats[hl.gross_id(i)]
+            Z.append((np.asarray(null[hl.gross_id(i)], dtype=float) - max(float(gs["mean"]), 0.0)) / (float(gs["sd"]) if gs["sd"] > 0 else 1.0))
+        Z = np.vstack(Z)
+        if Z.shape[0] >= 2:
+            C = np.corrcoef(Z)
+            diag["null_corr"] = {"%s-%s" % (ids[a][0], ids[b][0]): float(C[a, b]) for a in range(len(ids)) for b in range(a + 1, len(ids))}
+            prng = np.random.default_rng(12345)
+            thr_i = [float(np.percentile(np.vstack([z[prng.permutation(len(z))] for z in Z]).max(axis=0), 95)) for _ in range(200)]
+            diag["thr_indep"] = float(np.median(thr_i))
+            diag["thr_common_recalc"] = float(np.percentile(Z.max(axis=0), 95))
+    except Exception as e:
+        diag["err"] = str(e)[:120]
+    return dict(real=real, null=null, fam=fam, thr=thr, iv=iv, stats=stats, vol=vol, prims=prims, si=si, fams=fams, extra=extra, diag=diag)
 
 
 def fam_record(hl, g):
     out = {}
+    st = g["stats"]
     for f in g["fams"]:
         jg = g["fam"][f]
         pid = jg["primary"]
         r = g["real"][pid]
-        st = g["stats"]
         d = dict(active=bool(jg.get("active")), n_events=int(r.get("n_events", 0)))
         if jg.get("active"):
-            gr, gf = st.get(hl.gross_id(pid + "@rot"), {}), st.get(hl.gross_id(pid + "@flip"), {})
-            d.update(enough=jg["enough"], z_rot=jg["z_rot"], z_flip=jg["z_flip"], c1=jg["c1_gate"], c2=jg["c2_halves"], c3=jg["c3_grid"],
-                     c4=jg["c4_alpha"], c5=jg["c5_cost2x"], c6=jg["c6_novol"], c7=jg["c7_funding"], passed=jg["pass_prereg"], grid_pos=jg["grid_pos"],
+            cr, cf = pid + "@rot", pid + "@flip"
+            gf = st.get(hl.gross_id(cf), {})
+            d.update(enough=jg["enough"], z_rot=jg["z_rot"], z_flip=jg["z_flip"],
+                     z_rot_net=hl.z_of(r["t_stat"], st[cr], hl.null_center(st, cr)),
+                     c1=jg["c1_gate"], c2=jg["c2_halves"], c3=jg["c3_grid"], c4=jg["c4_alpha"], c5=jg["c5_cost2x"], c6=jg["c6_volmult"],
+                     c7=jg["c7_funding"], c8=jg["c8_increment"], c8_t=jg.get("c8_t"), c8_t_raw=jg.get("c8_t_raw"),
+                     passed=jg["pass_prereg"], grid_pos=jg["grid_pos"],
                      t_stat=r["t_stat"], t_gross=r["t_gross"], t_plain=r["t_plain"],
-                     null_rot_mean=jg["null_rot_mean"], null_rot_sd=jg["null_rot_sd"], null_rot_center=jg["null_rot_center"], null_rot_gmean=gr.get("mean"),
-                     null_rot_gsd=gr.get("sd"),
+                     null_rot_gmean=jg["null_rot_gross_mean"], null_rot_gsd=jg["null_rot_gross_sd"], null_rot_mean=jg["null_rot_mean"], null_rot_sd=jg["null_rot_sd"],
                      null_flip_mean=jg["null_flip_mean"], null_flip_sd=jg["null_flip_sd"], null_flip_center=jg["null_flip_center"], null_flip_gmean=gf.get("mean"),
                      ann_ret=r["ann_ret"], ann_gross=r["ann_gross"], ann_cost=r["ann_cost"], ann_cost_rng=r["ann_cost_rng"], ann_fund=r["ann_fund"],
                      ann_net_fund=r["ann_net_fund"], ann_ret_cost2x=r["ann_ret_cost2x"], half1=r["half1_ann"], half2=r["half2_ann"],
@@ -403,190 +433,15 @@ def fam_record(hl, g):
     return out
 
 
-def cost_parts(hl, prep, fam, p, s0):
-    t, j, d = hl.events_for(prep, fam, p)
-    H = int(p["H"])
-    T = prep["T"]
-    lh = prep["last_hour"]
-    b = np.minimum(t + H - 1, lh[j] - 1)
-    ok = b >= t
-    t, j, d, b = t[ok], j[ok], d[ok].astype(np.float64), b[ok]
-    if len(t) == 0:
-        return {}
-    lens = (b - t + 1).astype(np.int64)
-    starts = np.cumsum(lens) - lens
-    M = int(lens.sum())
-    offs = np.arange(M, dtype=np.int64) - np.repeat(starts, lens)
-    rows = np.repeat(t, lens) + offs
-    jj = np.repeat(j, lens)
-    n = np.bincount(rows, minlength=T).astype(np.float64)
-    w = np.repeat(d, lens) / np.maximum(n[rows], hl.N_MIN)
-    rcur = np.nan_to_num(prep["ret"][rows, jj].astype(np.float64))
-    rnext = np.nan_to_num(prep["ret"][rows + 1, jj].astype(np.float64))
-    first = offs == 0
-    wprev = np.empty(M)
-    wprev[0] = 0.0
-    wprev[1:] = w[:-1]
-    wprev[first] = 0.0
-    th = np.abs(w - wprev * (1.0 + rcur))
-    th_n = np.abs(w - wprev)
-    last = np.empty(M, dtype=bool)
-    last[:-1] = first[1:]
-    last[-1] = True
-    tx = np.abs(w[last] * (1.0 + rnext[last]))
-    rh = np.nan_to_num(prep["rng"][rows, jj].astype(np.float64))
-    rx = np.nan_to_num(prep["rng"][rows[last] + 1, jj[last]].astype(np.float64))
-    k = hl.FEE + hl.SLIP
-    c = hl.RANGE_COEF
-    nh = max(1, T - 1 - int(s0))
-    ann = 8760.0 / nh
-    o = np.lexsort((t, j))
-    tj, jj2, dj = t[o], j[o], d[o]
-    same = (jj2[1:] == jj2[:-1]) & (tj[1:] == tj[:-1] + H)
-    same_dir = same & (dj[1:] == dj[:-1])
-    nn = n[n > 0]
-    return dict(entry=float((th[first] * (k + c * rh[first])).sum() * ann), hold=float((th[~first] * (k + c * rh[~first])).sum() * ann),
-                exit=float((tx * (k + c * rx)).sum() * ann), turn_entry=float(th[first].sum() * ann), turn_hold=float(th[~first].sum() * ann),
-                turn_hold_n=float(th_n[~first].sum() * ann), turn_exit=float(tx.sum() * ann),
-                rng_entry=float(rh[first].mean()), rng_hold=float(rh[~first].mean()) if (~first).any() else None,
-                reentry=float(same.mean()) if len(same) else 0.0, reentry_same_dir=float(same_dir.mean()) if len(same) else 0.0,
-                n_p50=float(np.median(nn)) if len(nn) else 0.0, n_p90=float(np.percentile(nn, 90)) if len(nn) else 0.0,
-                frac_n_gt10=float((nn > hl.N_MIN).mean()) if len(nn) else 0.0)
-
-
-def open_prep(hl, prep, opn):
-    T, N = prep["T"], prep["N"]
-    alive = prep["alive"]
-    close = prep["close"]
-    o = np.asarray(opn, dtype=np.float32)
-    nxt = np.full((T, N), np.nan, dtype=np.float32)
-    nxt[:-1] = o[1:]
-    lastbar = alive.copy()
-    lastbar[:-1] &= ~alive[1:]
-    nxt[lastbar] = close[lastbar]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        reto = (nxt / o - 1.0).astype(np.float32)
-    reto[~alive] = np.nan
-    reto[~np.isfinite(reto)] = np.nan
-    p2 = dict(prep)
-    p2["ret"] = reto
-    bi = 0
-    btc_o = np.nan_to_num(reto[:, bi].astype(np.float64))
-    U = prep["U"]
-    D = U.shape[0]
-    ew = np.zeros(T)
-    for dd in range(D):
-        mem = np.nonzero(U[dd])[0]
-        if len(mem) == 0:
-            continue
-        a, b = dd * 24, min(T, dd * 24 + 24)
-        with np.errstate(all="ignore"):
-            import warnings
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", RuntimeWarning)
-                ew[a:b] = np.nan_to_num(np.nanmean(reto[a:b][:, mem].astype(np.float64), axis=1))
-    diff = prep["ew"] - prep["ew_resid"]
-    bt = prep["btc"]
-    day = np.arange(T) // 24
-    num = np.bincount(day, weights=diff * bt, minlength=D)
-    den = np.bincount(day, weights=bt * bt, minlength=D)
-    b_ew = np.where(den > 0, num / np.where(den > 0, den, 1.0), 0.0)
-    p2["btc"] = btc_o
-    p2["ew"] = ew
-    p2["ew_resid"] = ew - b_ew[day] * btc_o
-    return p2
-
-
-def sflip_null(hl, prep, cfg, n_null, s0, nbins=20, seed=4242):
-    t, j, d = hl.events_for(prep, "F", cfg)
-    H = int(cfg["H"])
-    c = prep["close"]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        x = c[t, j].astype(np.float64) / c[np.maximum(t - 24, 0), j].astype(np.float64) - 1.0
-    x = np.nan_to_num(x)
-    if len(t) < nbins * 3:
-        return [], [], None
-    edges = np.quantile(x, np.linspace(0, 1, nbins + 1)[1:-1])
-    bins = np.searchsorted(edges, x, side="right")
-    purity = float(np.mean([max((d[bins == k] > 0).mean(), (d[bins == k] < 0).mean()) for k in range(nbins) if (bins == k).any()]))
-    rng = np.random.default_rng(seed)
-    groups = [np.nonzero(bins == k)[0] for k in range(nbins)]
-    nts, gts = [], []
-    for _ in range(int(n_null)):
-        d2 = d.copy()
-        for g in groups:
-            if len(g) > 1:
-                d2[g] = d[g][rng.permutation(len(g))]
-        sim = hl.simulate(prep, t, j, d2, H)
-        nt, gt = hl.stat_from_sim(prep, sim, H, s0) if sim is not None else (0.0, 0.0)
-        nts.append(nt)
-        gts.append(gt)
-    return nts, gts, purity
-
-
-def f_eventreg(hl, prep, cfg):
-    t, j, d = hl.events_for(prep, "F", cfg)
-    H = int(cfg["H"])
-    if len(t) < 50:
-        return None
-    T = prep["T"]
-    ret = prep["ret"]
-    btc = prep["btc"]
-    B = prep["B"][t // 24, j].astype(np.float64)
-    y = np.zeros(len(t))
-    for k in range(1, H + 1):
-        rr = np.minimum(t + k, T - 1)
-        okk = (t + k) <= prep["last_hour"][j]
-        y += np.where(okk, np.nan_to_num(ret[rr, j].astype(np.float64)) - B * btc[rr], 0.0)
-    c = prep["close"]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        r24 = c[t, j].astype(np.float64) / c[np.maximum(t - 24, 0), j].astype(np.float64) - 1.0
-    sd = np.zeros(len(t))
-    for i in range(len(t)):
-        seg = ret[max(0, t[i] - 168):t[i], j[i]].astype(np.float64)
-        seg = seg[np.isfinite(seg)]
-        sd[i] = seg.std() * math.sqrt(24.0) if len(seg) > 20 else np.nan
-    x2 = -np.nan_to_num(r24 / sd)
-    cs_ew = np.concatenate([[0.0], np.cumsum(prep["ew"])])
-    ew24 = cs_ew[t + 1] - cs_ew[np.maximum(t - 23, 0)]
-    x3 = -np.nan_to_num((r24 - ew24) / sd)
-    x1 = d.astype(np.float64)
-    ok = np.isfinite(y) & np.isfinite(x2) & np.isfinite(x3)
-    y, x1, x2, x3, cl = y[ok], x1[ok], x2[ok], x3[ok], (t[ok] // 24)
-
-    def ols_t(X):
-        XtX = X.T @ X
-        try:
-            iXtX = np.linalg.inv(XtX)
-        except np.linalg.LinAlgError:
-            return float("nan")
-        b = iXtX @ (X.T @ y)
-        e = y - X @ b
-        S = np.zeros((X.shape[1], X.shape[1]))
-        u = np.unique(cl, return_inverse=True)[1]
-        G = np.zeros((u.max() + 1, X.shape[1]))
-        np.add.at(G, u, X * e[:, None])
-        S = G.T @ G
-        V = iXtX @ S @ iXtX
-        return float(b[1] / math.sqrt(V[1, 1])) if V[1, 1] > 0 else float("nan")
-    one = np.ones(len(y))
-    return dict(t_b1=ols_t(np.column_stack([one, x1, x2])), t_b1_alone=ols_t(np.column_stack([one, x1])), t_b1x=ols_t(np.column_stack([one, x1, x3])),
-                corr=float(np.corrcoef(x1, x2)[0, 1]) if len(y) > 2 else float("nan"), n=int(len(y)))
-
-
 def run_world(scen, seed, n_null, kw=None, probe=False):
     import hourly_lab as hl
     t0 = time.time()
     params = dict(SCEN[scen])
     params.update(kw or {})
-    fix_open = bool(params.pop("fix_open", False))
-    fix_sflip = bool(params.pop("fix_sflip", False))
-    panel = world(seed, with_open=fix_open, **params)
+    panel = world(seed, with_open=True, **params)
     t_world = time.time() - t0
-    opn = panel.pop("open", None)
     prep = hl.prepare(panel, rank_lo=RANK_LO, rank_hi=RANK_HI, min_qvol=MIN_QVOL)
-    prep["alive"] = panel["alive"]
-    for k in ("high", "low"):
+    for k in ("high", "low", "open"):
         panel.pop(k, None)
     t_prep = time.time() - t0 - t_world
     fr = panel["fund_rate"]
@@ -597,7 +452,8 @@ def run_world(scen, seed, n_null, kw=None, probe=False):
     usz = prep["U"].sum(axis=1)
     base = dict(scen=scen, seed=int(seed), method=hl.METHOD_VERSION, T=int(prep["T"]), N=int(prep["N"]), n_null=int(n_null),
                 candF=int(len(prep["candF"]["t"])), candR=int(len(prep["candR"]["t"])), candL=int(len(prep["candL"]["t"])), spikes=int(prep["spikes"]),
-                univ_mean=float(usz[usz > 0].mean()) if (usz > 0).any() else 0.0, fund=fq, sec_world=round(t_world, 1), sec_prep=round(t_prep, 1))
+                univ_mean=float(usz[usz > 0].mean()) if (usz > 0).any() else 0.0, fund=fq, sec_world=round(t_world, 1), sec_prep=round(t_prep, 1),
+                n_dead=int(prep["dead"].sum()))
     if probe:
         ev = {}
         for c in hl.primary_configs():
@@ -605,45 +461,19 @@ def run_world(scen, seed, n_null, kw=None, probe=False):
             ev[c["id"]] = dict(n=int(len(t)), long=int((d > 0).sum()), short=int((d < 0).sum()))
         base["events"] = ev
         tq = time.time()
-        g = hl.evaluate(prep, "R", dict(k=4.0, H=12))
-        base["sec_eval_R"] = round(time.time() - tq, 2)
-        tq = time.time()
-        null = hl.run_null(prep, hl.primary_configs(), 3, 777, {c["id"]: 0 for c in hl.primary_configs()})
+        hl.run_null(prep, hl.primary_configs(), 3, 777, {c["id"]: 0 for c in hl.primary_configs()})
         base["sec_null_per_run"] = round((time.time() - tq) / 3.0, 2)
         base["sec"] = round(time.time() - t0, 1)
         return base
     g = gate(hl, prep, n_null)
     out = dict(base)
-    out.update(thr=g["thr"], thr_iv=list(g["iv"]), fams=g["fams"])
+    out.update(thr=g["thr"], thr_iv=list(g["iv"]), fams=g["fams"], diag=g.get("diag"))
     out["fam"] = fam_record(hl, g)
-    nov = g["nov"]
-    out["R_novol"] = dict(ann=nov.get("ann_ret"), t=nov.get("t_stat"), n=nov.get("n_events")) if nov.get("active") else None
+    out["R_vol"] = {("%g" % k): (dict(ann=v.get("ann_ret"), t=v.get("t_stat"), n=v.get("n_events")) if v.get("active") else None) for k, v in g["vol"].items()}
     out["delay1"] = {}
-    out["cost"] = {}
     for c in g["prims"]:
-        f = c["family"]
-        r1 = hl.evaluate(prep, f, c, delay=1)
-        out["delay1"][f] = dict(t=r1.get("t_stat"), ann=r1.get("ann_ret"), t_gross=r1.get("t_gross")) if r1.get("active") else None
-        out["cost"][f] = cost_parts(hl, prep, f, c, g["si"][c["id"]])
-    if g["fam"]["F"].get("active"):
-        cF0 = [c for c in g["prims"] if c["family"] == "F"][0]
-        out["F_reg"] = f_eventreg(hl, prep, cF0)
-    if fix_sflip and g["fam"]["F"].get("active"):
-        cF = [c for c in g["prims"] if c["family"] == "F"][0]
-        nts, gts, purity = sflip_null(hl, prep, cF, n_null, g["si"][cF["id"]])
-        if nts:
-            nts, gts = np.asarray(nts), np.asarray(gts)
-            sd = float(nts.std(ddof=1))
-            center = max(float(gts.mean()), 0.0) + float(nts.mean() - gts.mean())
-            tF = g["real"][g["fam"]["F"]["primary"]]["t_stat"]
-            zs = float((tF - center) / max(sd, 1.0))
-            out["sflip"] = dict(z=zs, mean=float(nts.mean()), sd=sd, gmean=float(gts.mean()), center=center, purity=purity,
-                                c1s=bool(g["fam"]["F"]["c1_gate"] and zs > g["thr"]), pass_s=bool(g["fam"]["F"]["pass_prereg"] and zs > g["thr"]))
-    if fix_open and opn is not None:
-        p2 = open_prep(hl, prep, opn)
-        g2 = gate(hl, p2, n_null)
-        out["open"] = dict(thr=g2["thr"], fam=fam_record(hl, g2),
-                           R_novol=dict(ann=g2["nov"].get("ann_ret"), t=g2["nov"].get("t_stat")) if g2["nov"].get("active") else None)
+        r1 = hl.evaluate(prep, c["family"], c, delay=1)
+        out["delay1"][c["family"]] = dict(t=r1.get("t_stat"), t_gross=r1.get("t_gross"), ann=r1.get("ann_ret")) if r1.get("active") else None
     out["sec"] = round(time.time() - t0, 1)
     return out
 
@@ -686,9 +516,6 @@ def _m(a):
     return float(a.mean()) if len(a) else float("nan")
 
 
-TRUE_FAMS = {"W4_reversal": ("R",), "W4r_reversal": ("R",), "P1_rev": ("R",), "P2_f": ("F",), "P2r_f": ("F",), "P3_l": ("L",)}
-
-
 def load_rows(path):
     rows = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
     errs = [r for r in rows if "error" in r]
@@ -706,20 +533,23 @@ def summarize(path):
         return
     scen = rows[0]["scen"]
     fams = rows[0]["fams"]
+    if "c8" not in next(iter(r["fam"][f] for r in rows for f in fams if r["fam"][f].get("active")), {"c8": 0}):
+        print("%s:這是修正前(hourly_lab-1)的紀錄,請用 commit d9137f9 的 hl_fpr.py 重印" % path)
+        return
     true_f = TRUE_FAMS.get(scen, ())
     fp_f = [f for f in fams if f not in true_f]
     a = sum(any(r["fam"][f].get("c1") for f in fams) for r in rows)
     b = sum(any(r["fam"][f].get("passed") for f in fams) for r in rows)
     a2 = sum(any(r["fam"][f].get("c1") for f in fp_f) for r in rows)
     b2 = sum(any(r["fam"][f].get("passed") for f in fp_f) for r in rows)
-    print("=== %s(%s;%s): %d worlds(錯誤 %d)| 任一家族 c1 %s | 任一家族 pass %s | 不含 %s:c1 %s pass %s | 門檻中位 %.2f(區間中位 %.2f~%.2f)| %.0f s/world | 候選 F %.0f R %.0f L %.0f | universe %.0f | 尖刺 QA %.0f" % (
+    print("=== %s(%s;%s): %d worlds(錯誤 %d)| 任一家族 c1 %s | 任一家族 pass %s | 不含 %s:c1 %s pass %s | 門檻中位 %.2f(區間中位 %.2f~%.2f)| %.0f s/world | 候選 F %.0f R %.0f L %.0f | universe %.0f | 下市 %.0f 檔" % (
         scen, rows[0].get("method"), os.path.basename(path), n, len(errs), _pct(a, n), _pct(b, n), "/".join(true_f) or "—", _pct(a2, n), _pct(b2, n),
         np.median([r["thr"] for r in rows]), np.median([r["thr_iv"][0] for r in rows]), np.median([r["thr_iv"][1] for r in rows]),
         np.mean([r["sec"] for r in rows]), np.mean([r["candF"] for r in rows]), np.mean([r["candR"] for r in rows]), np.mean([r["candL"] for r in rows]),
-        np.mean([r["univ_mean"] for r in rows]), np.mean([r["spikes"] for r in rows])), flush=True)
+        np.mean([r["univ_mean"] for r in rows]), np.mean([r.get("n_dead", 0) for r in rows])), flush=True)
     fq = [r["fund"] for r in rows]
-    print("   資金費(universe 內結算):|r8| ≥ 0.1%% %.1f%%、≥ 0.2%% %.2f%%、極端中正值占 %.0f%%、平均 %.4f%%" % (
-        100 * _m([x["p_ge10"] for x in fq]), 100 * _m([x["p_ge20"] for x in fq]), 100 * _m([x["pos_share"] for x in fq]), 100 * _m([x["mean"] for x in fq])))
+    print("   資金費(universe 內結算):|r8| ≥ 0.1%% %.1f%%、≥ 0.2%% %.2f%%、極端中正值占 %.0f%%" % (
+        100 * _m([x["p_ge10"] for x in fq]), 100 * _m([x["p_ge20"] for x in fq]), 100 * _m([x["pos_share"] for x in fq])))
     for f in fams:
         act = [r for r in rows if r["fam"][f].get("active")]
         if not act:
@@ -728,74 +558,35 @@ def summarize(path):
         X = [r["fam"][f] for r in act]
         c1 = sum(bool(x["c1"]) for x in X)
         ps = sum(bool(x["passed"]) for x in X)
-        zr = [x["z_rot"] for x in X]
-        zf = [x["z_flip"] for x in X]
-        sdr = np.array([x["null_rot_sd"] for x in X])
-        sdf = np.array([x["null_flip_sd"] for x in X])
-        drag_real = [x["t_gross"] - x["t_stat"] for x in X]
-        drag_rot = [(x["null_rot_gmean"] - x["null_rot_mean"]) for x in X if x.get("null_rot_gmean") is not None]
-        drag_flip = [(x["null_flip_gmean"] - x["null_flip_mean"]) for x in X if x.get("null_flip_gmean") is not None]
         zr_pass = sum(x["z_rot"] > r["thr"] for x, r in zip(X, act))
-        zcm = [(x["t_gross"] - max(x["null_rot_gmean"], 0.0)) / max(x["null_rot_gsd"], 1.0) for x in X]
-        c1cm = sum((zc > r["thr"]) and (x["z_flip"] > r["thr"]) for zc, x, r in zip(zcm, X, act))
         zf_pass = sum(x["z_flip"] > r["thr"] for x, r in zip(X, act))
-        print("   %s 事件 %.0f | c1 %s(z_rot 過 %d、z_flip 過 %d)| pass %d (%.1f%%) | z_rot %+.2f ± %.2f | z_flip %+.2f ± %.2f | t %+.2f ± %.2f(毛 %+.2f)| "
-              "旋轉 null 淨平均 %+.2f sd 中位 %.2f(10/90 %.2f/%.2f;<1 %.0f%%)| 翻轉 null 淨平均 %+.2f sd 中位 %.2f(<1 %.0f%%)| "
-              "成本拖累 t:真實 %.2f / 旋轉 %.2f / 翻轉 %.2f" % (
-                  f, _m([x["n_events"] for x in X]), _pct(c1, n), zr_pass, zf_pass, ps, 100 * ps / n, _m(zr), _sd(zr), _m(zf), _sd(zf),
-                  _m([x["t_stat"] for x in X]), _sd([x["t_stat"] for x in X]), _m([x["t_gross"] for x in X]),
-                  _m([x["null_rot_mean"] for x in X]), np.median(sdr), np.percentile(sdr, 10), np.percentile(sdr, 90), 100 * (sdr < 1).mean(),
-                  _m([x["null_flip_mean"] for x in X]), np.median(sdf), 100 * (sdf < 1).mean(),
-                  _m(drag_real), _m(drag_rot), _m(drag_flip)), flush=True)
-        print("        年化淨 %+.1f%% 毛 %+.1f%% 成本 %.1f%%(振幅 %.1f%%)資金費 %+.1f%% | 曝險 %.2f 淨 %+.2f 在場 %.0f%% | c2 %.0f%% c3 %.0f%% c4 %.0f%% c5 %.0f%% c6 %.0f%% c7 %.0f%% | enough %.0f%%" % (
+        sdr = np.array([x["null_rot_gsd"] for x in X])
+        sdf = np.array([x["null_flip_sd"] for x in X])
+        print("   %s 事件 %.0f | c1 %s(旋轉過 %d、翻轉過 %d)| pass %d (%.1f%%) | z_rot(毛)%+.2f ± %.2f | z_flip(淨)%+.2f ± %.2f | 修正前淨對淨旋轉 z %+.2f | "
+              "t 淨 %+.2f ± %.2f 毛 %+.2f ± %.2f | 旋轉毛 null 平均 %+.2f sd 中位 %.2f(<1 %.0f%%)| 翻轉 null 淨平均 %+.2f sd 中位 %.2f | 成本拖累 t 真實 %.2f / 翻轉 %.2f" % (
+                  f, _m([x["n_events"] for x in X]), _pct(c1, n), zr_pass, zf_pass, ps, 100 * ps / n, _m([x["z_rot"] for x in X]), _sd([x["z_rot"] for x in X]),
+                  _m([x["z_flip"] for x in X]), _sd([x["z_flip"] for x in X]), _m([x["z_rot_net"] for x in X]),
+                  _m([x["t_stat"] for x in X]), _sd([x["t_stat"] for x in X]), _m([x["t_gross"] for x in X]), _sd([x["t_gross"] for x in X]),
+                  _m([x["null_rot_gmean"] for x in X]), np.median(sdr), 100 * (sdr < 1).mean(), _m([x["null_flip_mean"] for x in X]), np.median(sdf),
+                  _m([x["t_gross"] - x["t_stat"] for x in X]), _m([(x["null_flip_gmean"] - x["null_flip_mean"]) for x in X if x.get("null_flip_gmean") is not None])), flush=True)
+        extra = ""
+        if f == "F":
+            c8t = [x.get("c8_t") for x in X if x.get("c8_t") is not None]
+            extra = " | c8 t %+.2f ± %.2f(> 2 占 %.0f%%;不控制 %+.2f)" % (_m(c8t), _sd(c8t), 100 * np.mean([v > 2 for v in c8t]) if c8t else float("nan"),
+                                                                     _m([x.get("c8_t_raw") for x in X]))
+        print("        年化淨 %+.1f%% 毛 %+.1f%% 成本 %.1f%%(振幅 %.1f%%)資金費 %+.1f%% | 曝險 %.2f 淨 %+.2f 在場 %.0f%% | c2 %.0f%% c3 %.0f%% c4 %.0f%% c5 %.0f%% c6 %.0f%% c7 %.0f%% c8 %.0f%% | enough %.0f%%%s" % (
             100 * _m([x["ann_ret"] for x in X]), 100 * _m([x["ann_gross"] for x in X]), 100 * _m([x["ann_cost"] for x in X]), 100 * _m([x["ann_cost_rng"] for x in X]),
             100 * _m([x["ann_fund"] for x in X]), _m([x["gross_exposure"] for x in X]), _m([x["net_exposure"] for x in X]), 100 * _m([x["in_market"] for x in X]),
             100 * _m([bool(x["c2"]) for x in X]), 100 * _m([bool(x["c3"]) for x in X]), 100 * _m([bool(x["c4"]) for x in X]), 100 * _m([bool(x["c5"]) for x in X]),
-            100 * _m([bool(x["c6"]) for x in X]), 100 * _m([bool(x["c7"]) for x in X]), 100 * _m([bool(x["enough"]) for x in X])), flush=True)
-        print("        [成本對齊的旋轉 z(真實毛 t 對旋轉毛 null)] %+.2f ± %.2f | 若旋轉 null 照真實成本扣:c1 %s" % (_m(zcm), _sd(zcm), _pct(c1cm, n)), flush=True)
-        cp = [r["cost"].get(f) for r in act if r.get("cost", {}).get(f)]
+            100 * _m([bool(x["c6"]) for x in X]), 100 * _m([bool(x["c7"]) for x in X]), 100 * _m([bool(x["c8"]) for x in X]), 100 * _m([bool(x["enough"]) for x in X]), extra), flush=True)
         d1 = [r["delay1"].get(f) for r in act if r.get("delay1", {}).get(f)]
-        if cp:
-            print("        成本拆解(年化):進場 %.1f%% 持有再平衡 %.1f%% 出場 %.1f%% | 換手 進 %.0f 持有 %.0f(其中權重變動 %.0f)出 %.0f 倍 | 進場振幅 %.2f%% 持有中振幅 %.2f%% | "
-                  "同幣出場又進場 %.0f%%(同方向 %.0f%%)| 進行中事件數 中位 %.0f p90 %.0f、>10 的小時 %.0f%% | delay1 t %+.2f(毛 %+.2f)" % (
-                      100 * _m([x["entry"] for x in cp]), 100 * _m([x["hold"] for x in cp]), 100 * _m([x["exit"] for x in cp]),
-                      _m([x["turn_entry"] for x in cp]), _m([x["turn_hold"] for x in cp]), _m([x["turn_hold_n"] for x in cp]), _m([x["turn_exit"] for x in cp]),
-                      100 * _m([x["rng_entry"] for x in cp]), 100 * _m([x["rng_hold"] for x in cp]),
-                      100 * _m([x["reentry"] for x in cp]), 100 * _m([x["reentry_same_dir"] for x in cp]),
-                      _m([x["n_p50"] for x in cp]), _m([x["n_p90"] for x in cp]), 100 * _m([x["frac_n_gt10"] for x in cp]),
-                      _m([x["t"] for x in d1]) if d1 else float("nan"), _m([x["t_gross"] for x in d1]) if d1 else float("nan")), flush=True)
-    rn = [r["R_novol"] for r in rows if r.get("R_novol")]
-    if rn:
-        print("   R 無成交額條件(c6 用):年化淨 %+.1f%%、t %+.2f、事件 %.0f" % (100 * _m([x["ann"] for x in rn]), _m([x["t"] for x in rn]), _m([x["n"] for x in rn])))
-    fr = [r["F_reg"] for r in rows if r.get("F_reg")]
-    if fr:
-        tb = [x["t_b1"] for x in fr]
-        ta = [x["t_b1_alone"] for x in fr]
-        print("   [F 事件層迴歸] 前瞻 24h(扣 BTC)對 −sign(r8):單獨 t %+.2f ± %.2f(>2 占 %.0f%%)| 控制事件前 24h 報酬後 t %+.2f ± %.2f(>2 占 %.0f%%)| corr(x1,x2) %.2f" % (
-            _m(ta), _sd(ta), 100 * np.mean(np.asarray(ta) > 2), _m(tb), _sd(tb), 100 * np.mean(np.asarray(tb) > 2), _m([x["corr"] for x in fr])), flush=True)
-    sf = [r["sflip"] for r in rows if r.get("sflip")]
-    if sf:
-        c1s = sum(bool(x["c1s"]) for x in sf)
-        pss = sum(bool(x["pass_s"]) for x in sf)
-        print("   [修法 sflip] F 依事件前 24h 報酬分組翻轉 null:z %+.2f ± %.2f | null 淨平均 %+.2f sd %.2f | 組內多數方向比例 %.2f | F c1 且 z_sflip > 門檻 %s | 加上 pass %s" % (
-            _m([x["z"] for x in sf]), _sd([x["z"] for x in sf]), _m([x["mean"] for x in sf]), _m([x["sd"] for x in sf]), _m([x["purity"] for x in sf]),
-            _pct(c1s, len(sf)), _pct(pss, len(sf))), flush=True)
-    op = [r for r in rows if r.get("open")]
-    if op:
-        a3 = sum(any(r["open"]["fam"][f].get("c1") for f in fp_f) for r in op)
-        b3 = sum(any(r["open"]["fam"][f].get("passed") for f in fp_f) for r in op)
-        print("   [修法 open] 下一根開盤成交:不含 %s 的任一家族 c1 %s pass %s | 門檻中位 %.2f" % (
-            "/".join(true_f) or "—", _pct(a3, len(op)), _pct(b3, len(op)), np.median([r["open"]["thr"] for r in op])), flush=True)
-        for f in fams:
-            X = [r["open"]["fam"][f] for r in op if r["open"]["fam"][f].get("active")]
-            if not X:
-                continue
-            c1 = sum(bool(x["c1"]) for x in X)
-            ps = sum(bool(x["passed"]) for x in X)
-            print("        %s c1 %s pass %s | z_rot %+.2f ± %.2f z_flip %+.2f ± %.2f | t %+.2f(毛 %+.2f)| 年化淨 %+.1f%% 毛 %+.1f%% | c6 %.0f%%" % (
-                f, _pct(c1, len(op)), _pct(ps, len(op), ci=False), _m([x["z_rot"] for x in X]), _sd([x["z_rot"] for x in X]),
-                _m([x["z_flip"] for x in X]), _sd([x["z_flip"] for x in X]), _m([x["t_stat"] for x in X]), _m([x["t_gross"] for x in X]),
-                100 * _m([x["ann_ret"] for x in X]), 100 * _m([x["ann_gross"] for x in X]), 100 * _m([bool(x["c6"]) for x in X])), flush=True)
+        if d1:
+            print("        延後 1 根:t 淨 %+.2f 毛 %+.2f" % (_m([x["t"] for x in d1]), _m([x["t_gross"] for x in d1])), flush=True)
+    rv = [r["R_vol"] for r in rows if r.get("R_vol")]
+    if rv:
+        print("   R 成交額門檻 2 倍 / 5 倍(c6):年化淨 %+.1f%% / %+.1f%%;t %+.2f / %+.2f" % (
+            100 * _m([(x.get("2") or {}).get("ann") for x in rv]), 100 * _m([(x.get("5") or {}).get("ann") for x in rv]),
+            _m([(x.get("2") or {}).get("t") for x in rv]), _m([(x.get("5") or {}).get("t") for x in rv])), flush=True)
 
 
 def _parse_kw(args):
@@ -828,7 +619,8 @@ if __name__ == "__main__":
     kw = _parse_kw(sys.argv[5:])
     tag = scen + ("".join("_%s%g" % (k, v) for k, v in sorted(kw.items())) if kw else "") + os.environ.get("HL_TAG", "")
     seed0 = int(os.environ.get("HL_SEED0", "300000"))
-    path = os.path.join(HERE, "hl_%s.jsonl" % tag)
+    prefix = os.environ.get("HL_PREFIX", "hl2")
+    path = os.path.join(HERE, "%s_%s.jsonl" % (prefix, tag))
     done = set()
     if os.path.exists(path):
         for ln in open(path, encoding="utf-8"):

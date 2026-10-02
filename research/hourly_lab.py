@@ -29,8 +29,9 @@ MIN_EVENTS = 100
 DELIST_BLOCK_H = 168
 VOL_MULT_ALT = (2.0, 5.0)
 C8_T = 2.0
-METHOD_VERSION = "hourly_lab-2"
-PREREG = dict(n_runs=300, seed=777, panel_sha256=None)
+METHOD_VERSION = "hourly_lab-3"
+PREREG = dict(n_runs=300, seed=777,
+              panel_sha256="72c5c99658ce5d606cb50ab7045aeedadf628d5fa6db980437040dd287032bba")
 
 FAMILIES = {
     "F": dict(grid=[dict(q=q, H=H) for q in (0.001, 0.002) for H in (8, 24, 72)], primary=dict(q=0.001, H=24), min_grid_pos=5,
@@ -569,11 +570,19 @@ def max_z_threshold(null, ids, stats, pct=95.0):
     return float(np.percentile(zmax, pct)), zmax
 
 
+def threshold_floor(n_families, alpha=0.05):
+    from statistics import NormalDist
+    return NormalDist().inv_cdf(1.0 - alpha / max(1, int(n_families)))
+
+
 def judge(real, null, fams, extra=None):
     prim = {f: cfg_id(f, FAMILIES[f]["primary"]) for f in fams}
     stats = null_stats(null, list(null.keys()))
     ids = [prim[f] + "@rot" for f in fams if real[prim[f]].get("active")]
     thr, zmax = max_z_threshold(null, ids, stats) if ids else (float("nan"), np.zeros(1))
+    thr_raw = thr
+    if ids:
+        thr = max(thr, threshold_floor(len(ids)))
     out = {}
     for f in fams:
         spec = FAMILIES[f]
@@ -585,8 +594,9 @@ def judge(real, null, fams, extra=None):
             continue
         cr, cf = prim[f] + "@rot", prim[f] + "@flip"
         gr = stats[gross_id(cr)]
+        gf = stats[gross_id(cf)]
         zr = z_of(r["t_gross"], gr, max(gr["mean"], 0.0))
-        zf = z_of(r["t_stat"], stats[cf], null_center(stats, cf))
+        zf = z_of(r["t_gross"], gf, max(gf["mean"], 0.0))
         enough = r["n_events"] >= MIN_EVENTS
         c1 = zr > thr and zf > thr
         c2 = r["half1_ann"] > 0 and r["half2_ann"] > 0
@@ -602,8 +612,11 @@ def judge(real, null, fams, extra=None):
                       c8_increment=bool(c8), c8_t=ex_.get("c8_t"), c8_t_raw=ex_.get("c8_t_raw"),
                       grid_pos=int(grid_pos), grid_n=len(grid_ids), min_grid_pos=spec["min_grid_pos"],
                       null_rot_mean=stats[cr]["mean"], null_rot_sd=stats[cr]["sd"], null_rot_gross_mean=gr["mean"], null_rot_gross_sd=gr["sd"],
+                      null_flip_gross_mean=gf["mean"], null_flip_gross_sd=gf["sd"],
                       null_flip_mean=stats[cf]["mean"], null_flip_sd=stats[cf]["sd"], null_flip_center=null_center(stats, cf),
                       pass_prereg=bool(enough and c1 and c2 and c3 and c4 and c5 and c6 and c7 and c8))
+    for f in out:
+        out[f]["threshold_raw"] = thr_raw
     return out, thr, zmax, stats
 
 
@@ -775,9 +788,10 @@ def render(ctx):
     L.append("面板:%d 小時(%s ~ %s)、%d 檔;universe 排名 %d ~ %d;候選事件 F %d / R %d / L %d;異常尖刺 %d 根" % (
         ctx["n_hours"], ctx["first_hour"], ctx["last_hour"], ctx["n_symbols"], ctx["rank_lo"], ctx["rank_hi"], ctx["candF"], ctx["candR"], ctx["candL"], ctx["spikes"]))
     L.append("")
-    L.append("## 1. 主閘(主參數;門檻 z %.2f,抽樣區間 %.2f ~ %.2f)" % (thr, iv[0], iv[1]))
+    L.append("## 1. 主閘(主參數;門檻 z %.2f = max(p95 %.2f, Bonferroni 2.128),p95 抽樣區間 %.2f ~ %.2f)" % (
+        thr, next(iter(fam.values())).get("threshold_raw", thr), iv[0], iv[1]))
     L.append("")
-    L.append("| 家族 | 主參數 | 事件 | 價格淨年化(毛) | Sharpe | 扣市場後淨 t(毛 t) | z 旋轉(毛)/ 翻轉(淨) | 兩半 | 格點為正 | alpha BTC / 等權 | 振幅成本 ×2 | 含資金費 | 判定 |")
+    L.append("| 家族 | 主參數 | 事件 | 價格淨年化(毛) | Sharpe | 扣市場後淨 t(毛 t) | z 旋轉 / 翻轉(都是毛對毛) | 兩半 | 格點為正 | alpha BTC / 等權 | 振幅成本 ×2 | 含資金費 | 判定 |")
     L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for f in ctx["fams"]:
         jg = fam[f]
@@ -796,7 +810,7 @@ def render(ctx):
             jg["grid_pos"], jg["grid_n"], _pct(r["alpha_btc"]), _pct(r["alpha_ew"]), _pct(r["ann_ret_cost2x"]), _pct(r["ann_net_fund"]),
             ("**通過**" if jg["pass_prereg"] else ("樣本不足" if not jg["enough"] else "未通過")), extra))
     L.append("")
-    L.append("條件:1 旋轉(時機,毛對毛)與翻轉(方向,淨對淨)兩個 null 的 z 都 > 門檻;2 兩半皆正;3 格點 ≥ 75%(F / R 5 / 6、L 3 / 3)為正;"
+    L.append("條件:1 旋轉(時機)與翻轉(方向)兩個 null 的 z(扣成本前)都 > 門檻(p95 與 Bonferroni 2.128 取大);2 兩半皆正;3 格點 ≥ 75%(F / R 5 / 6、L 3 / 3)為正;"
              "4 對 BTC 與 universe 等權的 alpha 皆正;5 振幅滑價係數加倍仍正;6(R)成交額門檻 2 倍與 5 倍都正;7 含資金費仍正;"
              "8(F)控制事件前 24 小時(去共同成分)報酬後,資金費方向的事件層 t > 2。價格報酬為主統計量;成交 = 下一根開盤;z 的 null sd 低於 1 以 1 計。")
     L.append("")
@@ -869,7 +883,7 @@ def render(ctx):
     L.append("")
     L.append("## 4. 說明")
     L.append("")
-    L.append("- 主統計量是價格報酬(方向預測);資金費另計,進條件 7。null:逐幣時間旋轉(整日倍數、至少 168 小時;毛對毛)與方向翻轉(淨對淨),各 %d 次。" % ctx["n_runs"])
+    L.append("- 主統計量是價格報酬(方向預測);資金費另計,進條件 7。null:逐幣時間旋轉(整日倍數、至少 168 小時)與方向翻轉,各 %d 次,都扣成本前比(成本只進條件 2 / 3 / 5 / 7)。" % ctx["n_runs"])
     L.append("- 成交 = 事件那一根之後的下一根開盤;成本 = 0.05% + 0.02% + 2% × 決策那一根的振幅,每邊;換手以每根 × 每幣的淨權重計。已下市的幣最後 168 小時不開新部位。")
     L.append("- 小時 K 線收盤價當成交價;爆倉那一根的真實可成交價比收盤差,振幅滑價是估計(預先登記 §6)。")
     return "\n".join(L) + "\n"
@@ -1151,6 +1165,10 @@ def selftest():
     stx = null_stats(null, list(null.keys()))
     zr_manual = (real[cfg_id("R", FAMILIES["R"]["primary"])]["t_gross"] - max(stx[gross_id(e1)]["mean"], 0.0)) / max(stx[gross_id(e1)]["sd"], 1.0)
     check("P2:旋轉 z = 毛 t 對毛旋轉 null", abs(fam["R"]["z_rot"] - zr_manual) < 1e-9)
+    e2 = cfg_id("R", FAMILIES["R"]["primary"]) + "@flip"
+    zf_manual = (real[cfg_id("R", FAMILIES["R"]["primary"])]["t_gross"] - max(stx[gross_id(e2)]["mean"], 0.0)) / max(stx[gross_id(e2)]["sd"], 1.0)
+    check("P2':翻轉 z = 毛 t 對毛翻轉 null;門檻 ≥ Bonferroni 2.128", abs(fam["R"]["z_flip"] - zf_manual) < 1e-9 and thr >= 2.128 - 1e-9
+          and abs(threshold_floor(3) - 2.128) < 1e-3)
     st_ = {"x": dict(mean=-0.5, sd=0.5), "x#gross": dict(mean=0.3, sd=0.5)}
     check("null 中心 = max(毛平均, 0) + 成本拖累;sd 下限 1", abs(null_center(st_, "x") - (0.3 - 0.8)) < 1e-12 and abs(z_of(1.0, st_["x"], -0.5) - 1.5) < 1e-12)
     import tempfile
