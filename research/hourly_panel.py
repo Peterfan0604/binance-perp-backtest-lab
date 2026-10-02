@@ -211,6 +211,7 @@ def build_panel(cache=CACHE, xs_cache=XS_CACHE, log=log):
     N = len(keep)
     log("面板:%d 小時 × %d 檔" % (T, N))
     close = np.full((T, N), np.nan, dtype=np.float32)
+    opn = np.full((T, N), np.nan, dtype=np.float32)
     high = np.full((T, N), np.nan, dtype=np.float32)
     low = np.full((T, N), np.nan, dtype=np.float32)
     qvol = np.full((T, N), np.nan, dtype=np.float32)
@@ -232,6 +233,7 @@ def build_panel(cache=CACHE, xs_cache=XS_CACHE, log=log):
         if len(idx) == 0:
             continue
         close[idx, j] = sub["close"].values[m]
+        opn[idx, j] = sub["open"].values[m]
         high[idx, j] = sub["high"].values[m]
         low[idx, j] = sub["low"].values[m]
         qvol[idx, j] = sub["quote_volume"].values[m]
@@ -262,7 +264,7 @@ def build_panel(cache=CACHE, xs_cache=XS_CACHE, log=log):
     f_r = np.concatenate(f_r) if f_r else np.zeros(0)
     f_iv = np.concatenate(f_iv) if f_iv else np.zeros(0)
     btc = keep.index("BTCUSDT") if "BTCUSDT" in keep else -1
-    panel = dict(hours=hours, symbols=np.array(keep, dtype=object), close=close, high=high, low=low, qvol=qvol, taker=taker, alive=alive,
+    panel = dict(hours=hours, symbols=np.array(keep, dtype=object), close=close, open=opn, high=high, low=low, qvol=qvol, taker=taker, alive=alive,
                  first_hour=first_hour, last_hour=last_hour, fund_h=f_h, fund_j=f_j, fund_rate=f_r, fund_iv=f_iv, btc_index=np.int64(btc))
     alive_sym = int((first_hour >= 0).sum())
     fund_cover = n_with_fund / max(1, alive_sym)
@@ -277,8 +279,9 @@ def panel_hash(panel):
     h = hashlib.sha256()
     h.update(np.ascontiguousarray(panel["hours"]).tobytes())
     h.update("|".join(str(s) for s in panel["symbols"]).encode("utf-8"))
-    for k in ("close", "high", "low", "qvol", "taker"):
-        h.update(np.ascontiguousarray(np.nan_to_num(panel[k], nan=-9.0)).tobytes())
+    for k in ("close", "open", "high", "low", "qvol", "taker"):
+        if k in panel:
+            h.update(np.ascontiguousarray(np.nan_to_num(panel[k], nan=-9.0)).tobytes())
     h.update(np.ascontiguousarray(panel["alive"]).tobytes())
     for k in ("fund_h", "fund_j", "fund_rate", "fund_iv"):
         h.update(np.ascontiguousarray(panel[k]).tobytes())
@@ -289,7 +292,7 @@ def save_panel(panel, qa, cache=CACHE):
     path = os.path.join(cache, "panel.npz")
     os.makedirs(cache, exist_ok=True)
     tmp = path + ".tmp.npz"
-    np.savez_compressed(tmp, hours=panel["hours"], symbols=np.array([str(s) for s in panel["symbols"]]), close=panel["close"], high=panel["high"],
+    np.savez_compressed(tmp, hours=panel["hours"], symbols=np.array([str(s) for s in panel["symbols"]]), close=panel["close"], open=panel["open"], high=panel["high"],
                         low=panel["low"], qvol=panel["qvol"], taker=panel["taker"], alive=panel["alive"], first_hour=panel["first_hour"],
                         last_hour=panel["last_hour"], fund_h=panel["fund_h"], fund_j=panel["fund_j"], fund_rate=panel["fund_rate"], fund_iv=panel["fund_iv"],
                         btc_index=panel["btc_index"])
@@ -384,7 +387,8 @@ def selftest():
             cp._atomic_write_df(os.path.join(td, "kl_1h", s + ".csv"), dfk)
         cp._atomic_write_df(os.path.join(td, "fund", "AAAUSDT.csv"), pd.DataFrame(dict(fundingTime=[g0 + 16 * HOUR_MS, g0 + 24 * HOUR_MS], fundingRate=[0.0005, -0.001])))
         panel, meta = build_panel(cache=td, xs_cache=os.path.join(td, "xs"), log=lambda *a, **k: None)
-        ok_shape = panel["close"].shape[1] == 2 and panel["btc_index"] == 1 and panel["first_hour"][0] == 10 and panel["last_hour"][0] == 29
+        ok_shape = (panel["close"].shape[1] == 2 and panel["btc_index"] == 1 and panel["first_hour"][0] == 10 and panel["last_hour"][0] == 29
+                    and float(panel["open"][10, 0]) == 1.0)
         ok_fund = len(panel["fund_h"]) == 2 and panel["fund_j"].tolist() == [0, 0] and panel["fund_h"].tolist() == [16, 24]
         check("build_panel:兩檔(TradFi 排除)、存活區間、資金費事件對齊小時", ok_shape and ok_fund and meta["qa"]["n_with_funding"] == 1)
         p2 = load_panel(td)

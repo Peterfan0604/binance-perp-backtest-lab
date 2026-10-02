@@ -26,7 +26,10 @@ BETA_WIN_H, BETA_MIN_H = 720, 240
 L_SKIP, L_MIN_FIRSTDAY = 24, 1_000_000.0
 ROT_MIN = 168
 MIN_EVENTS = 100
-METHOD_VERSION = "hourly_lab-1"
+DELIST_BLOCK_H = 168
+VOL_MULT_ALT = (2.0, 5.0)
+C8_T = 2.0
+METHOD_VERSION = "hourly_lab-2"
 PREREG = dict(n_runs=300, seed=777, panel_sha256=None)
 
 FAMILIES = {
@@ -59,6 +62,21 @@ def _log(log, msg):
         log(msg)
 
 
+def fill_returns(opn, close, alive):
+    o = np.asarray(opn, dtype=np.float32)
+    c = np.asarray(close, dtype=np.float32)
+    nxt = np.full(o.shape, np.nan, dtype=np.float32)
+    nxt[:-1] = o[1:]
+    lastbar = alive.copy()
+    lastbar[:-1] &= ~alive[1:]
+    nxt[lastbar] = c[lastbar]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rp = (nxt / o - 1.0).astype(np.float32)
+    rp[~alive] = np.nan
+    rp[~np.isfinite(rp)] = np.nan
+    return rp
+
+
 def prepare(panel, rank_lo=RANK_LO, rank_hi=RANK_HI, min_qvol=MIN_QVOL_H, log=None):
     t_start = time.time()
     close = np.asarray(panel["close"], dtype=np.float32)
@@ -75,6 +93,12 @@ def prepare(panel, rank_lo=RANK_LO, rank_hi=RANK_HI, min_qvol=MIN_QVOL_H, log=No
         rng = ((np.asarray(panel["high"], dtype=np.float32) - np.asarray(panel["low"], dtype=np.float32)) / close).astype(np.float32)
     rng[~np.isfinite(rng)] = np.nan
     qvol = np.asarray(panel["qvol"], dtype=np.float32)
+    opn = panel.get("open")
+    if opn is None:
+        opn = np.full((T, N), np.nan, dtype=np.float32)
+        opn[1:] = close[:-1]
+        opn[0] = close[0]
+    retp = fill_returns(opn, close, alive)
     D = (T + 23) // 24
     _log(log, "  報酬 / 振幅(%.0f 秒)" % (time.time() - t_start))
     U = np.zeros((D, N), dtype=bool)
@@ -103,7 +127,9 @@ def prepare(panel, rank_lo=RANK_LO, rank_hi=RANK_HI, min_qvol=MIN_QVOL_H, log=No
     bi = int(panel["btc_index"])
     btc = ret[:, bi].astype(np.float64) if bi >= 0 else np.zeros(T)
     btc0 = np.nan_to_num(btc)
+    btcp = np.nan_to_num(retp[:, bi].astype(np.float64)) if bi >= 0 else np.zeros(T)
     ew = np.zeros(T)
+    ewp = np.zeros(T)
     nmem = np.zeros(T, dtype=np.int64)
     for d in range(D):
         mem = np.nonzero(U[d])[0]
@@ -113,6 +139,7 @@ def prepare(panel, rank_lo=RANK_LO, rank_hi=RANK_HI, min_qvol=MIN_QVOL_H, log=No
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             ew[a:b] = np.nan_to_num(np.nanmean(ret[a:b][:, mem].astype(np.float64), axis=1))
+            ewp[a:b] = np.nan_to_num(np.nanmean(retp[a:b][:, mem].astype(np.float64), axis=1))
         nmem[a:b] = len(mem)
     B = np.ones((D, N), dtype=np.float32)
     b_ew = np.zeros(D)
@@ -142,6 +169,7 @@ def prepare(panel, rank_lo=RANK_LO, rank_hi=RANK_HI, min_qvol=MIN_QVOL_H, log=No
             vv = yy.var()
             b_ew[d] = float(np.cov(ee, yy, ddof=0)[0, 1] / vv) if vv > 0 else 0.0
     ew_resid = ew - b_ew[np.arange(T) // 24] * btc0
+    ew_residp = ewp - b_ew[np.arange(T) // 24] * btcp
     _log(log, "  beta / 等權(%.0f 秒)" % (time.time() - t_start))
     fbar = np.asarray(panel["fund_h"], dtype=np.int64) - 1
     fj = np.asarray(panel["fund_j"], dtype=np.int64)
@@ -210,15 +238,27 @@ def prepare(panel, rank_lo=RANK_LO, rank_hi=RANK_HI, min_qvol=MIN_QVOL_H, log=No
     btc30 = np.full(T, np.nan)
     cb = np.asarray(panel["close"][:, bi], dtype=np.float64) if bi >= 0 else np.full(T, np.nan)
     btc30[720:] = cb[720:] / cb[:-720] - 1.0
+    dead = lh < T - 24
+    entry_max = np.where(dead, lh - 1 - DELIST_BLOCK_H, lh - 1).astype(np.int64)
+    syms = [str(x) for x in panel["symbols"]]
+    settled_bases = set()
+    for x in syms:
+        if "SETTLED" in x:
+            b0 = x
+            while b0.endswith("SETTLED"):
+                b0 = b0[:-len("SETTLED")].rstrip("_")
+            settled_bases.add(b0)
+    relisted = np.array([x in settled_bases for x in syms], dtype=bool)
     _log(log, "  候選事件 F %d / R %d / L %d;尖刺 %d(%.0f 秒)" % (len(candF["t"]), len(candR["t"]), len(candL["t"]), spikes, time.time() - t_start))
     return dict(T=T, N=N, hours=np.asarray(panel["hours"]), symbols=np.array([str(s) for s in panel["symbols"]], dtype=object),
-                ret=ret, rng=rng, close=close, qvol=qvol, alive=alive, first_hour=fh, last_hour=lh, U=U, rank_d=rank_d,
-                btc=btc0, ew=ew, ew_resid=ew_resid, B=B, fkeys=fkeys, frates=frates, candF=candF, candR=candR, candL=candL,
+                ret=ret, retp=retp, rng=rng, close=close, qvol=qvol, alive=alive, first_hour=fh, last_hour=lh, U=U, rank_d=rank_d,
+                btc=btc0, ew=ew, ew_resid=ew_resid, btcp=btcp, ewp=ewp, ew_residp=ew_residp, B=B, fkeys=fkeys, frates=frates,
+                candF=candF, candR=candR, candL=candL, dead=dead, entry_max=entry_max, relisted=relisted,
                 days_cat=days_cat, days_off=days_off, days_len=days_len, spikes=spikes, btc30=btc30,
                 rank_lo=int(rank_lo), rank_hi=int(rank_hi))
 
 
-def dedupe(t, j, d, H, last_hour):
+def dedupe(t, j, d, H, last_hour, entry_max=None):
     t = np.asarray(t, dtype=np.int64)
     j = np.asarray(j, dtype=np.int64)
     d = np.asarray(d, dtype=np.int64)
@@ -227,6 +267,7 @@ def dedupe(t, j, d, H, last_hour):
     o = np.lexsort((t, j))
     t, j, d = t[o], j[o], d[o]
     lhj = last_hour[j]
+    emj = (last_hour - 1)[j] if entry_max is None else entry_max[j]
     keep = np.zeros(len(t), dtype=bool)
     pj, pb = -1, -(1 << 62)
     H = int(H)
@@ -235,13 +276,13 @@ def dedupe(t, j, d, H, last_hour):
         if ji != pj:
             pj, pb = ji, -(1 << 62)
         ti = t[i]
-        if ti > pb and ti <= lhj[i] - 1:
+        if ti > pb and ti <= emj[i]:
             keep[i] = True
             pb = min(ti + H - 1, lhj[i] - 1)
     return t[keep], j[keep], d[keep]
 
 
-def events_for(prep, fam, p, vol_filter=True, delay=0, direction=None):
+def events_for(prep, fam, p, vol_filter=True, delay=0, direction=None, vol_mult=VOL_MULT):
     if fam == "F":
         c = prep["candF"]
         m = np.abs(c["r8"]) >= p["q"]
@@ -250,7 +291,7 @@ def events_for(prep, fam, p, vol_filter=True, delay=0, direction=None):
         c = prep["candR"]
         m = c["z"] >= p["k"]
         if vol_filter:
-            m &= np.nan_to_num(c["vr"]) >= VOL_MULT
+            m &= np.nan_to_num(c["vr"]) >= float(vol_mult)
         t, j, d = c["t"][m], c["j"][m], -np.sign(c["ret"][m]).astype(np.int64)
     else:
         c = prep["candL"]
@@ -259,7 +300,7 @@ def events_for(prep, fam, p, vol_filter=True, delay=0, direction=None):
         d = np.full(len(t), int(direction), dtype=np.int64)
     t = t + int(delay)
     ok = d != 0
-    return dedupe(t[ok], j[ok], d[ok], p["H"], prep["last_hour"])
+    return dedupe(t[ok], j[ok], d[ok], p["H"], prep["last_hour"], prep.get("entry_max"))
 
 
 def fund_lookup(prep, bars, jj):
@@ -272,7 +313,7 @@ def fund_lookup(prep, bars, jj):
 
 
 def simulate(prep, t, j, d, H, fee=FEE, slip=SLIP):
-    T = prep["T"]
+    T, N = prep["T"], prep["N"]
     lh = prep["last_hour"]
     t = np.asarray(t, dtype=np.int64); j = np.asarray(j, dtype=np.int64); d = np.asarray(d, dtype=np.float64)
     b = np.minimum(t + int(H) - 1, lh[j] - 1)
@@ -290,33 +331,42 @@ def simulate(prep, t, j, d, H, fee=FEE, slip=SLIP):
     jj = np.repeat(j, lens)
     n = np.bincount(rows, minlength=T).astype(np.float64)
     w = np.repeat(d, lens) / np.maximum(n[rows], N_MIN)
-    ret, rg = prep["ret"], prep["rng"]
-    rcur = np.nan_to_num(ret[rows, jj].astype(np.float64))
-    rnext = np.nan_to_num(ret[rows + 1, jj].astype(np.float64))
+    R = prep.get("retp", prep["ret"])
+    rg = prep["rng"]
+    rnext = np.nan_to_num(R[rows + 1, jj].astype(np.float64))
     gross = np.bincount(rows, weights=w * rnext, minlength=T)
-    first = offs == 0
-    wprev = np.empty(M)
-    wprev[0] = 0.0
-    wprev[1:] = w[:-1]
-    wprev[first] = 0.0
-    th = np.abs(w - wprev * (1.0 + rcur))
-    last = np.empty(M, dtype=bool)
-    last[:-1] = first[1:]
-    last[-1] = True
-    xr, xj = rows[last] + 1, jj[last]
-    tx = np.abs(w[last] * (1.0 + rnext[last]))
-    rh = np.nan_to_num(rg[rows, jj].astype(np.float64))
-    rx = np.nan_to_num(rg[xr, xj].astype(np.float64))
-    cost_fix = np.bincount(rows, weights=th * (fee + slip), minlength=T) + np.bincount(xr, weights=tx * (fee + slip), minlength=T)
-    cost_rng = np.bincount(rows, weights=th * rh, minlength=T) + np.bincount(xr, weights=tx * rx, minlength=T)
+    key = rows * N + jj
+    uk, inv = np.unique(key, return_inverse=True)
+    W = np.bincount(inv, weights=w)
+    rk, ck = uk // N, uk % N
+    o = np.lexsort((rk, ck))
+    rk, ck, W = rk[o], ck[o], W[o]
+    contig = np.zeros(len(rk), dtype=bool)
+    contig[1:] = (ck[1:] == ck[:-1]) & (rk[1:] == rk[:-1] + 1)
+    prevW = np.zeros(len(rk))
+    ci = np.nonzero(contig)[0]
+    prevW[ci] = W[ci - 1]
+    rcur = np.nan_to_num(R[rk, ck].astype(np.float64))
+    turn = np.abs(W - prevW * (1.0 + rcur))
+    endrun = np.ones(len(rk), dtype=bool)
+    endrun[:-1] = ~contig[1:]
+    xr, xc = np.minimum(rk[endrun] + 1, T - 1), ck[endrun]
+    rx = np.nan_to_num(R[xr, xc].astype(np.float64))
+    tx = np.abs(W[endrun] * (1.0 + rx))
+    rh = np.nan_to_num(rg[rk, ck].astype(np.float64))
+    rxg = np.nan_to_num(rg[xr, xc].astype(np.float64))
+    cost_fix = np.bincount(rk, weights=turn * (fee + slip), minlength=T) + np.bincount(xr, weights=tx * (fee + slip), minlength=T)
+    cost_rng = np.bincount(rk, weights=turn * rh, minlength=T) + np.bincount(xr, weights=tx * rxg, minlength=T)
     fund = np.bincount(rows, weights=-w * fund_lookup(prep, rows + 1, jj), minlength=T)
     beta_e = prep["B"][t // 24, j].astype(np.float64)
     bexp = np.bincount(rows, weights=w * beta_e[eid], minlength=T)
     netexp = np.bincount(rows, weights=w, minlength=T)
     gexp = np.bincount(rows, weights=np.abs(w), minlength=T)
+    bx = prep.get("btcp", prep["btc"])
+    ex = prep.get("ew_residp", prep["ew_resid"])
     hedge = np.zeros(T)
-    hedge[:-1] = bexp[:-1] * prep["btc"][1:] + netexp[:-1] * prep["ew_resid"][1:]
-    contrib = np.bincount(jj, weights=w * rnext, minlength=prep["N"])
+    hedge[:-1] = bexp[:-1] * bx[1:] + netexp[:-1] * ex[1:]
+    contrib = np.bincount(jj, weights=w * rnext, minlength=N)
     return dict(gross=gross, cost_fix=cost_fix, cost_rng=cost_rng, fund=fund, hedge=hedge, netexp=netexp, gexp=gexp, n=n, E=E, M=M,
                 t=t, j=j, d=d, b=b, contrib=contrib)
 
@@ -352,11 +402,17 @@ def max_drawdown(x):
 def stat_from_sim(prep, sim, H, s0, coef=RANGE_COEF):
     T = prep["T"]
     sl = slice(int(s0), T - 1)
-    x1, x2 = prep["btc"][1:][sl.start:], prep["ew"][1:][sl.start:]
+    x1, x2 = _factors(prep, sl)
     g = sim["gross"][sl]
     net = g - sim["cost_fix"][sl] - coef * sim["cost_rng"][sl]
     h = sim["hedge"][sl]
     return resid_t2(net - h, x1, x2, int(H)), resid_t2(g - h, x1, x2, int(H))
+
+
+def _factors(prep, sl):
+    bx = prep.get("btcp", prep["btc"])
+    ex = prep.get("ewp", prep["ew"])
+    return bx[1:][sl.start:sl.stop], ex[1:][sl.start:sl.stop]
 
 
 def _years(prep, sl):
@@ -364,10 +420,11 @@ def _years(prep, sl):
     return pd.to_datetime(hrs, unit="ms", utc=True).year.values
 
 
-def evaluate(prep, fam, p, coef=RANGE_COEF, delay=0, vol_filter=True, direction=None, events=None, keep=None, with_series=False, s0=None):
+def evaluate(prep, fam, p, coef=RANGE_COEF, delay=0, vol_filter=True, direction=None, events=None, keep=None, with_series=False, s0=None,
+             vol_mult=VOL_MULT):
     H = int(p["H"])
     if events is None:
-        t, j, d = events_for(prep, fam, p, vol_filter=vol_filter, delay=delay, direction=direction)
+        t, j, d = events_for(prep, fam, p, vol_filter=vol_filter, delay=delay, direction=direction, vol_mult=vol_mult)
     else:
         t, j, d = events
     if keep is not None:
@@ -387,7 +444,7 @@ def evaluate(prep, fam, p, coef=RANGE_COEF, delay=0, vol_filter=True, direction=
     cf, cr = sim["cost_fix"][sl], sim["cost_rng"][sl]
     net = g - cf - coef * cr
     fund = sim["fund"][sl]
-    x1, x2 = prep["btc"][1:][sl.start:], prep["ew"][1:][sl.start:]
+    x1, x2 = _factors(prep, sl)
     hdg = sim["hedge"][sl]
     n = len(net)
     half = n // 2
@@ -477,7 +534,7 @@ def run_null(prep, configs, n_runs, seed, start_index, log=None):
             H = int(c["H"])
             s0 = start_index[c["id"]]
             tr, jr, dr = rotate_events(prep, setups[c["id"]], t, j, d, u)
-            tr, jr, dr = dedupe(tr, jr, dr, H, prep["last_hour"])
+            tr, jr, dr = dedupe(tr, jr, dr, H, prep["last_hour"], prep.get("entry_max"))
             sim = simulate(prep, tr, jr, dr, H)
             nt, gt = stat_from_sim(prep, sim, H, s0) if sim is not None else (0.0, 0.0)
             out[c["id"] + "@rot"].append(nt); out[gross_id(c["id"] + "@rot")].append(gt)
@@ -503,7 +560,11 @@ def z_of(t, st, center):
 
 
 def max_z_threshold(null, ids, stats, pct=95.0):
-    z = [(np.asarray(null[i], dtype=float) - null_center(stats, i)) / max(stats[i]["sd"], 1.0) for i in ids]
+    z = []
+    for i in ids:
+        g = stats[gross_id(i)]
+        sd = float(g["sd"]) if g["sd"] > 0 else 1.0
+        z.append((np.asarray(null[gross_id(i)], dtype=float) - max(float(g["mean"]), 0.0)) / sd)
     zmax = np.max(np.vstack(z), axis=0)
     return float(np.percentile(zmax, pct)), zmax
 
@@ -523,7 +584,8 @@ def judge(real, null, fams, extra=None):
             out[f] = dict(primary=prim[f], active=False, pass_prereg=False, grid_pos=grid_pos, grid_n=len(grid_ids), n_events=r.get("n_events", 0))
             continue
         cr, cf = prim[f] + "@rot", prim[f] + "@flip"
-        zr = z_of(r["t_stat"], stats[cr], null_center(stats, cr))
+        gr = stats[gross_id(cr)]
+        zr = z_of(r["t_gross"], gr, max(gr["mean"], 0.0))
         zf = z_of(r["t_stat"], stats[cf], null_center(stats, cf))
         enough = r["n_events"] >= MIN_EVENTS
         c1 = zr > thr and zf > thr
@@ -531,15 +593,62 @@ def judge(real, null, fams, extra=None):
         c3 = grid_pos >= spec["min_grid_pos"]
         c4 = r["alpha_btc"] > 0 and r["alpha_ew"] > 0
         c5 = r["ann_ret_cost2x"] > 0
-        c6 = True if f != "R" else bool((extra or {}).get("R", {}).get("novol_ann", -1.0) > 0)
+        ex_ = (extra or {}).get(f, {})
+        c6 = True if f != "R" else bool(ex_.get("vol2_ann", -1.0) > 0 and ex_.get("vol5_ann", -1.0) > 0)
         c7 = r["ann_net_fund"] > 0
+        c8 = True if f != "F" else bool((ex_.get("c8_t") or -99.0) > C8_T)
         out[f] = dict(primary=prim[f], active=True, enough=bool(enough), n_events=r["n_events"], z_rot=zr, z_flip=zf, threshold=thr,
-                      c1_gate=bool(c1), c2_halves=bool(c2), c3_grid=bool(c3), c4_alpha=bool(c4), c5_cost2x=bool(c5), c6_novol=bool(c6), c7_funding=bool(c7),
+                      c1_gate=bool(c1), c2_halves=bool(c2), c3_grid=bool(c3), c4_alpha=bool(c4), c5_cost2x=bool(c5), c6_volmult=bool(c6), c7_funding=bool(c7),
+                      c8_increment=bool(c8), c8_t=ex_.get("c8_t"), c8_t_raw=ex_.get("c8_t_raw"),
                       grid_pos=int(grid_pos), grid_n=len(grid_ids), min_grid_pos=spec["min_grid_pos"],
-                      null_rot_mean=stats[cr]["mean"], null_rot_sd=stats[cr]["sd"], null_rot_center=null_center(stats, cr),
+                      null_rot_mean=stats[cr]["mean"], null_rot_sd=stats[cr]["sd"], null_rot_gross_mean=gr["mean"], null_rot_gross_sd=gr["sd"],
                       null_flip_mean=stats[cf]["mean"], null_flip_sd=stats[cf]["sd"], null_flip_center=null_center(stats, cf),
-                      pass_prereg=bool(enough and c1 and c2 and c3 and c4 and c5 and c6 and c7))
+                      pass_prereg=bool(enough and c1 and c2 and c3 and c4 and c5 and c6 and c7 and c8))
     return out, thr, zmax, stats
+
+
+def f_increment_t(prep, t, j, d, H, control=True):
+    T = prep["T"]
+    R = prep.get("retp", prep["ret"])
+    bx = prep.get("btcp", prep["btc"])
+    t = np.asarray(t, dtype=np.int64); j = np.asarray(j, dtype=np.int64)
+    if len(t) < 50:
+        return None
+    Bv = prep["B"][t // 24, j].astype(np.float64)
+    y = np.zeros(len(t))
+    for k in range(1, int(H) + 1):
+        rr = np.minimum(t + k, T - 1)
+        ok = (t + k) <= prep["last_hour"][j]
+        y += np.where(ok, np.nan_to_num(R[rr, j].astype(np.float64)) - Bv * bx[rr], 0.0)
+    cols = [np.ones(len(t)), np.asarray(d, dtype=np.float64)]
+    if control:
+        c = prep["close"]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            r24 = c[t, j].astype(np.float64) / c[np.maximum(t - 24, 0), j].astype(np.float64) - 1.0
+        ret = prep["ret"]
+        idx = t[:, None] - np.arange(168, 0, -1)[None, :]
+        idx = np.maximum(idx, 0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            sd = np.nanstd(ret[idx, j[:, None]].astype(np.float64), axis=1) * math.sqrt(24.0)
+        cs = np.concatenate([[0.0], np.cumsum(prep["ew"])])
+        ew24 = cs[t + 1] - cs[np.maximum(t - 23, 0)]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            cols.append(-np.nan_to_num((r24 - ew24) / sd))
+    X = np.column_stack(cols)
+    ok = np.isfinite(y) & np.isfinite(X).all(axis=1)
+    X, y, cl = X[ok], y[ok], t[ok] // 24
+    try:
+        iXtX = np.linalg.inv(X.T @ X)
+    except np.linalg.LinAlgError:
+        return None
+    bb = iXtX @ (X.T @ y)
+    e = y - X @ bb
+    u = np.unique(cl, return_inverse=True)[1]
+    G = np.zeros((u.max() + 1, X.shape[1]))
+    np.add.at(G, u, X * e[:, None])
+    V = iXtX @ (G.T @ G) @ iXtX
+    return float(bb[1] / math.sqrt(V[1, 1])) if V[1, 1] > 0 else None
 
 
 def event_curve(prep, t, j, d, H, pre=12):
@@ -587,9 +696,34 @@ def side_reports(prep, fam, p, real_primary):
         top = np.argsort(-sim["contrib"])[:5]
         out["ex_top5"] = evaluate(prep, fam, p, events=(t, j, d), keep=lambda tt, jj, dd, top=top: ~np.isin(jj, top))
         out["ex_top5"]["removed"] = [str(prep["symbols"][x]) for x in top]
-    dead = prep["last_hour"] < T - 24 * 7
+    dead = prep["dead"]
+    lh = prep["last_hour"]
     out["delisted_only"] = evaluate(prep, fam, p, events=(t, j, d), keep=lambda tt, jj, dd: dead[jj])
     out["alive_only"] = evaluate(prep, fam, p, events=(t, j, d), keep=lambda tt, jj, dd: ~dead[jj])
+    out["ex_delist30"] = evaluate(prep, fam, p, events=(t, j, d), keep=lambda tt, jj, dd: ~(dead[jj] & (tt >= lh[jj] - 720)))
+    fh = prep["first_hour"]
+    yrs = pd.to_datetime(prep["hours"][np.minimum(t, T - 1)], unit="ms", utc=True).year.values
+    out["years_2020_22"] = evaluate(prep, fam, p, events=(t, j, d), keep=lambda tt, jj, dd, yrs=yrs: yrs <= 2022)
+    out["years_2023_26"] = evaluate(prep, fam, p, events=(t, j, d), keep=lambda tt, jj, dd, yrs=yrs: yrs >= 2023)
+    if fam == "F":
+        out["long_only"] = evaluate(prep, fam, p, events=(t, j, d), keep=lambda tt, jj, dd: dd > 0)
+        out["short_only"] = evaluate(prep, fam, p, events=(t, j, d), keep=lambda tt, jj, dd: dd < 0)
+        out["young_coins"] = evaluate(prep, fam, p, events=(t, j, d), keep=lambda tt, jj, dd: (tt - fh[jj]) < 90 * 24)
+        out["older_coins"] = evaluate(prep, fam, p, events=(t, j, d), keep=lambda tt, jj, dd: (tt - fh[jj]) >= 90 * 24)
+        out["c8_t"] = f_increment_t(prep, t, j, d, H, control=True)
+        out["c8_t_raw"] = f_increment_t(prep, t, j, d, H, control=False)
+    if fam == "R":
+        shock = np.abs(np.nan_to_num(prep["ret"][t, j].astype(np.float64)))
+        out["ex_shock30"] = evaluate(prep, fam, p, events=(t, j, d), keep=lambda tt, jj, dd, sh=shock: sh <= 0.30)
+        for vm in VOL_MULT_ALT:
+            out["vol%g" % vm] = evaluate(prep, fam, p, vol_mult=vm)
+    if fam == "L":
+        rl = prep["relisted"]
+        out["ex_relisted"] = evaluate(prep, fam, p, events=(t, j, d), keep=lambda tt, jj, dd: ~rl[jj])
+        cL = prep["candL"]
+        for name, lag, HH in (("weeks2_4", 168, 504), ("months2_3", 720, 1440)):
+            t2, j2, d2 = dedupe(cL["t"] + lag, cL["j"], -np.ones(len(cL["t"]), dtype=np.int64), HH, prep["last_hour"], prep.get("entry_max"))
+            out[name] = evaluate(prep, fam, dict(H=HH), events=(t2, j2, d2))
     btc30 = prep["btc30"]
     out["btc_up"] = evaluate(prep, fam, p, events=(t, j, d), keep=lambda tt, jj, dd: np.nan_to_num(btc30[tt]) > 0)
     out["btc_down"] = evaluate(prep, fam, p, events=(t, j, d), keep=lambda tt, jj, dd: np.nan_to_num(btc30[tt]) <= 0)
@@ -643,7 +777,7 @@ def render(ctx):
     L.append("")
     L.append("## 1. 主閘(主參數;門檻 z %.2f,抽樣區間 %.2f ~ %.2f)" % (thr, iv[0], iv[1]))
     L.append("")
-    L.append("| 家族 | 主參數 | 事件 | 價格淨年化(毛) | Sharpe | 扣市場後 t | z 旋轉 / 翻轉 | 兩半 | 格點為正 | alpha BTC / 等權 | 振幅成本 ×2 | 含資金費 | 判定 |")
+    L.append("| 家族 | 主參數 | 事件 | 價格淨年化(毛) | Sharpe | 扣市場後淨 t(毛 t) | z 旋轉(毛)/ 翻轉(淨) | 兩半 | 格點為正 | alpha BTC / 等權 | 振幅成本 ×2 | 含資金費 | 判定 |")
     L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for f in ctx["fams"]:
         jg = fam[f]
@@ -651,15 +785,20 @@ def render(ctx):
         if not jg.get("active"):
             L.append("| `%s` | %s | %d | — | — | — | — | — | %d / %d | — | — | — | 無事件 |" % (f, jg["primary"], jg.get("n_events", 0), jg["grid_pos"], jg["grid_n"]))
             continue
-        extra = "" if f != "R" else ";無成交額條件 %s" % _yn(jg["c6_novol"])
-        L.append("| `%s` | %s | %d | %s(%s) | %s | %s | **%.2f** %s / **%.2f** %s | %s / %s | %d / %d | %s / %s | %s | %s | %s%s |" % (
-            f, jg["primary"], r["n_events"], _pct(r["ann_ret"]), _pct(r["ann_gross"]), _num(r["sharpe"]), _num(r["t_stat"]),
+        extra = ""
+        if f == "R":
+            extra = ";成交額 2 倍與 5 倍 %s" % _yn(jg["c6_volmult"])
+        if f == "F":
+            extra = ";c8 t %s(不控制 %s)%s" % (_num(jg.get("c8_t")), _num(jg.get("c8_t_raw")), _yn(jg["c8_increment"]))
+        L.append("| `%s` | %s | %d | %s(%s) | %s | %s(%s) | **%.2f** %s / **%.2f** %s | %s / %s | %d / %d | %s / %s | %s | %s | %s%s |" % (
+            f, jg["primary"], r["n_events"], _pct(r["ann_ret"]), _pct(r["ann_gross"]), _num(r["sharpe"]), _num(r["t_stat"]), _num(r["t_gross"]),
             jg["z_rot"], _yn(jg["z_rot"] > thr), jg["z_flip"], _yn(jg["z_flip"] > thr), _pct(r["half1_ann"]), _pct(r["half2_ann"]),
             jg["grid_pos"], jg["grid_n"], _pct(r["alpha_btc"]), _pct(r["alpha_ew"]), _pct(r["ann_ret_cost2x"]), _pct(r["ann_net_fund"]),
             ("**通過**" if jg["pass_prereg"] else ("樣本不足" if not jg["enough"] else "未通過")), extra))
     L.append("")
-    L.append("條件:1 旋轉與翻轉兩個 null 的 z 都 > 門檻;2 兩半皆正;3 格點 ≥ 75%(F / R 5 / 6、L 3 / 3)為正;4 對 BTC 與 universe 等權的 alpha 皆正;"
-             "5 振幅滑價係數加倍仍正;6(R)無成交額條件也正;7 含資金費仍正。價格報酬為主統計量;null 與真實同樣扣成本;z 的 null sd 低於 1 以 1 計。")
+    L.append("條件:1 旋轉(時機,毛對毛)與翻轉(方向,淨對淨)兩個 null 的 z 都 > 門檻;2 兩半皆正;3 格點 ≥ 75%(F / R 5 / 6、L 3 / 3)為正;"
+             "4 對 BTC 與 universe 等權的 alpha 皆正;5 振幅滑價係數加倍仍正;6(R)成交額門檻 2 倍與 5 倍都正;7 含資金費仍正;"
+             "8(F)控制事件前 24 小時(去共同成分)報酬後,資金費方向的事件層 t > 2。價格報酬為主統計量;成交 = 下一根開盤;z 的 null sd 低於 1 以 1 計。")
     L.append("")
     L.append("## 2. 格點")
     L.append("")
@@ -679,8 +818,12 @@ def render(ctx):
     L.append("")
     rows = [("delay1", "延後 1 根"), ("delay2", "延後 2 根"), ("delay4", "延後 4 根"), ("delay8", "延後 8 根"), ("liq_top", "流動性前三分之一"),
             ("liq_mid", "中三分之一"), ("liq_low", "後三分之一"), ("ex_top5", "拿掉貢獻最大 5 檔"), ("delisted_only", "只算已下市的幣"),
-            ("alive_only", "只算現在還在的幣"), ("btc_up", "BTC 30 日上漲時"), ("btc_down", "BTC 30 日下跌時"), ("long_control", "做多對照(L)"),
-            ("no_volume_filter", "無成交額條件(R)")]
+            ("alive_only", "只算現在還在的幣"), ("ex_delist30", "拿掉下市前 30 天"), ("years_2020_22", "2020 ~ 2022"), ("years_2023_26", "2023 ~ 2026"),
+            ("btc_up", "BTC 30 日上漲時"), ("btc_down", "BTC 30 日下跌時"),
+            ("long_only", "只做多(F)"), ("short_only", "只做空(F)"), ("young_coins", "上市未滿 90 天的幣(F)"), ("older_coins", "上市滿 90 天(F)"),
+            ("ex_shock30", "拿掉 |衝擊| > 30%(R)"), ("vol2", "成交額 2 倍(R)"), ("vol5", "成交額 5 倍(R)"), ("no_volume_filter", "無成交額條件(R)"),
+            ("long_control", "做多對照(L)"), ("ex_relisted", "拿掉重新上市的名字(L)"), ("weeks2_4", "第 2 ~ 4 週做空(L,H 504)"),
+            ("months2_3", "第 2 ~ 3 個月做空(L,H 1440)")]
     L.append("| 項目 | " + " | ".join("`%s`" % f for f in ctx["fams"]) + " |")
     L.append("|---|" + "---|" * len(ctx["fams"]))
     for key, name in rows:
@@ -726,8 +869,8 @@ def render(ctx):
     L.append("")
     L.append("## 4. 說明")
     L.append("")
-    L.append("- 主統計量是價格報酬(方向預測);資金費另計,進條件 7。null:逐幣時間旋轉(整日倍數、至少 168 小時)與方向翻轉,各 %d 次。" % ctx["n_runs"])
-    L.append("- 成本 = 0.05% + 0.02% + 2% × 成交那一根的振幅,每邊;換手含持有期間權重變動(1 / max(進行中事件數, 10))與價格漂移。")
+    L.append("- 主統計量是價格報酬(方向預測);資金費另計,進條件 7。null:逐幣時間旋轉(整日倍數、至少 168 小時;毛對毛)與方向翻轉(淨對淨),各 %d 次。" % ctx["n_runs"])
+    L.append("- 成交 = 事件那一根之後的下一根開盤;成本 = 0.05% + 0.02% + 2% × 決策那一根的振幅,每邊;換手以每根 × 每幣的淨權重計。已下市的幣最後 168 小時不開新部位。")
     L.append("- 小時 K 線收盤價當成交價;爆倉那一根的真實可成交價比收盤差,振幅滑價是估計(預先登記 §6)。")
     return "\n".join(L) + "\n"
 
@@ -785,7 +928,10 @@ def run(out_dir, n_runs, seed, report_only=False, panel=None, meta=None, log=pri
     for f in fams:
         p = FAMILIES[f]["primary"]
         side[f] = side_reports(prep, f, p, real[cfg_id(f, p)])
-    extra = {"R": dict(novol_ann=(side["R"]["no_volume_filter"] or {}).get("ann_ret", -1.0) if side["R"]["no_volume_filter"].get("active") else -1.0)}
+    def _ann(x):
+        return x.get("ann_ret", -1.0) if isinstance(x, dict) and x.get("active") else -1.0
+    extra = {"R": dict(vol2_ann=_ann(side["R"].get("vol2")), vol5_ann=_ann(side["R"].get("vol5"))),
+             "F": dict(c8_t=side["F"].get("c8_t"), c8_t_raw=side["F"].get("c8_t_raw"))}
     fam, thr, zmax, stats = judge(real, null, fams, extra=extra)
     iv = threshold_interval(zmax)
     hrs = prep["hours"]
@@ -870,8 +1016,13 @@ def syn_panel(T=6000, N=70, seed=1, f_edge=0.0, r_edge=0.0, l_edge=0.0, n_new=25
     qv = base[None, :] * (1.0 + 4.0 * np.abs(eps + shock) / sig[None, :]) * np.exp(rng.normal(0, 0.3, (T, N)))
     qv[~alive] = np.nan
     qv[np.arange(T)[:, None] < first[None, :] + 24] *= 3.0
+    opn = np.full((T, N), np.nan)
+    opn[1:] = close[:-1]
+    for j in range(N):
+        opn[int(first[j]), j] = close[int(first[j]), j] / (1.0 + r[int(first[j]), j])
+    opn[~alive] = np.nan
     panel = dict(hours=hours, symbols=np.array(["BTCUSDT"] + ["S%02dUSDT" % j for j in range(1, N)], dtype=object),
-                 close=close.astype(np.float32), high=high.astype(np.float32), low=low.astype(np.float32), qvol=qv.astype(np.float32),
+                 close=close.astype(np.float32), open=opn.astype(np.float32), high=high.astype(np.float32), low=low.astype(np.float32), qvol=qv.astype(np.float32),
                  taker=(qv * 0.5).astype(np.float32), alive=alive, first_hour=first, last_hour=last,
                  fund_h=fund_h, fund_j=fund_j, fund_rate=fund_rate, fund_iv=np.full(len(fund_h), 8.0), btc_index=0)
     meta = dict(sha256=hp.panel_hash(panel))
@@ -918,6 +1069,17 @@ def selftest():
     sim4 = simulate(prep0, np.array([17]), np.array([1]), np.array([1]), 10)
     check("持倉中下市:決策列只到最後一根 − 1、出場在最後一根", sim4["b"][0] == 19 and sim4["gross"][19] != 0 and sim4["gross"][20] == 0 and sim4["cost_fix"][20] > 0)
     prep0["last_hour"] = lh
+    sim_c = simulate(prep0, np.array([5, 9]), np.array([1, 1]), np.array([-1, -1]), 4)
+    check("P5:同幣同方向接續不重複收出場 + 進場(第 9 根換手 = 0.1 × r9)", abs(sim_c["cost_fix"][9] - 0.1 * r9 * 0.0007) < 1e-12
+          and abs(sim_c["cost_fix"][13] - 0.1 * (1 + float(ret[13, 1])) * 0.0007) < 1e-12)
+    sim_o = simulate(prep0, np.array([5, 9]), np.array([1, 1]), np.array([-1, 1]), 4)
+    check("P5:同幣反向接續 → 第 9 根換手 = |0.1 − (−0.1)(1 + r9)|", abs(sim_o["cost_fix"][9] - abs(0.1 + 0.1 * (1 + r9)) * 0.0007) < 1e-12)
+    t_, j_, d_ = dedupe(np.array([10, 30]), np.array([1, 1]), np.array([1, 1]), 4, np.full(3, T - 1), entry_max=np.array([T - 2, 20, T - 2]))
+    check("下市公告:進場列 > entry_max 的事件不開", list(t_) == [10])
+    o_ = np.array([[10.0], [11.0], [12.1], [13.0]], dtype=np.float32)
+    c_ = np.array([[10.5], [12.0], [12.5], [13.5]], dtype=np.float32)
+    rp_ = fill_returns(o_, c_, np.ones((4, 1), dtype=bool))
+    check("P1:retp = open[k+1]/open[k] − 1;最後一根 close/open − 1", abs(rp_[0, 0] - 0.1) < 1e-6 and abs(rp_[3, 0] - (13.5 / 13.0 - 1)) < 1e-6)
     sim5 = simulate(prep0, np.array([5] * 3), np.array([0, 1, 2]), np.array([1, 1, 1]), 2)
     check("三個事件同時:各 1/10(n < 10)", abs(sim5["netexp"][5] - 0.3) < 1e-12)
     tt = np.arange(12)
@@ -932,6 +1094,11 @@ def selftest():
     panel, meta = syn_panel(T=5000, N=70, seed=3)
     prep = prepare(panel, **SYN_UNIV)
     check("prepare:universe 有成員、候選事件 F / R / L 都有", prep["U"].sum() > 0 and len(prep["candF"]["t"]) > 50 and len(prep["candR"]["t"]) > 50 and len(prep["candL"]["t"]) > 5)
+    a_, b_ = prep["ret"][2:-2], prep["retp"][2:-2]
+    mm_ = np.isfinite(a_) & np.isfinite(b_)
+    check("P1:開盤 = 前一根收盤的面板,成交報酬 = 收盤報酬", np.allclose(a_[mm_], b_[mm_], atol=1e-5))
+    dd_ = prep["dead"]
+    check("下市公告:已下市幣的 entry_max = 最後一根 − 169", (prep["entry_max"][dd_] == prep["last_hour"][dd_] - 1 - DELIST_BLOCK_H).all() and dd_.sum() > 0)
     p2 = dict(panel)
     q2 = panel["qvol"].copy()
     q2[3000:] *= 50.0
@@ -965,6 +1132,11 @@ def selftest():
     prepe = prepare(pe, **SYN_UNIV)
     rese = {f: evaluate(prepe, f, FAMILIES[f]["primary"]) for f in FAMILIES}
     check("有優勢世界:F / R / L 的 t > 3", all(rese[f]["t_stat"] > 3.0 for f in FAMILIES))
+    tf, jf, df_ = events_for(prepe, "F", FAMILIES["F"]["primary"])
+    c8e = f_increment_t(prepe, tf, jf, df_, 24)
+    t0f, j0f, d0f = events_for(prep, "F", FAMILIES["F"]["primary"])
+    c80 = f_increment_t(prep, t0f, j0f, d0f, 24)
+    check("P4:F 植入資金費優勢 c8 t > 2;無優勢世界 |t| < 2.5", c8e is not None and c8e > 2.0 and c80 is not None and abs(c80) < 2.5)
     cv = event_curve(prepe, *events_for(prepe, "R", FAMILIES["R"]["primary"]), 12)
     check("事件時間曲線:R 事件後往策略方向走、事件那一根本身是負的", cv[12] > 0 and cv[-1] > 0 and cv[0] == 0.0)
     prims = primary_configs()
@@ -973,7 +1145,12 @@ def selftest():
     check("null:每家族 @rot / @flip 及毛 t 各 8 次", all(len(null[c["id"] + k]) == 8 for c in prims for k in ("@rot", "@flip", "@rot#gross", "@flip#gross")))
     real = {c["id"]: evaluate(prep, c["family"], c) for c in all_configs()}
     fam, thr, zmax, stats = judge(real, null, list(FAMILIES), extra={"R": dict(novol_ann=1.0)})
-    check("judge:三家族、門檻有限、欄位齊", set(fam) == set(FAMILIES) and np.isfinite(thr) and all("z_flip" in fam[f] for f in FAMILIES if fam[f]["active"]))
+    check("judge:三家族、門檻有限、欄位齊(c6 成交額倍數、c8 增量資訊)", set(fam) == set(FAMILIES) and np.isfinite(thr)
+          and all("z_flip" in fam[f] and "c6_volmult" in fam[f] and "c8_increment" in fam[f] for f in FAMILIES if fam[f]["active"]))
+    e1 = cfg_id("R", FAMILIES["R"]["primary"]) + "@rot"
+    stx = null_stats(null, list(null.keys()))
+    zr_manual = (real[cfg_id("R", FAMILIES["R"]["primary"])]["t_gross"] - max(stx[gross_id(e1)]["mean"], 0.0)) / max(stx[gross_id(e1)]["sd"], 1.0)
+    check("P2:旋轉 z = 毛 t 對毛旋轉 null", abs(fam["R"]["z_rot"] - zr_manual) < 1e-9)
     st_ = {"x": dict(mean=-0.5, sd=0.5), "x#gross": dict(mean=0.3, sd=0.5)}
     check("null 中心 = max(毛平均, 0) + 成本拖累;sd 下限 1", abs(null_center(st_, "x") - (0.3 - 0.8)) < 1e-12 and abs(z_of(1.0, st_["x"], -0.5) - 1.5) < 1e-12)
     import tempfile
