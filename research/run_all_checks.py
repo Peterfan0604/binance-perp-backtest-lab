@@ -184,6 +184,14 @@ def main():
     steps.append(("Gate38 event_lab", rc == 0,
                   _sentinel(out, r"event_lab:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
 
+    rc, out, err, dt = _run(["hourly_panel.py", "--selftest"])
+    steps.append(("Gate39 hourly_panel", rc == 0,
+                  _sentinel(out, r"hourly_panel:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
+    rc, out, err, dt = _run(["hourly_lab.py", "--selftest"])
+    steps.append(("Gate40 hourly_lab", rc == 0,
+                  _sentinel(out, r"hourly_lab:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
     rc, out, err, dt = _run(["verify_integrity.py"])
     steps.append(("Anchor verify_integrity", rc == 0,
                   _sentinel(out, r"(PASS|FAIL)") or ("rc=%d" % rc), dt))
