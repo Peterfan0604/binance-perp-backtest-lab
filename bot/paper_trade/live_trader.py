@@ -36,6 +36,7 @@ import pt_guards
 import pt_userstream
 import pt_wsklines
 import pt_rategate
+import listing_short
 CONFIG_INI = os.path.join(ROOT, "config.ini")
 LOG_DIR = os.path.join(ROOT, "logs")
 FAPI = "https://fapi.binance.com"
@@ -735,6 +736,7 @@ def open_with_bracket(bx, symbol, direction, qty, sl, tp, step, tick, position_s
             _retry(lambda: bx.place_stop(symbol, exit_side, sl_str, position_side, q_str),
                    "stop", emit, STOP_DEADLINE_S)
     except Exception as e:
+        _ec_ok = True
         try:
             if idem:
                 _retry_idem(lambda: bx.close_market(symbol, exit_side, q_str, position_side, client_id=cid_cl),
@@ -742,15 +744,20 @@ def open_with_bracket(bx, symbol, direction, qty, sl, tp, step, tick, position_s
             else:
                 _retry(lambda: bx.close_market(symbol, exit_side, q_str, position_side),
                        "emergency_close", emit, CLOSE_DEADLINE_S)
-        except Exception:
-            pass
+        except Exception as _ec:
+            _ec_ok = False
+            emit({"type": "emergency_close_err", "lane": sid, "symbol": symbol, "err": str(_ec)[:200]})
         try:
             _retry(lambda: _cancel_bot_orders(bx, symbol, guards, emit), "cancel_all", emit, TRAIL_DEADLINE_S)
         except Exception:
             pass
         emit({"type": "naked_abort", "lane": sid, "symbol": symbol, "err": str(e)})
-        discord_push(webhook, f"⚠️ {symbol} 停損下單失敗→已緊急平倉避免裸倉:{e}")
-        raise RuntimeError(f"stop failed, position closed: {e}")
+        if _ec_ok:
+            discord_push(webhook, f"⚠️ {symbol} 停損下單失敗→已緊急平倉避免裸倉:{e}")
+            raise RuntimeError(f"stop failed, position closed: {e}")
+        discord_push(webhook, f"🆘 {symbol} 停損下單失敗,緊急平倉也失敗 → 目前可能是沒有停損的裸倉,"
+                              f"請立刻到幣安手動處理:{e}")
+        raise RuntimeError(f"stop failed AND emergency close failed (possibly naked): {e}")
     if tp is not None:
         try:
             if idem:
@@ -1088,8 +1095,13 @@ def _startup_reconcile(bx, st, specs, guards, mode, emit, webhook):
     try:
         rows = bx._req("GET", "/fapi/v2/positionRisk", {})
         live_rows = [r for r in rows if isinstance(r, dict) and abs(float(r.get("positionAmt", 0) or 0)) > 0]
-        algo_map = {sym: bx.open_algos(sym) for sym in {s["symbol"] for s in specs}}
-        rec = pt_guards.reconcile_positions(st.get("pos", {}), live_rows, algo_map)
+        _ls_view = listing_short.reconcile_view(st) if _ls_active(guards, mode, st) else {}
+        _rsyms = {s["symbol"] for s in specs}
+        if _ls_view:
+            _rsyms = _rsyms | {v["symbol"] for v in _ls_view.values()}
+        algo_map = {sym: bx.open_algos(sym) for sym in _rsyms}
+        rec = pt_guards.reconcile_positions({**st.get("pos", {}), **_ls_view} if _ls_view else st.get("pos", {}),
+                                            live_rows, algo_map)
         emit({"type": "startup_reconcile", **rec})
         if not rec["clean"]:
             msg = []
@@ -1824,7 +1836,8 @@ def _check_bot_kill_switch(ctx):
     except Exception as e:
         _emit_throttled(ctx, {"type": "bot_ks_marks_err", "err": str(e)[:120]})
         return
-    unreal, missing = pt_guards.bot_unrealized(st.get("pos", {}), marks)
+    _lsv = _ls_pos_view(st)
+    unreal, missing = pt_guards.bot_unrealized({**st.get("pos", {}), **_lsv} if _lsv else st.get("pos", {}), marks)
     if missing:
         emit({"type": "bot_ks_marks_missing", "symbols": sorted({s for s in missing if s})})
         return
@@ -2397,8 +2410,10 @@ def _try_entry(ctx, sid, spec, d, av, bar_t, last_close, filt_row):
         emit({"type": "skip", "lane": sid, "reason": _rr, "symbol": sym, "dir": d,
               "reserved_sides": sorted(ctx.reserved_sides.get(sym, []))})
         return
+    _lsv = _ls_pos_view(st)
+    _pos_all = {**st["pos"], **_lsv} if _lsv else st["pos"]
     if any(isinstance(v, dict) and v.get("symbol") == sym and (v.get("dir") == d or not ctx.hedge)
-           for k, v in st["pos"].items() if k != sid):
+           for k, v in _pos_all.items() if k != sid):
         emit({"type": "skip", "lane": sid, "reason": "same_symbol_held", "symbol": sym})
         return
     entry = last_close
@@ -2425,13 +2440,13 @@ def _try_entry(ctx, sid, spec, d, av, bar_t, last_close, filt_row):
               "bot_day_pnl_usdt": round(ctx.bot_day_pnl or 0.0, 4)})
         return
     _newnot = qty * entry
-    _allow, _why = pt_guards.pre_trade_check(eq, {k: v for k, v in st["pos"].items() if isinstance(v, dict)},
+    _allow, _why = pt_guards.pre_trade_check(eq, {k: v for k, v in _pos_all.items() if isinstance(v, dict)},
                                              sym, _newnot, guards, ctx.day_pnl)
     if not _allow:
         emit({"type": "blocked", "lane": sid, "reason": _why, "notional": round(_newnot, 2)})
         discord_push(webhook, f"🚧 {sym} 進場被風控擋下({_why})")
         return
-    _tot_incl = sum(abs(float(v.get("notional", 0) or 0)) for v in st["pos"].values()
+    _tot_incl = sum(abs(float(v.get("notional", 0) or 0)) for v in _pos_all.values()
                     if isinstance(v, dict)) + _newnot
     _lok, _ldet = pt_guards.liq_check(entry, sl, eq, _tot_incl, guards)
     if not _lok:
@@ -2503,6 +2518,72 @@ def _run_lane(ctx, sid, spec, diag, close_hints):
         _try_entry(ctx, sid, spec, d, av, bar_t, last_close, (step, min_qty, tick, min_notional))
 
 
+def _ls_flag(guards, mode):
+    return listing_short.flag_on(guards, mode)
+
+
+def _ls_active(guards, mode, st):
+    return _ls_flag(guards, mode) or listing_short.needs_tick(st)
+
+
+def _ls_pos_view(st):
+    try:
+        return listing_short.position_view(st)
+    except Exception:
+        return {}
+
+
+def _ls_bot_day_add(ctx, pnl, day_key=None):
+    st, guards = ctx.st, ctx.guards
+    if not (guards.get("bot_daily_loss_limit_usdt") or guards.get("bot_daily_loss_limit_pct")):
+        return False, None
+    bd = st.setdefault("bot_day", {"key": pt_guards.day_key(), "realized": 0.0, "unreal_open": 0.0})
+    if day_key is not None and bd.get("key") != day_key:
+        return False, bd.get("key")
+    bd["realized"] = float(bd.get("realized", 0.0)) + float(pnl)
+    return True, bd.get("key")
+
+
+def _ls_stats_event(ctx, kind, pnl=0.0, fund_usdt=0.0):
+    s = ctx.st.setdefault("stats", {}).setdefault(
+        listing_short.LANE_TAG, {"closed": 0, "wins": 0, "losses": 0, "realized": 0.0, "funding": 0.0})
+
+    def _dec(k):
+        if int(s.get(k, 0) or 0) > 0:
+            s[k] = int(s[k]) - 1
+    if kind == "pending":
+        s["pending"] = int(s.get("pending", 0) or 0) + 1
+        return
+    if kind == "unknown":
+        _dec("pending")
+        s["unknown"] = int(s.get("unknown", 0) or 0) + 1
+        return
+    if kind == "final_from_pending":
+        _dec("pending")
+    elif kind == "final_from_unknown":
+        _dec("unknown")
+    s["closed"] = int(s.get("closed", 0)) + 1
+    s["wins" if pnl > 0 else "losses"] = int(s.get("wins" if pnl > 0 else "losses", 0)) + 1
+    s["realized"] = float(s.get("realized", 0.0)) + float(pnl)
+    s["funding"] = float(s.get("funding", 0.0)) + float(fund_usdt)
+
+
+def _ls_api():
+    return types.SimpleNamespace(
+        FAPI=FAPI, public_get=_public_get, discord_push=discord_push,
+        now_ms=lambda ctx: _srv_now_ms(ctx.bx), srv_now_ms=_srv_now_ms, iso_age_s=_iso_age_s,
+        emit_throttled=_emit_throttled, save_state=lambda ctx: save_state(ctx.state_path, ctx.st),
+        sleep=time.sleep, StaleOrderError=StaleOrderError,
+        pre_trade_check=pt_guards.pre_trade_check, make_client_id=pt_guards.make_client_id,
+        is_own_client_id=pt_guards.is_own_client_id, is_benign_cancel_err=pt_guards.is_benign_cancel_err,
+        open_with_bracket=open_with_bracket, cancel_bot_algos=_cancel_bot_algos,
+        retry=_retry, retry_idem=_retry_idem, probe_order=_probe_order,
+        fmt=_fmt, rs=_rs, ROUND_DOWN=ROUND_DOWN, ROUND_HALF_UP=ROUND_HALF_UP,
+        CLOSE_DEADLINE_S=CLOSE_DEADLINE_S, STOP_DEADLINE_S=STOP_DEADLINE_S,
+        mark_prices=lambda ctx: _cached_mark_prices(ctx.bx),
+        bot_day_add=_ls_bot_day_add, stats_event=_ls_stats_event)
+
+
 def _write_heartbeat(ctx, diag):
     try:
         st = ctx.st
@@ -2527,6 +2608,7 @@ def _write_heartbeat(ctx, diag):
               "open": [k for k, v in st["pos"].items() if isinstance(v, dict)],
               "scoreboard": sb,
               "lanes": diag,
+              **({"listing_short": ctx.ls_diag} if getattr(ctx, "ls_diag", None) is not None else {}),
               "fingerprint": ctx.fp}
         json.dump(hb, open(ctx.hb_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
     except Exception:
@@ -2557,6 +2639,9 @@ def _print_proof_of_life(ctx, diag):
             line += " | SIGNAL: " + ", ".join(active)
         if errs:
             line += " | ERR: " + ", ".join(errs)
+        _lsd = getattr(ctx, "ls_diag", None)
+        if _lsd is not None:
+            line += f" | 新上市做空 {len(_lsd.get('open') or [])} 倉/觀察 {len(_lsd.get('watch') or [])}"
         print(line, flush=True)
     except Exception:
         pass
@@ -2580,6 +2665,14 @@ def _tick(ctx):
             diag[sid] = {"error": f"{type(e).__name__}: {e}"}
             if _emit_throttled(ctx, {"type": "error", "lane": sid, "err": f"{type(e).__name__}: {e}"}):
                 print(f"[{sid}] err {type(e).__name__}: {e}")
+    if _ls_active(ctx.guards, ctx.mode, ctx.st):
+        try:
+            listing_short.tick(ctx, _ls_api())
+        except Exception as e:
+            if _emit_throttled(ctx, {"type": "error", "lane": listing_short.LANE_TAG, "err": f"{type(e).__name__}: {e}"}):
+                print(f"[{listing_short.LANE_TAG}] err {type(e).__name__}: {e}")
+    elif getattr(ctx, "ls_diag", None) is not None:
+        ctx.ls_diag = None
     _refresh_equity_paper(ctx, diag)
     _write_heartbeat(ctx, diag)
     save_state(ctx.state_path, ctx.st)
