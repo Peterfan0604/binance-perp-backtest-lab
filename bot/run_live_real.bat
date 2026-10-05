@@ -8,9 +8,10 @@ echo   Confirm before continuing:
 echo     1) API key rotated, WITHDRAWAL DISABLED, IP whitelisted
 echo     2) config.ini [discord] webhook is set
 echo     3) Account funded - START WITH MINIMUM SIZE
+echo   Portfolio: listing_short_only.json = G4 listing short ONLY (no Champion lanes)
 echo   Press Ctrl+C now to abort, or
 echo ============================================================
 pause
-title live_trader REAL
-python -u live_trader.py --mode real --interval 60
+title live_trader REAL (listing short only)
+python -u live_trader.py --mode real --interval 60 --portfolio listing_short_only.json
 pause
