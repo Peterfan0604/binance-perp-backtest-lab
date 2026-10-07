@@ -18,6 +18,7 @@ RESEARCH_MODULES = (
     "crypto_panel.py", "xs_lab.py", "fundamental_lab.py", "xs_posthoc.py",
     "equity_panel.py", "event_lab.py",
     "hourly_panel.py", "hourly_lab.py",
+    "hypo_lab.py",
 )
 
 
