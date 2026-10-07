@@ -39,6 +39,12 @@ H3_PLACEBO_RUNS = 1000
 H3_ALT_START = "2007-12-04"
 H4_PLACEBO_RUNS = 1000
 H4_START = date(2026, 7, 1)
+H4_OOS_START = date(2026, 10, 7)
+H4_KILL = -0.05
+H4_CHECK_3M = date(2027, 1, 7)
+H4_CHECK_6M = date(2027, 4, 7)
+H4_OOS_MIN_DAYS = 20
+FWD_PREREG_NAME = "G5補充_H4自家評等往前驗證_2026-10-07.md"
 RECENT = date(2022, 1, 1)
 PCTL_BAR = 80.0
 YF_URL = "https://query1.finance.yahoo.com/v8/finance/chart/%s"
@@ -647,7 +653,7 @@ def h4_portfolio(pos: np.ndarray, rets: np.ndarray, f_long: float, cal: np.ndarr
                 n_buy=out["buy"]["n"], n_sell=out["sell"]["n"])
 
 
-def run_h4(rng, fund_med: float, tradable: set[str]) -> dict:
+def h4_prepare() -> dict:
     rows = []
     for line in open(COVERAGE, encoding="utf-8"):
         try:
@@ -679,6 +685,14 @@ def run_h4(rng, fund_med: float, tradable: set[str]) -> dict:
     cal = np.concatenate([[0], np.diff(np.array([d.toordinal() for d in trading]))])
     pos = h4_positions(rows, tickers, trading)
     first = int(np.argmax(np.abs(pos).sum(axis=1) > 0))
+    return dict(rows=rows, trading=trading, tickers=tickers, missing=missing, rets=rets, spy_r=spy_r,
+                cal=cal, pos=pos, first=first)
+
+
+def run_h4(rng, fund_med: float, tradable: set[str]) -> dict:
+    D = h4_prepare()
+    trading, tickers, missing = D["trading"], D["tickers"], D["missing"]
+    rets, spy_r, cal, pos, first = D["rets"], D["spy_r"], D["cal"], D["pos"], D["first"]
     pf = h4_portfolio(pos, rets, fund_med, cal)
     sl = slice(max(first, 1), None)
     mn = pf["mn"][sl]
@@ -720,6 +734,124 @@ def run_h4(rng, fund_med: float, tradable: set[str]) -> dict:
     blk["_daily"] = dict(dates=[str(d) for d in trading[sl]], mn=mn.tolist(), buy_ex=buy_ex.tolist(), sell_ex=sell_ex.tolist(),
                          n_buy=pf["n_buy"][sl].tolist(), n_sell=pf["n_sell"][sl].tolist())
     return blk
+
+
+def h4_forward_status(n_oos: int, oos_cum: float, pctl: float, last_day: date) -> str:
+    if n_oos == 0:
+        return "尚未開始（規則寫死後還沒有新的收盤）"
+    if oos_cum <= H4_KILL:
+        return "停止：樣本外累積 ≤ −5%"
+    if last_day < H4_CHECK_3M:
+        return f"進行中（三個月檢查 {H4_CHECK_3M.isoformat()}）"
+    ok = oos_cum > 0 and np.isfinite(pctl) and pctl >= PCTL_BAR
+    if last_day < H4_CHECK_6M:
+        if ok:
+            return "三個月檢查通過：可以討論實際執行方式"
+        return "三個月檢查：繼續觀察到六個月" if oos_cum > 0 else "三個月檢查未通過：停止"
+    return "六個月：通過" if ok else "六個月：未通過，結案"
+
+
+def fetch_h4() -> int:
+    import requests
+    HYPO_DIR.mkdir(parents=True, exist_ok=True)
+    s = requests.Session()
+    p1 = int(datetime(2026, 6, 1, tzinfo=timezone.utc).timestamp())
+    want = [("SPY", 0)] + [(yahoo_symbol(t), p1) for t in us_tickers_from_coverage()]
+    bad = []
+    for t, p in want:
+        try:
+            d = yahoo_daily(t, s, p)
+            tmp = HYPO_DIR / (safe_name(t) + "_1d.json.tmp")
+            tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(HYPO_DIR / (safe_name(t) + "_1d.json"))
+        except Exception as e:
+            bad.append(f"{t}: {type(e).__name__}: {e}")
+        time.sleep(0.4)
+    print(f"抓價 {len(want) - len(bad)}/{len(want)} 檔" + (f";失敗 {bad}" if bad else ""))
+    return len(bad)
+
+
+def _h4_seg(mask: np.ndarray, pf: dict | None, spy_r: np.ndarray, trading: list[date]) -> dict:
+    if pf is None or not mask.any():
+        return dict(n_days=0)
+    idx = np.flatnonzero(mask)
+    cum = lambda x: float(np.prod(1 + x[mask]) - 1)
+    return dict(n_days=int(mask.sum()), start=str(trading[idx[0]]), end=str(trading[idx[-1]]),
+                mn_cum=cum(pf["mn"]), buy_cum=cum(pf["buy_net"]), sell_cum=cum(pf["sell_gross"]), spy_cum=cum(spy_r),
+                avg_n_buy=float(pf["n_buy"][mask].mean()), avg_n_sell=float(pf["n_sell"][mask].mean()))
+
+
+def run_h4_forward(do_fetch: bool = True) -> int:
+    sys.stdout.reconfigure(encoding="utf-8")
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    fetch_fail = fetch_h4() if do_fetch else None
+    _, fund_med = funding_rates()
+    P = load_panel()
+    tradable = {str(sym) for sym, tr in zip(P["symbols"], P["trade"]) if tr}
+    D = h4_prepare()
+    trading, tickers, rets, spy_r, cal, pos = D["trading"], D["tickers"], D["rets"], D["spy_r"], D["cal"], D["pos"]
+    first = max(D["first"], 1)
+    idx = np.arange(len(trading))
+    oos = np.array([d >= H4_OOS_START for d in trading]) & (idx >= first)
+    ins = (~oos) & (idx >= first)
+    pf = h4_portfolio(pos, rets, fund_med, cal)
+    sub_cols = [i for i, t in enumerate(tickers) if t.replace(".", "") in tradable]
+    pfs = h4_portfolio(pos[:, sub_cols], rets[:, sub_cols], fund_med, cal) if sub_cols else None
+    r_in, r_oos = _h4_seg(ins, pf, spy_r, trading), _h4_seg(oos, pf, spy_r, trading)
+    n_oos = int(oos.sum())
+    pctl, null_q = float("nan"), None
+    if n_oos >= H4_OOS_MIN_DAYS:
+        rng = np.random.default_rng(SEED + 4)
+        o_idx = np.flatnonzero(oos)
+        null = np.empty(H4_PLACEBO_RUNS)
+        for b in range(H4_PLACEBO_RUNS):
+            pz = pos.copy()
+            for c in range(pz.shape[1]):
+                k = int(rng.integers(5, max(6, n_oos - 5)))
+                pz[o_idx, c] = np.roll(pz[o_idx, c], k)
+            null[b] = float(np.prod(1 + h4_portfolio(pz, rets, fund_med, cal)["mn"][oos]) - 1)
+        pctl = pctl_of(r_oos["mn_cum"], null)
+        null_q = dict(median=float(np.median(null)), p80=float(np.percentile(null, 80)))
+    status = h4_forward_status(n_oos, r_oos.get("mn_cum", 0.0), pctl, trading[-1])
+    R = dict(generated_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             prereg=FWD_PREREG_NAME, prereg_sha256=sha256_file(HERE / "docs" / FWD_PREREG_NAME),
+             coverage_sha256=sha256_file(COVERAGE), last_close=str(trading[-1]), oos_start=H4_OOS_START.isoformat(),
+             n_tickers=len(tickers), missing_prices=D["missing"], fetch_failed=fetch_fail,
+             in_sample=r_in, oos=r_oos, oos_placebo_pctl=pctl, oos_placebo=null_q,
+             tradable_tickers=[tickers[i] for i in sub_cols],
+             tradable_in=_h4_seg(ins, pfs, spy_r, trading), tradable_oos=_h4_seg(oos, pfs, spy_r, trading),
+             status=status)
+    (OUT_DIR / "h4_forward.json").write_text(json.dumps(R, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+    with open(OUT_DIR / "h4_forward_log.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(dict(generated_utc=R["generated_utc"], last_close=R["last_close"], n_oos=n_oos,
+                                oos_mn_cum=r_oos.get("mn_cum"), oos_placebo_pctl=pctl,
+                                tradable_oos_mn_cum=R["tradable_oos"].get("mn_cum"), status=status),
+                           ensure_ascii=False, default=str) + "\n")
+    L = ["# 自家研究評等：往前驗證（G5 H4）", "",
+         f"> 規則沿用 G5 預先登記的 H4（commit 0285e0e）；驗證辦法見 `docs/{FWD_PREREG_NAME}`。",
+         f"> 規則寫死之後的區段從 {H4_OOS_START.isoformat()} 的報酬起算；這次用到 {R['last_close']} 收盤。**僅供研究，不構成投資建議。**", "",
+         f"## 目前狀態：{status}", "",
+         "| 區段 | 交易日 | 買進組減賣出組（各半） | 買進組 | 賣出組 | SPY | 平均檔數（買 / 賣） |", "|---|---|---|---|---|---|---|"]
+    for lab, r in (("規則寫死前", r_in), ("規則寫死後", r_oos),
+                   ("幣安可交易子集・寫死前", R["tradable_in"]), ("幣安可交易子集・寫死後", R["tradable_oos"])):
+        if not r.get("n_days"):
+            L.append(f"| {lab} | 0 | — | — | — | — | — |")
+            continue
+        L.append(f"| {lab}（{r['start']} ~ {r['end']}） | {r['n_days']} | {pct(r['mn_cum'])} | {pct(r['buy_cum'])} | "
+                 f"{pct(r['sell_cum'])} | {pct(r['spy_cum'])} | {num(r['avg_n_buy'], 1)} / {num(r['avg_n_sell'], 1)} |")
+    L += ["", f"隨機對照（規則寫死後滿 {H4_OOS_MIN_DAYS} 個交易日才算）：" +
+          (f"百分位 {num(pctl, 0)}；中位數 {pct(null_q['median'])}、80 百分位 {pct(null_q['p80'])}" if null_q else
+           f"尚未滿 {H4_OOS_MIN_DAYS} 天（目前 {n_oos} 天）"), "",
+          "判定（寫死）：任何一次寫死後累積 ≤ −5% 就停；2027-01-07 三個月檢查：> 0 且隨機對照 ≥ 80 百分位 → 可以討論實際執行方式，"
+          "> 0 但未達 → 繼續到六個月，≤ 0 → 停；2027-04-07 六個月：同條件判通過或結案。幣安子集只用來判斷幣安適不適合執行，不參與判定。",
+          "", "賣出組是「賣出評等那些股票本身的漲跌」，越低代表放空越賺。"]
+    if D["missing"]:
+        L += ["", f"抓不到價格而略過：{', '.join(D['missing'])}"]
+    (OUT_DIR / "h4_forward.md").write_text("\n".join(L) + "\n", encoding="utf-8")
+    print(f"狀態:{status}")
+    print(f"寫死前 {r_in.get('n_days', 0)} 天 {pct(r_in.get('mn_cum'))}|寫死後 {n_oos} 天 {pct(r_oos.get('mn_cum'))}")
+    print(f"報告:{OUT_DIR / 'h4_forward.md'}")
+    return 0
 
 
 def pct(x, d=2) -> str:
@@ -955,6 +1087,13 @@ def selftest() -> int:
     ck("百分位計算", pctl_of(2.0, np.array([1.0, 2.0, 3.0, 4.0])) == 50.0)
     ck("判定:第 1 項沒過 → 不建議", verdict(False, [True, True]) == "不建議")
     ck("判定:其餘有沒過 → 邊緣", verdict(True, [True, False]) == "邊緣")
+    ck("往前驗證:沒有樣本外資料 → 尚未開始", h4_forward_status(0, 0.0, float("nan"), date(2026, 10, 6)).startswith("尚未開始"))
+    ck("往前驗證:累積 ≤ −5% → 停止", h4_forward_status(30, -0.05, 90.0, date(2026, 12, 1)).startswith("停止"))
+    ck("往前驗證:三個月前 → 進行中", h4_forward_status(30, 0.02, 90.0, date(2026, 12, 31)).startswith("進行中"))
+    ck("往前驗證:三個月 > 0 且 ≥ 80 → 可以討論執行", h4_forward_status(60, 0.02, 85.0, date(2027, 1, 7)).startswith("三個月檢查通過"))
+    ck("往前驗證:三個月 > 0 未達 80 → 繼續", h4_forward_status(60, 0.02, 60.0, date(2027, 1, 8)) == "三個月檢查：繼續觀察到六個月")
+    ck("往前驗證:三個月 ≤ 0 → 停止", h4_forward_status(60, -0.01, 60.0, date(2027, 1, 8)) == "三個月檢查未通過：停止")
+    ck("往前驗證:六個月未達 → 結案", h4_forward_status(120, 0.01, 70.0, date(2027, 4, 7)) == "六個月：未通過，結案")
     print(f"hypo_lab: {len(done) - len(fails)}/{len(done)} 通過")
     return 0 if not fails else 1
 
@@ -964,12 +1103,16 @@ def main(argv=None) -> int:
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--fetch", action="store_true")
     ap.add_argument("--run", action="store_true")
+    ap.add_argument("--h4-forward", action="store_true", help="H4 自家評等往前驗證:抓最新收盤、重算、寫 h4_forward.md")
+    ap.add_argument("--no-fetch", action="store_true", help="搭配 --h4-forward:不抓價,用快取")
     a = ap.parse_args(argv)
     if a.selftest:
         return selftest()
     if a.fetch:
         sys.stdout.reconfigure(encoding="utf-8")
         return fetch_all()
+    if a.h4_forward:
+        return run_h4_forward(do_fetch=not a.no_fetch)
     if a.run:
         return run_all()
     ap.print_help()
