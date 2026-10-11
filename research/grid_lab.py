@@ -603,12 +603,18 @@ def signflip_bars(bars, rng):
     return out
 
 
+NULL_VERSION = 2
+VARIANTS_NULL = {"main": dict(maker=MAKER, slip=SLIP, trim=0.0),
+                 "trim": dict(maker=MAKER, slip=SLIP, trim=TRIM_TOP)}
+CENTER_KEYS = ("mean_G", "h1", "h2", "recent", "trim", "perp_mean_G")
+
+
 def _null_rep(args):
     rep, phases = args
-    bars, windows = _NULL_CTX["bars"], _NULL_CTX["windows"]
+    bars, windows, perp = _NULL_CTX["bars"], _NULL_CTX["windows"], _NULL_CTX.get("perp")
     rng = np.random.default_rng(SEED + 1000 + rep)
     nb = signflip_bars(bars, rng)
-    r = run_series(nb, phases=phases, windows=windows, key="month")
+    r = run_series(nb, phases=phases, windows=windows, key="month", variants=VARIANTS_NULL)
     keys = np.asarray(r["keys"])
     out = {}
     for nm, s in r["cells"]["main"].items():
@@ -616,30 +622,53 @@ def _null_rep(args):
         h1 = summarize(s, keys, BOOT_BLOCK_M, 12, mask=keys < HALF_SPLIT, seed=SEED + rep)
         h2 = summarize(s, keys, BOOT_BLOCK_M, 12, mask=keys >= HALF_SPLIT, seed=SEED + rep)
         rc = summarize(s, keys, BOOT_BLOCK_M, 12, mask=keys >= HD_RECENT, seed=SEED + rep)
-        out[nm] = dict(z=full["z"], ann_gross=full["ann_gross"], ann_net=full["ann_net"],
-                       R1=bool(h1["mean_G"] > 0 and h2["mean_G"] > 0), z_recent=rc["z"])
+        tr = summarize(r["cells"]["trim"][nm], keys, BOOT_BLOCK_M, 12, seed=SEED + rep)
+        out[nm] = dict(z=full["z"], mean_G=full["mean_G"], se=full["se"], ann_net=full["ann_net"],
+                       h1=h1["mean_G"], h2=h2["mean_G"], recent=rc["mean_G"], se_recent=rc["se"],
+                       trim=tr["mean_G"])
+    if perp is not None:
+        pb = signflip_bars(perp, np.random.default_rng(SEED + 5000 + rep))
+        pr = run_series(pb, phases=phases, key="week")
+        wk = np.asarray(pr["keys"])
+        for nm, s in pr["cells"]["main"].items():
+            pz = summarize(s, wk, BOOT_BLOCK_W, 52.18, seed=SEED + rep)
+            out[nm]["perp_mean_G"] = pz["mean_G"]
+            out[nm]["perp_se"] = pz["se"]
     return rep, out
 
 
 _NULL_CTX = {}
 
 
-def _null_init(bars, windows):
+def _low_priority():
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.SetPriorityClass(k32.GetCurrentProcess(), 0x00000040)
+    except Exception:
+        pass
+
+
+def _null_init(bars, windows, perp=None):
+    _low_priority()
     _NULL_CTX["bars"] = bars
     _NULL_CTX["windows"] = windows
+    _NULL_CTX["perp"] = perp
 
 
-def run_null(n_reps, workers, phases=(0.0,)):
+def run_null(n_reps, workers, phases=PHASES):
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    _low_priority()
     bars = load_hd_wti()
     wins_ms, _ = roll_windows_wti(bars)
     windows = windows_to_bars(bars["t"], wins_ms)
+    perp = load_perp("CLUSDT")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    reps = []
     done = {}
     if NULL_FILE.exists():
         try:
             old = json.loads(NULL_FILE.read_text(encoding="utf-8"))
-            if old.get("phases") == list(phases):
+            if old.get("phases") == list(phases) and old.get("version") == NULL_VERSION:
                 done = {int(k): v for k, v in old.get("reps", {}).items()}
         except Exception:
             done = {}
@@ -649,14 +678,14 @@ def run_null(n_reps, workers, phases=(0.0,)):
     if workers > 1 and todo:
         import multiprocessing as mp
         ctx = mp.get_context("spawn")
-        with ctx.Pool(workers, initializer=_null_init, initargs=(bars, windows)) as pool:
+        with ctx.Pool(workers, initializer=_null_init, initargs=(bars, windows, perp)) as pool:
             for k, (rep, out) in enumerate(pool.imap_unordered(_null_rep, [(r, phases) for r in todo])):
                 done[rep] = out
                 if (k + 1) % 10 == 0 or k + 1 == len(todo):
                     _save_null(done, phases)
                     print("  %d/%d(%.0f 秒)" % (k + 1, len(todo), time.time() - t0), flush=True)
     else:
-        _null_init(bars, windows)
+        _null_init(bars, windows, perp)
         for k, r in enumerate(todo):
             rep, out = _null_rep((r, phases))
             done[rep] = out
@@ -665,34 +694,78 @@ def run_null(n_reps, workers, phases=(0.0,)):
                 print("  %d/%d(%.0f 秒)" % (k + 1, len(todo), time.time() - t0), flush=True)
     _save_null(done, phases)
     th = null_thresholds(done)
-    print("null 門檻:z80 %.3f、z95 %.3f(Bonferroni 下限 %.3f → 採用 %.3f);n=%d" %
-          (th["z80"], th["z95_sim"], Z_BONF, th["z95"], th["n"]))
+    print("null 門檻(置中後):z80 %.3f、z95 %.3f(模擬 %.3f、Bonferroni 下限 %.3f);n=%d;邊緣誤報率 %.3f" %
+          (th["z80"], th["z95"], th["z95_sim"], Z_BONF, th["n"], th["fpr_marginal"]))
     return 0
 
 
 def _save_null(done, phases):
-    obj = dict(phases=list(phases), seed=SEED, reps={str(k): v for k, v in sorted(done.items())},
+    obj = dict(version=NULL_VERSION, phases=list(phases), seed=SEED, reps={str(k): v for k, v in sorted(done.items())},
                thresholds=null_thresholds(done), saved_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"))
     tmp = NULL_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1, default=_jdef), encoding="utf-8")
     os.replace(tmp, NULL_FILE)
+
+
+def null_centers(done):
+    reps = list(done.values())
+    cells = list(reps[0].keys())
+    mu = {}
+    for nm in cells:
+        mu[nm] = {}
+        for k in CENTER_KEYS:
+            xs = [v[nm][k] for v in reps if k in v[nm] and v[nm][k] is not None and np.isfinite(v[nm][k])]
+            mu[nm][k] = float(np.mean(xs)) if xs else 0.0
+    return mu
+
+
+def centered(x, mu):
+    zc = (x["mean_G"] - mu["mean_G"]) / x["se"] if x["se"] > 0 else float("nan")
+    r1 = bool(x["h1"] - mu["h1"] > 0 and x["h2"] - mu["h2"] > 0)
+    zr = (x["recent"] - mu["recent"]) / x["se_recent"] if x.get("se_recent", 0) > 0 else float("nan")
+    zp = ((x["perp_mean_G"] - mu["perp_mean_G"]) / x["perp_se"]
+          if x.get("perp_se") is not None and x.get("perp_se", 0) > 0 else float("nan"))
+    r3 = bool(x["trim"] - mu["trim"] > 0)
+    return dict(zc=zc, R1=r1, z_recent_c=zr, z_perp_c=zp, R2=bool(zr > -1 and zp > -1), R3=r3)
 
 
 def null_thresholds(done):
     if not done:
-        return dict(n=0, z80=float("nan"), z95_sim=float("nan"), z95=Z_BONF)
-    mz = np.array([max(v[nm]["z"] for nm in v) for v in done.values()])
+        return dict(n=0, z80=float("nan"), z95_sim=float("nan"), z95=Z_BONF, mu={}, fpr_marginal=float("nan"))
+    mu = null_centers(done)
+    reps = list(done.values())
+    cells = list(reps[0].keys())
+    zc = np.array([[centered(v[nm], mu[nm])["zc"] for nm in cells] for v in reps])
+    mz = np.nanmax(zc, axis=1)
     z80 = float(np.quantile(mz, 0.80))
     z95s = float(np.quantile(mz, 0.95))
-    return dict(n=len(mz), z80=z80, z95_sim=z95s, z95=max(Z_BONF, z95s))
+    flagged = 0
+    for v in reps:
+        hit = False
+        for nm in cells:
+            c = centered(v[nm], mu[nm])
+            if c["zc"] >= z80 and v[nm]["ann_net"] > 0 and c["R1"] and c["R2"]:
+                hit = True
+        flagged += hit
+    zr = np.array([[v[nm]["z"] for nm in cells] for v in reps])
+    per_cell = {nm: dict(z_raw_mean=float(np.nanmean(zr[:, i])), z_raw_sd=float(np.nanstd(zr[:, i])),
+                         zc_mean=float(np.nanmean(zc[:, i])), zc_sd=float(np.nanstd(zc[:, i])),
+                         drag_per_year=12 * mu[nm]["mean_G"])
+                for i, nm in enumerate(cells)}
+    return dict(n=len(mz), z80=z80, z95_sim=z95s, z95=max(Z_BONF, z95s), mu=mu,
+                fpr_marginal=flagged / len(reps), per_cell=per_cell)
 
 
 def run_main():
     if not NULL_FILE.exists():
         print("[錯誤] 沒有 null_maxz.json:判定門檻要先由 --null 量出(方法審查階段)")
         return 1
-    th = json.loads(NULL_FILE.read_text(encoding="utf-8"))["thresholds"]
-    z80, z95 = th["z80"], th["z95"]
+    nf = json.loads(NULL_FILE.read_text(encoding="utf-8"))
+    if nf.get("version") != NULL_VERSION or nf.get("phases") != list(PHASES) or nf["thresholds"]["n"] < 300:
+        print("[錯誤] null_maxz.json 版本 / 相位 / 次數不符登記(需 version %d、四相位、≥ 300 次)" % NULL_VERSION)
+        return 1
+    th = nf["thresholds"]
+    z80, z95, mu = th["z80"], th["z95"], th["mu"]
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     hd = load_hd_wti()
@@ -726,18 +799,26 @@ def run_main():
             wk = np.asarray(pr["keys"])
             ps = pr["cells"]["main"][nm]
             pz = summarize(ps, wk, BOOT_BLOCK_W, 52.18)
-            pv[sym] = dict(z=pz["z"], ann_gross=pz["ann_gross"], ann_net=pz["ann_net"],
-                           ann_fund=float(np.mean(ps["fund"])) * 52.18, ep_per_week=float(np.mean(ps["n_ep"])),
-                           mdd_net=pz["mdd_net"])
-        c = dict(cell=nm, delta=d, K=k, z=full["z"], ann_gross=full["ann_gross"], ann_net=full["ann_net"],
+            pv[sym] = dict(z=pz["z"], mean_G=pz["mean_G"], se=pz["se"], ann_gross=pz["ann_gross"],
+                           ann_net=pz["ann_net"], ann_fund=float(np.mean(ps["fund"])) * 52.18,
+                           ep_per_week=float(np.mean(ps["n_ep"])), mdd_net=pz["mdd_net"])
+        m = mu[nm]
+        x = dict(mean_G=full["mean_G"], se=full["se"], h1=h1["mean_G"], h2=h2["mean_G"], recent=rc["mean_G"],
+                 se_recent=rc["se"], trim=tr["mean_G"], perp_mean_G=pv["CLUSDT"]["mean_G"], perp_se=pv["CLUSDT"]["se"])
+        cz = centered(x, m)
+        pv["CLUSDT"]["z_c"] = cz["z_perp_c"]
+        c = dict(cell=nm, delta=d, K=k, z=cz["zc"], z_raw=full["z"], null_drag=12 * m["mean_G"],
+                 ann_gross=full["ann_gross"], ann_gross_adj=12 * (full["mean_G"] - m["mean_G"]), ann_net=full["ann_net"],
                  mdd_net=full["mdd_net"], worst_month_net=float(np.min(net_of(s))),
                  ep_per_month=float(np.mean(s["n_ep"])), fills_per_month=float(np.mean(s["n_fill"])),
                  cost_per_year=float(np.mean(s["adv"] + s["fee"] + s["stop"])) * 12,
-                 half1_G=h1["ann_gross"], half2_G=h2["ann_gross"], recent_z=rc["z"], recent_ann_net=rc["ann_net"],
-                 trim_G=tr["ann_gross"], orderB_net=ob["ann_net"], stress_net=st["ann_net"], perps=pv)
-        c["R1"] = bool(h1["mean_G"] > 0 and h2["mean_G"] > 0)
-        c["R2"] = bool(rc["z"] > -1 and pv["CLUSDT"]["z"] > -1)
-        c["R3"] = bool(tr["mean_G"] > 0)
+                 half1_G_adj=12 * (h1["mean_G"] - m["h1"]), half2_G_adj=12 * (h2["mean_G"] - m["h2"]),
+                 recent_z_c=cz["z_recent_c"], recent_ann_net=rc["ann_net"],
+                 trim_G_adj=12 * (tr["mean_G"] - m["trim"]), orderB_net=ob["ann_net"], stress_net=st["ann_net"],
+                 perps=pv)
+        c["R1"] = cz["R1"]
+        c["R2"] = cz["R2"]
+        c["R3"] = cz["R3"]
         c["R4"] = bool(ob["ann_net"] > 0)
         c["R5"] = bool(st["ann_net"] > 0)
         c["verdict"] = decide(c, z95, z80)
@@ -747,7 +828,8 @@ def run_main():
     best = "通過" if any(r["verdict"] == "通過" for r in rows) else (
         "邊緣" if any(r["verdict"] == "邊緣" for r in rows) else "不成立")
     res = dict(generated_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-               prereg=PREREG.name, prereg_sha256=sha256_file(PREREG), thresholds=dict(z80=z80, z95=z95, n_null=th["n"]),
+               prereg=PREREG.name, prereg_sha256=sha256_file(PREREG),
+               thresholds=dict(z80=z80, z95=z95, n_null=th["n"], fpr_marginal=th.get("fpr_marginal")),
                hd=dict(bars=int(len(hd["t"])), first=_iso(hd["t"][0]), last=_iso(hd["t"][-1]), roll_windows=len(W),
                        months=int(len(keys))),
                cells=rows, overall=best, diag=diag, seconds=round(time.time() - t0))
@@ -781,32 +863,37 @@ def render_report(res):
     L = []
     L.append("# G6 原油網格:結果(%s)" % res["generated_utc"])
     L.append("")
-    L.append("預先登記:`docs/%s`(sha256 `%s`)。判定門檻(無優勢世界 %d 次):邊緣 z ≥ %.2f、通過 z ≥ %.2f。" %
-             (res["prereg"], (res["prereg_sha256"] or "")[:12], res["thresholds"]["n_null"],
-              res["thresholds"]["z80"], res["thresholds"]["z95"]))
+    th = res["thresholds"]
+    L.append("預先登記:`docs/%s`(sha256 `%s`)。判定門檻(無優勢世界 %d 次,置中後):邊緣 z_c ≥ %.2f、通過 z_c ≥ %.2f;"
+             "邊緣在無優勢世界的誤報率 %s。" %
+             (res["prereg"], (res["prereg_sha256"] or "")[:12], th["n_null"], th["z80"], th["z95"],
+              _pct(th.get("fpr_marginal"), 1)))
     L.append("")
     L.append("主資料:HistData WTI 1 分鐘 %s → %s(%d 根、%d 個月、換約窗口 %d 個)。λ = 1(滿倉名目 = 資本)。" %
              (res["hd"]["first"], res["hd"]["last"], res["hd"]["bars"], res["hd"]["months"], res["hd"]["roll_windows"]))
+    L.append("z_c = (毛 G 月平均 − 無優勢世界平均) / 標準誤;「無優勢拖累」= 無優勢世界的年化毛 G(分鐘內延續等造成的逆選擇)。"
+             "年化淨是原始回測數字(已含這個拖累,保守)。")
     L.append("")
     L.append("**整體判定:%s**" % res["overall"])
     L.append("")
-    L.append("| 格子 | z(毛) | 年化毛 | 年化淨 | 年化成本 | 淨回撤 | 每月輪數 | 前半毛 | 後半毛 | 2022+ z | CLUSDT z | 修剪毛 | 順序B淨 | 加壓淨 | 判定 |")
-    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    L.append("| 格子 | z_c | z 原始 | 無優勢拖累 | 年化毛 | 置中毛 | 年化淨 | 年化成本 | 淨回撤 | 每月輪數 | 前半(置中) | 後半(置中) | 2022+ z_c | CLUSDT z_c | 修剪(置中) | 順序B淨 | 加壓淨 | 判定 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in res["cells"]:
-        L.append("| %s | %.2f | %s | %s | %s | %s | %.1f | %s | %s | %.2f | %.2f | %s | %s | %s | %s |" % (
-            r["cell"], r["z"], _pct(r["ann_gross"]), _pct(r["ann_net"]), _pct(r["cost_per_year"]),
-            _pct(r["mdd_net"]), r["ep_per_month"], _pct(r["half1_G"]), _pct(r["half2_G"]), r["recent_z"],
-            r["perps"]["CLUSDT"]["z"], _pct(r["trim_G"]), _pct(r["orderB_net"]), _pct(r["stress_net"]), r["verdict"]))
+        L.append("| %s | %.2f | %.2f | %s | %s | %s | %s | %s | %s | %.1f | %s | %s | %.2f | %.2f | %s | %s | %s | %s |" % (
+            r["cell"], r["z"], r["z_raw"], _pct(r["null_drag"]), _pct(r["ann_gross"]), _pct(r["ann_gross_adj"]),
+            _pct(r["ann_net"]), _pct(r["cost_per_year"]), _pct(r["mdd_net"]), r["ep_per_month"],
+            _pct(r["half1_G_adj"]), _pct(r["half2_G_adj"]), r["recent_z_c"], r["perps"]["CLUSDT"]["z_c"],
+            _pct(r["trim_G_adj"]), _pct(r["orderB_net"]), _pct(r["stress_net"]), r["verdict"]))
     L.append("")
     L.append("## 幣安永續(2026-04 → 2026-10,週資料,含實際資金費;只做比對)")
     L.append("")
-    L.append("| 格子 | CLUSDT z | 年化毛 | 年化淨 | 其中資金費 | 每週輪數 | BZUSDT z | BZ 年化淨 |")
-    L.append("|---|---|---|---|---|---|---|---|")
+    L.append("| 格子 | CLUSDT z 原始 | z_c | 年化毛 | 年化淨 | 其中資金費 | 每週輪數 | BZUSDT z 原始 | BZ 年化淨 |")
+    L.append("|---|---|---|---|---|---|---|---|---|")
     for r in res["cells"]:
         a, b = r["perps"]["CLUSDT"], r["perps"]["BZUSDT"]
-        L.append("| %s | %.2f | %s | %s | %s | %.1f | %.2f | %s |" % (
-            r["cell"], a["z"], _pct(a["ann_gross"]), _pct(a["ann_net"]), _pct(a["ann_fund"]), a["ep_per_week"],
-            b["z"], _pct(b["ann_net"])))
+        L.append("| %s | %.2f | %.2f | %s | %s | %s | %.1f | %.2f | %s |" % (
+            r["cell"], a["z"], a["z_c"], _pct(a["ann_gross"]), _pct(a["ann_net"]), _pct(a["ann_fund"]),
+            a["ep_per_week"], b["z"], _pct(b["ann_net"])))
     L.append("")
     return "\n".join(L)
 
@@ -1063,6 +1150,25 @@ def selftest():
     check("判定:淨 ≤ 0 → 不成立", decide(dict(base, ann_net=-0.01), 2.7, 2.0) == "不成立")
     check("判定:z 低於邊緣 → 不成立", decide(dict(base, z=1.5), 2.7, 2.0) == "不成立")
 
+    rng = np.random.default_rng(9)
+    done = {}
+    for rep in range(200):
+        v = {}
+        for nm, center in (("A", -1.0), ("B", 0.0)):
+            m = center + rng.standard_normal()
+            v[nm] = dict(z=m, mean_G=m, se=1.0, ann_net=-0.1, h1=m, h2=m, recent=m, se_recent=1.0, trim=m - 0.5,
+                         perp_mean_G=0.0, perp_se=1.0)
+        done[rep] = v
+    th = null_thresholds(done)
+    check("置中:偏負的格子平均約 −1、z_c 以它為中心", abs(th["mu"]["A"]["mean_G"] + 1) < 0.25
+          and abs(th["per_cell"]["A"]["zc_mean"]) < 1e-9, (th["mu"]["A"]["mean_G"], th["per_cell"]["A"]["zc_mean"]))
+    check("門檻:z95 ≥ Bonferroni 下限、淨 ≤ 0 時邊緣誤報 0", th["z95"] >= Z_BONF and th["fpr_marginal"] == 0.0,
+          (th["z80"], th["z95"], th["fpr_marginal"]))
+    cz = centered(dict(mean_G=0.5, se=0.25, h1=1, h2=1, recent=1, se_recent=1, trim=0, perp_mean_G=None, perp_se=None),
+                  dict(mean_G=-0.5, h1=0, h2=0, recent=0, trim=-1, perp_mean_G=0))
+    check("置中:z_c = (0.5 − (−0.5)) / 0.25 = 4;缺 CLUSDT → R2 不過", abs(cz["zc"] - 4) < 1e-12 and not cz["R2"]
+          and cz["R1"] and cz["R3"], cz)
+
     rng = np.random.default_rng(5)
     t = np.arange(50, dtype=np.int64) * 60_000
     p = 50 * np.exp(np.cumsum(rng.standard_normal(50) * 0.001))
@@ -1082,7 +1188,8 @@ def main(argv=None):
     ap.add_argument("--qa", action="store_true")
     ap.add_argument("--null", type=int, default=0, help="無優勢世界次數")
     ap.add_argument("--workers", type=int, default=1)
-    ap.add_argument("--null-phases", default="0", help="null 用的相位(逗號分隔,預設 0)")
+    ap.add_argument("--null-phases", default=",".join(str(p) for p in PHASES),
+                    help="null 用的相位(逗號分隔;登記 = 四相位,其他值只供診斷)")
     ap.add_argument("--run", action="store_true")
     a = ap.parse_args(argv)
     if a.selftest:
