@@ -51,6 +51,8 @@ HD_RECENT = 202201
 PERPS = ("CLUSDT", "BZUSDT")
 CHUNK = 1_000_000
 CELLS = [(d, k) for d in DELTAS for k in KS]
+NULL_BLOCK = 60
+FAMILY_MIN_NET_SHARE = 0.01
 
 
 def cell_name(d, k):
@@ -247,6 +249,27 @@ def windows_to_bars(t, windows_ms):
     return out
 
 
+def perp_reset_windows_ms(t_first_ms, t_last_ms, hol=None):
+    hol = _nymex_holidays() if hol is None else hol
+    bd = pd.offsets.CustomBusinessDay(holidays=hol)
+    first = pd.Timestamp(int(t_first_ms), unit="ms", tz="UTC").tz_convert("America/New_York").tz_localize(None)
+    last = pd.Timestamp(int(t_last_ms), unit="ms", tz="UTC").tz_convert("America/New_York").tz_localize(None)
+    out = []
+    for p in pd.period_range(first.to_period("M"), last.to_period("M") + 2, freq="M"):
+        E = cl_expiry(p.to_timestamp(), hol)
+        s = (E - bd).normalize() + pd.Timedelta(hours=14, minutes=30)
+        e = E.normalize() + pd.Timedelta(hours=14, minutes=30)
+        s_ms = int(pd.Timestamp(s).tz_localize("America/New_York").tz_convert("UTC").value // 10**6)
+        e_ms = int(pd.Timestamp(e).tz_localize("America/New_York").tz_convert("UTC").value // 10**6)
+        if t_first_ms < s_ms <= t_last_ms:
+            out.append((s_ms, e_ms))
+    return sorted(set(out))
+
+
+def perp_reset_windows(t):
+    return windows_to_bars(t, perp_reset_windows_ms(int(t[0]), int(t[-1])))
+
+
 def level_arrays(o, h, l, c, A, delta, eps=EPS):
     la, lu, ld = math.log(A), math.log1p(eps), math.log1p(-eps)
 
@@ -270,7 +293,7 @@ def skeleton(bars, A, delta, eps=EPS, gap_ms=GAP_MS, order="near"):
     det_l = ~det_h & ((l == o) | (h == c))
     j = int(math.floor(math.log(o[0] / A) / delta + 0.5))
     j0 = j
-    sb, sd, sl, sg = [], [], [], []
+    sb, sd, sl, sg, so = [], [], [], [], []
     amb_b = amb_s = 0
     fewest = order == "fewest"
     for s0 in range(0, n, CHUNK):
@@ -287,14 +310,14 @@ def skeleton(bars, A, delta, eps=EPS, gap_ms=GAP_MS, order="near"):
             if ou > j:
                 g = bool(gapf[b])
                 for k in range(j + 1, ou + 1):
-                    sb.append(b); sd.append(1); sl.append(k); sg.append(g)
+                    sb.append(b); sd.append(1); sl.append(k); sg.append(g); so.append(True)
                 j = ou
             else:
                 od = int(o_dn[b])
                 if od < j:
                     g = bool(gapf[b])
                     for k in range(j - 1, od - 1, -1):
-                        sb.append(b); sd.append(-1); sl.append(k); sg.append(g)
+                        sb.append(b); sd.append(-1); sl.append(k); sg.append(g); so.append(True)
                     j = od
             a1 = hu if hu > j else j
             b1 = ld if ld < a1 else a1
@@ -321,25 +344,26 @@ def skeleton(bars, A, delta, eps=EPS, gap_ms=GAP_MS, order="near"):
                         use_h = n_h < n_l
             if use_h:
                 for k in range(j + 1, a1 + 1):
-                    sb.append(b); sd.append(1); sl.append(k); sg.append(False)
+                    sb.append(b); sd.append(1); sl.append(k); sg.append(False); so.append(False)
                 for k in range(a1 - 1, b1 - 1, -1):
-                    sb.append(b); sd.append(-1); sl.append(k); sg.append(False)
+                    sb.append(b); sd.append(-1); sl.append(k); sg.append(False); so.append(False)
                 for k in range(b1 + 1, c1 + 1):
-                    sb.append(b); sd.append(1); sl.append(k); sg.append(False)
+                    sb.append(b); sd.append(1); sl.append(k); sg.append(False); so.append(False)
                 j = c1
             else:
                 for k in range(j - 1, a2 - 1, -1):
-                    sb.append(b); sd.append(-1); sl.append(k); sg.append(False)
+                    sb.append(b); sd.append(-1); sl.append(k); sg.append(False); so.append(False)
                 for k in range(a2 + 1, b2 + 1):
-                    sb.append(b); sd.append(1); sl.append(k); sg.append(False)
+                    sb.append(b); sd.append(1); sl.append(k); sg.append(False); so.append(False)
                 for k in range(b2 - 1, c2 - 1, -1):
-                    sb.append(b); sd.append(-1); sl.append(k); sg.append(False)
+                    sb.append(b); sd.append(-1); sl.append(k); sg.append(False); so.append(False)
                 j = c2
-    return dict(sbar=sb, sdir=sd, slev=sl, sgap=sg, j0=j0, n_amb_bars=amb_b, n_amb_steps=amb_s)
+    return dict(sbar=sb, sdir=sd, slev=sl, sgap=sg, sopen=so, j0=j0, n_amb_bars=amb_b, n_amb_steps=amb_s)
 
 
 def walk(sk, K, bars, A, delta, eps=EPS, maker=MAKER, taker=TAKER, slip=SLIP, lam=LAM, windows=(), want_pos=False):
     sbar, sdir, slev, sgap = sk["sbar"], sk["sdir"], sk["slev"], sk["sgap"]
+    sopen = sk.get("sopen") or [False] * len(sbar)
     o, c = bars["o"], bars["c"]
     nb = len(c)
     ex = math.exp
@@ -366,6 +390,7 @@ def walk(sk, K, bars, A, delta, eps=EPS, maker=MAKER, taker=TAKER, slip=SLIP, la
         d = sdir[i]
         lv = slev[i]
         g = sgap[i]
+        so = sopen[i]
         while wi < nw and W[wi][0] <= b:
             bs, be = W[wi]
             if active:
@@ -390,7 +415,7 @@ def walk(sk, K, bars, A, delta, eps=EPS, maker=MAKER, taker=TAKER, slip=SLIP, la
             pos = cash = adv = fee = stopc = 0.0
             nf = 0
             skip_bar = -1
-        if skip_bar == b and g and d == skip_dir:
+        if skip_bar == b and so and d == skip_dir:
             center = lv
             level = lv
             u = lam / ((K - 1) * A * ex(center * delta))
@@ -411,7 +436,7 @@ def walk(sk, K, bars, A, delta, eps=EPS, maker=MAKER, taker=TAKER, slip=SLIP, la
             if want_pos:
                 P_bar.append(b); P_pos.append(pos)
         else:
-            px = o[b] if g else A * ex(lv * delta) * (1.0 + d * eps)
+            px = o[b] if (g or so) else A * ex(lv * delta) * (1.0 + d * eps)
             cash += pos * px
             stopc += cc * abs(pos) * px
             pos = 0.0
@@ -422,7 +447,7 @@ def walk(sk, K, bars, A, delta, eps=EPS, maker=MAKER, taker=TAKER, slip=SLIP, la
             u = lam / ((K - 1) * A * ex(center * delta))
             cash = adv = fee = stopc = 0.0
             nf = 0
-            if g:
+            if so:
                 skip_bar, skip_dir = b, d
         level = lv
     while active and wi < nw and W[wi][0] < nb:
@@ -585,13 +610,13 @@ def summarize(sums, keys, block, per_year, mask=None, seed=SEED):
                 mdd_net=max_drawdown(N), n_periods=len(G))
 
 
-def signflip_bars(bars, rng):
+def signflip_bars(bars, rng, block=1):
     o, h, l, c = bars["o"], bars["h"], bars["l"], bars["c"]
     n = len(o)
     g = np.zeros(n)
     g[1:] = np.log(o[1:] / c[:-1])
     ho, lo, co = np.log(h / o), np.log(l / o), np.log(c / o)
-    s = rng.choice(np.array([-1.0, 1.0]), size=n)
+    s = np.repeat(rng.choice(np.array([-1.0, 1.0]), size=-(-n // block)), block)[:n]
     g2 = s * g
     ho2 = np.where(s > 0, ho, -lo)
     lo2 = np.where(s > 0, lo, -ho)
@@ -603,7 +628,7 @@ def signflip_bars(bars, rng):
     return out
 
 
-NULL_VERSION = 2
+NULL_VERSION = 3
 VARIANTS_NULL = {"main": dict(maker=MAKER, slip=SLIP, trim=0.0),
                  "trim": dict(maker=MAKER, slip=SLIP, trim=TRIM_TOP)}
 CENTER_KEYS = ("mean_G", "h1", "h2", "recent", "trim", "perp_mean_G")
@@ -613,7 +638,7 @@ def _null_rep(args):
     rep, phases = args
     bars, windows, perp = _NULL_CTX["bars"], _NULL_CTX["windows"], _NULL_CTX.get("perp")
     rng = np.random.default_rng(SEED + 1000 + rep)
-    nb = signflip_bars(bars, rng)
+    nb = signflip_bars(bars, rng, block=NULL_BLOCK)
     r = run_series(nb, phases=phases, windows=windows, key="month", variants=VARIANTS_NULL)
     keys = np.asarray(r["keys"])
     out = {}
@@ -627,8 +652,8 @@ def _null_rep(args):
                        h1=h1["mean_G"], h2=h2["mean_G"], recent=rc["mean_G"], se_recent=rc["se"],
                        trim=tr["mean_G"])
     if perp is not None:
-        pb = signflip_bars(perp, np.random.default_rng(SEED + 5000 + rep))
-        pr = run_series(pb, phases=phases, key="week")
+        pb = signflip_bars(perp, np.random.default_rng(SEED + 5000 + rep), block=NULL_BLOCK)
+        pr = run_series(pb, phases=phases, key="week", windows=_NULL_CTX.get("perp_windows", ()))
         wk = np.asarray(pr["keys"])
         for nm, s in pr["cells"]["main"].items():
             pz = summarize(s, wk, BOOT_BLOCK_W, 52.18, seed=SEED + rep)
@@ -649,11 +674,12 @@ def _low_priority():
         pass
 
 
-def _null_init(bars, windows, perp=None):
+def _null_init(bars, windows, perp=None, perp_windows=()):
     _low_priority()
     _NULL_CTX["bars"] = bars
     _NULL_CTX["windows"] = windows
     _NULL_CTX["perp"] = perp
+    _NULL_CTX["perp_windows"] = perp_windows
 
 
 def run_null(n_reps, workers, phases=PHASES):
@@ -663,6 +689,7 @@ def run_null(n_reps, workers, phases=PHASES):
     wins_ms, _ = roll_windows_wti(bars)
     windows = windows_to_bars(bars["t"], wins_ms)
     perp = load_perp("CLUSDT")
+    perp_windows = perp_reset_windows(perp["t"])
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     done = {}
     if NULL_FILE.exists():
@@ -678,14 +705,14 @@ def run_null(n_reps, workers, phases=PHASES):
     if workers > 1 and todo:
         import multiprocessing as mp
         ctx = mp.get_context("spawn")
-        with ctx.Pool(workers, initializer=_null_init, initargs=(bars, windows, perp)) as pool:
+        with ctx.Pool(workers, initializer=_null_init, initargs=(bars, windows, perp, perp_windows)) as pool:
             for k, (rep, out) in enumerate(pool.imap_unordered(_null_rep, [(r, phases) for r in todo])):
                 done[rep] = out
                 if (k + 1) % 10 == 0 or k + 1 == len(todo):
                     _save_null(done, phases)
                     print("  %d/%d(%.0f 秒)" % (k + 1, len(todo), time.time() - t0), flush=True)
     else:
-        _null_init(bars, windows, perp)
+        _null_init(bars, windows, perp, perp_windows)
         for k, r in enumerate(todo):
             rep, out = _null_rep((r, phases))
             done[rep] = out
@@ -694,8 +721,9 @@ def run_null(n_reps, workers, phases=PHASES):
                 print("  %d/%d(%.0f 秒)" % (k + 1, len(todo), time.time() - t0), flush=True)
     _save_null(done, phases)
     th = null_thresholds(done)
-    print("null 門檻(置中後):z80 %.3f、z95 %.3f(模擬 %.3f、Bonferroni 下限 %.3f);n=%d;邊緣誤報率 %.3f" %
-          (th["z80"], th["z95"], th["z95_sim"], Z_BONF, th["n"], th["fpr_marginal"]))
+    print("null 門檻(置中後):家族 %s;z80 %.3f、z95 %.3f(模擬 %.3f、Bonferroni 下限 %.3f);n=%d;"
+          "誤報率:邊緣 %.3f、通過上界 %.3f" % (th["family"], th["z80"], th["z95"], th["z95_sim"], th["z_bonf"], th["n"],
+                                           th["fpr_marginal"], th["fpr_pass_upper"]))
     return 0
 
 
@@ -742,32 +770,42 @@ def centered(x, mu):
 
 
 def null_thresholds(done):
+    from statistics import NormalDist
     if not done:
-        return dict(n=0, z80=float("nan"), z95_sim=float("nan"), z95=Z_BONF, mu={}, fpr_marginal=float("nan"))
+        return dict(n=0, z80=float("nan"), z95_sim=float("nan"), z95=Z_BONF, z_bonf=Z_BONF, family=[], mu={},
+                    fpr_marginal=float("nan"), fpr_pass_upper=float("nan"), per_cell={})
     mu = null_centers(done)
     reps = list(done.values())
     cells = list(reps[0].keys())
+    share = {nm: float(np.mean([v[nm]["ann_net"] > 0 for v in reps])) for nm in cells}
+    family = [nm for nm in cells if share[nm] >= FAMILY_MIN_NET_SHARE] or list(cells)
+    fi = [cells.index(nm) for nm in family]
     zc = np.array([[centered(v[nm], mu[nm])["zc"] for nm in cells] for v in reps])
-    mz = np.nanmax(zc, axis=1)
+    mz = np.nanmax(zc[:, fi], axis=1)
     z80 = float(np.quantile(mz, 0.80))
     z95s = float(np.quantile(mz, 0.95))
-    flagged = 0
+    z_bonf = float(NormalDist().inv_cdf(1 - 0.05 / len(family)))
+    z95 = max(z_bonf, z95s)
+    fm = fp = 0
     for v in reps:
-        hit = False
-        for nm in cells:
+        hm = hp = False
+        for nm in family:
             c = centered(v[nm], mu[nm])
-            if c["zc"] >= z80 and v[nm]["ann_net"] > 0 and c["R1"] and c["R2"]:
-                hit = True
-        flagged += hit
+            core = v[nm]["ann_net"] > 0 and c["R1"] and c["R2"]
+            hm = hm or (c["zc"] >= z80 and core)
+            hp = hp or (c["zc"] >= z95 and core and c["R3"])
+        fm += hm
+        fp += hp
     zr = np.array([[v[nm]["z"] for nm in cells] for v in reps])
     zse = np.array([[centered(v[nm], mu[nm])["zc_se"] for nm in cells] for v in reps])
     per_cell = {nm: dict(z_raw_mean=float(np.nanmean(zr[:, i])), z_raw_sd=float(np.nanstd(zr[:, i])),
                          zc_mean=float(np.nanmean(zc[:, i])), zc_sd=float(np.nanstd(zc[:, i])),
                          zc_se_sd=float(np.nanstd(zse[:, i])), drag_per_year=12 * mu[nm]["mean_G"],
-                         sd_ann=12 * mu[nm]["sd_mean_G"])
+                         sd_ann=12 * mu[nm]["sd_mean_G"], share_net_pos=share[nm],
+                         max_ann_net=float(max(v[nm]["ann_net"] for v in reps)))
                 for i, nm in enumerate(cells)}
-    return dict(n=len(mz), z80=z80, z95_sim=z95s, z95=max(Z_BONF, z95s), mu=mu,
-                fpr_marginal=flagged / len(reps), per_cell=per_cell)
+    return dict(n=len(mz), z80=z80, z95_sim=z95s, z95=z95, z_bonf=z_bonf, family=family, mu=mu,
+                fpr_marginal=fm / len(reps), fpr_pass_upper=fp / len(reps), per_cell=per_cell)
 
 
 def run_main():
@@ -794,7 +832,7 @@ def run_main():
     perps = {}
     for sym in PERPS:
         pb = load_perp(sym)
-        perps[sym] = (pb, run_series(pb, key="week", want_pos=True))
+        perps[sym] = (pb, run_series(pb, key="week", want_pos=True, windows=perp_reset_windows(pb["t"])))
     print("永續完成 %.0f 秒" % (time.time() - t0), flush=True)
     rows = []
     for (d, k) in CELLS:
@@ -836,15 +874,24 @@ def run_main():
         c["R3"] = cz["R3"]
         c["R4"] = bool(ob["ann_net"] > 0)
         c["R5"] = bool(st["ann_net"] > 0)
-        c["verdict"] = decide(c, z95, z80)
+        if nm in th["family"]:
+            c["role"] = "判定"
+            c["verdict"] = decide(c, z95, z80)
+        else:
+            c["role"] = "診斷"
+            c["verdict"] = "意外(需新登記)" if (c["z"] >= Z_BONF and c["ann_net"] > 0) else "診斷"
         rows.append(c)
     diag = dict(hd=hdr["diag"], hd_orderB=ordB["diag"],
                 perps={sym: perps[sym][1]["diag"] for sym in PERPS})
-    best = "通過" if any(r["verdict"] == "通過" for r in rows) else (
-        "邊緣" if any(r["verdict"] == "邊緣" for r in rows) else "不成立")
+    fam_rows = [r for r in rows if r["role"] == "判定"]
+    best = "通過" if any(r["verdict"] == "通過" for r in fam_rows) else (
+        "邊緣" if any(r["verdict"] == "邊緣" for r in fam_rows) else "不成立")
+    surprises = [r["cell"] for r in rows if r["verdict"].startswith("意外")]
     res = dict(generated_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                prereg=PREREG.name, prereg_sha256=sha256_file(PREREG),
-               thresholds=dict(z80=z80, z95=z95, n_null=th["n"], fpr_marginal=th.get("fpr_marginal")),
+               thresholds=dict(z80=z80, z95=z95, z_bonf=th["z_bonf"], family=th["family"], n_null=th["n"],
+                               fpr_marginal=th.get("fpr_marginal"), fpr_pass_upper=th.get("fpr_pass_upper")),
+               surprises=surprises,
                hd=dict(bars=int(len(hd["t"])), first=_iso(hd["t"][0]), last=_iso(hd["t"][-1]), roll_windows=len(W),
                        months=int(len(keys))),
                cells=rows, overall=best, diag=diag, seconds=round(time.time() - t0))
@@ -879,10 +926,14 @@ def render_report(res):
     L.append("# G6 原油網格:結果(%s)" % res["generated_utc"])
     L.append("")
     th = res["thresholds"]
-    L.append("預先登記:`docs/%s`(sha256 `%s`)。判定門檻(無優勢世界 %d 次,置中後):邊緣 z_c ≥ %.2f、通過 z_c ≥ %.2f;"
-             "邊緣在無優勢世界的誤報率 %s。" %
-             (res["prereg"], (res["prereg_sha256"] or "")[:12], th["n_null"], th["z80"], th["z95"],
-              _pct(th.get("fpr_marginal"), 1)))
+    L.append("預先登記:`docs/%s`(sha256 `%s`)。判定家族(登記 §11 M3,由無優勢世界決定):%s。"
+             "門檻(無優勢世界 %d 次、60 根區塊翻轉):邊緣 z_c ≥ %.2f、通過 z_c ≥ %.2f(Bonferroni 下限 %.2f);"
+             "家族在無優勢世界的誤報率:邊緣 %s、通過 ≤ %s(不含 R4/R5)。其餘格子是診斷(δ ≤ 0.5%% 的 z_c 主要反映分鐘級微結構)。" %
+             (res["prereg"], (res["prereg_sha256"] or "")[:12], "、".join(th["family"]), th["n_null"], th["z80"],
+              th["z95"], th["z_bonf"], _pct(th.get("fpr_marginal"), 1), _pct(th.get("fpr_pass_upper"), 1)))
+    if res.get("surprises"):
+        L.append("")
+        L.append("**意外**(診斷格子 z_c ≥ 2.64 且年化淨 > 0,需要新的預先登記才能採信):%s" % "、".join(res["surprises"]))
     L.append("")
     L.append("主資料:HistData WTI 1 分鐘 %s → %s(%d 根、%d 個月、換約窗口 %d 個)。λ = 1(滿倉名目 = 資本)。" %
              (res["hd"]["first"], res["hd"]["last"], res["hd"]["bars"], res["hd"]["months"], res["hd"]["roll_windows"]))
@@ -892,11 +943,11 @@ def render_report(res):
     L.append("")
     L.append("**整體判定:%s**" % res["overall"])
     L.append("")
-    L.append("| 格子 | z_c | z_c(SE) | z 原始 | 無優勢拖累 | 無優勢 1σ | 年化毛 | 置中毛 | 年化淨 | 年化成本 | 淨回撤 | 每月輪數 | 前半(置中) | 後半(置中) | 2022+ z_c | CLUSDT z_c | 修剪(置中) | 順序B淨 | 加壓淨 | 判定 |")
-    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    L.append("| 格子 | 角色 | z_c | z_c(SE) | z 原始 | 無優勢拖累 | 無優勢 1σ | 年化毛 | 置中毛 | 年化淨 | 年化成本 | 淨回撤 | 每月輪數 | 前半(置中) | 後半(置中) | 2022+ z_c | CLUSDT z_c | 修剪(置中) | 順序B淨 | 加壓淨 | 判定 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in res["cells"]:
-        L.append("| %s | %.2f | %.2f | %.2f | %s | %s | %s | %s | %s | %s | %s | %.1f | %s | %s | %.2f | %.2f | %s | %s | %s | %s |" % (
-            r["cell"], r["z"], r["z_c_se"], r["z_raw"], _pct(r["null_drag"]), _pct(r["null_sd_ann"]),
+        L.append("| %s | %s | %.2f | %.2f | %.2f | %s | %s | %s | %s | %s | %s | %s | %.1f | %s | %s | %.2f | %.2f | %s | %s | %s | %s |" % (
+            r["cell"], r["role"], r["z"], r["z_c_se"], r["z_raw"], _pct(r["null_drag"]), _pct(r["null_sd_ann"]),
             _pct(r["ann_gross"]), _pct(r["ann_gross_adj"]),
             _pct(r["ann_net"]), _pct(r["cost_per_year"]), _pct(r["mdd_net"]), r["ep_per_month"],
             _pct(r["half1_G_adj"]), _pct(r["half2_G_adj"]), r["recent_z_c"], r["perps"]["CLUSDT"]["z_c"],
@@ -1179,8 +1230,14 @@ def selftest():
     th = null_thresholds(done)
     check("置中:偏負的格子平均約 −1、z_c 以它為中心", abs(th["mu"]["A"]["mean_G"] + 1) < 0.25
           and abs(th["per_cell"]["A"]["zc_mean"]) < 1e-9, (th["mu"]["A"]["mean_G"], th["per_cell"]["A"]["zc_mean"]))
-    check("門檻:z95 ≥ Bonferroni 下限、淨 ≤ 0 時邊緣誤報 0", th["z95"] >= Z_BONF and th["fpr_marginal"] == 0.0,
-          (th["z80"], th["z95"], th["fpr_marginal"]))
+    check("門檻:家族空 → 全部格子、z95 ≥ 該家族 Bonferroni 下限、淨 ≤ 0 時邊緣誤報 0",
+          th["family"] == ["A", "B"] and th["z95"] >= th["z_bonf"] and abs(th["z_bonf"] - 1.95996) < 1e-3
+          and th["fpr_marginal"] == 0.0, (th["family"], th["z80"], th["z95"], th["z_bonf"], th["fpr_marginal"]))
+    for v in done.values():
+        v["B"]["ann_net"] = 0.1 if v["B"]["mean_G"] > 0 else -0.1
+    th2 = null_thresholds(done)
+    check("家族(§11 M3):無優勢年化淨 > 0 ≥ 1% 的格子才進家族;單格 Bonferroni 1.645", th2["family"] == ["B"]
+          and abs(th2["z_bonf"] - 1.64485) < 1e-3, (th2["family"], th2["z_bonf"]))
     cz = centered(dict(mean_G=0.5, se=0.5, h1=1, h2=1, recent=1, se_recent=1, trim=0, perp_mean_G=None, perp_se=None),
                   dict(mean_G=-0.5, sd_mean_G=0.25, h1=0, h2=0, recent=0, sd_recent=1.0, trim=-1, perp_mean_G=0,
                        sd_perp_mean_G=1.0))
@@ -1188,6 +1245,36 @@ def selftest():
           abs(cz["zc"] - 4) < 1e-12 and abs(cz["zc_se"] - 2) < 1e-12 and not cz["R2"] and cz["R1"] and cz["R3"], cz)
     check("置中:無優勢世界 z_c 標準差 ≈ 1(尺標用它自己的分佈)", abs(th["per_cell"]["A"]["zc_sd"] - 1) < 0.05,
           th["per_cell"]["A"]["zc_sd"])
+
+    t = np.arange(4) * 60_000
+    o = [100.0, 100.0, L(1) + 0.02, L(4) + 0.02]
+    c = [100.0, L(1) + 0.02, L(1) + 0.02, L(4) + 0.02]
+    bars = mk(t, o, [max(a_, b_) for a_, b_ in zip(o, c)], [min(a_, b_) for a_, b_ in zip(o, c)], c)
+    sk = skeleton(bars, 100.0, 0.01, eps=0.0)
+    ep = walk(sk, 2, bars, 100.0, 0.01, eps=0.0, maker=0.0, taker=0.0, slip=0.0)
+    u1 = 1.0 / (1 * 100.0)
+    check("L4:開盤段停損以開盤價成交(賣 L1、開盤 L4+ 買回)、新一輪不追成交",
+          sk["sopen"][1:] == [True, True, True] and abs(ep["G"][0] - (u1 * L(1) - u1 * o[3])) < 1e-12
+          and len(ep["G"]) == 2 and ep["nfill"][1] == 0, (sk["sopen"], ep["G"], ep["nfill"]))
+
+    t = np.arange(12, dtype=np.int64) * 60_000
+    p = 50 * np.exp(np.cumsum(np.random.default_rng(4).standard_normal(12) * 0.002))
+    oo = np.concatenate([[50.0], p[:-1]])
+    bars = mk(t, oo, np.maximum(oo, p), np.minimum(oo, p), p)
+    nb = signflip_bars(bars, np.random.default_rng(8), block=4)
+    r0 = np.log(bars["c"] / bars["o"])
+    r1 = np.log(nb["c"] / nb["o"])
+    sg = np.sign(r1 / r0)
+    check("區塊翻轉:每 4 根共用一個正負號", all(len(set(sg[i:i + 4].tolist())) == 1 for i in (0, 4, 8)), sg)
+
+    t0 = int(pd.Timestamp("2026-05-01", tz="UTC").value // 10**6)
+    t1 = int(pd.Timestamp("2026-07-31", tz="UTC").value // 10**6)
+    w = perp_reset_windows_ms(t0, t1)
+    ws = [pd.Timestamp(a_, unit="ms", tz="UTC").tz_convert("America/New_York").strftime("%m-%d %H:%M") for a_, _ in w]
+    we = [pd.Timestamp(b_, unit="ms", tz="UTC").tz_convert("America/New_York").strftime("%m-%d %H:%M") for _, b_ in w]
+    exp_e = [cl_expiry(pd.Timestamp(m)).strftime("%m-%d") + " 14:30" for m in ("2026-06-01", "2026-07-01", "2026-08-01")]
+    check("永續重設窗口 = (E 前一營業日 14:30 ET, E 14:30 ET]、落在資料期間", we == [x for x in exp_e if x in we]
+          and len(w) >= 2 and all(x.endswith("14:30") for x in ws), (ws, we, exp_e))
 
     rng = np.random.default_rng(5)
     t = np.arange(50, dtype=np.int64) * 60_000
