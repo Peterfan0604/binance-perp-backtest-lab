@@ -707,6 +707,9 @@ def _save_null(done, phases):
     os.replace(tmp, NULL_FILE)
 
 
+SCALE_KEYS = ("mean_G", "recent", "perp_mean_G")
+
+
 def null_centers(done):
     reps = list(done.values())
     cells = list(reps[0].keys())
@@ -716,17 +719,26 @@ def null_centers(done):
         for k in CENTER_KEYS:
             xs = [v[nm][k] for v in reps if k in v[nm] and v[nm][k] is not None and np.isfinite(v[nm][k])]
             mu[nm][k] = float(np.mean(xs)) if xs else 0.0
+            if k in SCALE_KEYS:
+                mu[nm]["sd_" + k] = float(np.std(xs, ddof=1)) if len(xs) > 2 else float("nan")
     return mu
 
 
+def _std(v, mu, key):
+    sd = mu.get("sd_" + key)
+    if v is None or sd is None or not np.isfinite(sd) or sd <= 0 or not np.isfinite(v):
+        return float("nan")
+    return (v - mu[key]) / sd
+
+
 def centered(x, mu):
-    zc = (x["mean_G"] - mu["mean_G"]) / x["se"] if x["se"] > 0 else float("nan")
+    zc = _std(x["mean_G"], mu, "mean_G")
+    zc_se = (x["mean_G"] - mu["mean_G"]) / x["se"] if x.get("se", 0) and x["se"] > 0 else float("nan")
     r1 = bool(x["h1"] - mu["h1"] > 0 and x["h2"] - mu["h2"] > 0)
-    zr = (x["recent"] - mu["recent"]) / x["se_recent"] if x.get("se_recent", 0) > 0 else float("nan")
-    zp = ((x["perp_mean_G"] - mu["perp_mean_G"]) / x["perp_se"]
-          if x.get("perp_se") is not None and x.get("perp_se", 0) > 0 else float("nan"))
+    zr = _std(x.get("recent"), mu, "recent")
+    zp = _std(x.get("perp_mean_G"), mu, "perp_mean_G")
     r3 = bool(x["trim"] - mu["trim"] > 0)
-    return dict(zc=zc, R1=r1, z_recent_c=zr, z_perp_c=zp, R2=bool(zr > -1 and zp > -1), R3=r3)
+    return dict(zc=zc, zc_se=zc_se, R1=r1, z_recent_c=zr, z_perp_c=zp, R2=bool(zr > -1 and zp > -1), R3=r3)
 
 
 def null_thresholds(done):
@@ -748,9 +760,11 @@ def null_thresholds(done):
                 hit = True
         flagged += hit
     zr = np.array([[v[nm]["z"] for nm in cells] for v in reps])
+    zse = np.array([[centered(v[nm], mu[nm])["zc_se"] for nm in cells] for v in reps])
     per_cell = {nm: dict(z_raw_mean=float(np.nanmean(zr[:, i])), z_raw_sd=float(np.nanstd(zr[:, i])),
                          zc_mean=float(np.nanmean(zc[:, i])), zc_sd=float(np.nanstd(zc[:, i])),
-                         drag_per_year=12 * mu[nm]["mean_G"])
+                         zc_se_sd=float(np.nanstd(zse[:, i])), drag_per_year=12 * mu[nm]["mean_G"],
+                         sd_ann=12 * mu[nm]["sd_mean_G"])
                 for i, nm in enumerate(cells)}
     return dict(n=len(mz), z80=z80, z95_sim=z95s, z95=max(Z_BONF, z95s), mu=mu,
                 fpr_marginal=flagged / len(reps), per_cell=per_cell)
@@ -761,10 +775,10 @@ def run_main():
         print("[錯誤] 沒有 null_maxz.json:判定門檻要先由 --null 量出(方法審查階段)")
         return 1
     nf = json.loads(NULL_FILE.read_text(encoding="utf-8"))
-    if nf.get("version") != NULL_VERSION or nf.get("phases") != list(PHASES) or nf["thresholds"]["n"] < 300:
+    if nf.get("version") != NULL_VERSION or nf.get("phases") != list(PHASES) or len(nf.get("reps", {})) < 300:
         print("[錯誤] null_maxz.json 版本 / 相位 / 次數不符登記(需 version %d、四相位、≥ 300 次)" % NULL_VERSION)
         return 1
-    th = nf["thresholds"]
+    th = null_thresholds({int(k): v for k, v in nf["reps"].items()})
     z80, z95, mu = th["z80"], th["z95"], th["mu"]
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
@@ -807,7 +821,8 @@ def run_main():
                  se_recent=rc["se"], trim=tr["mean_G"], perp_mean_G=pv["CLUSDT"]["mean_G"], perp_se=pv["CLUSDT"]["se"])
         cz = centered(x, m)
         pv["CLUSDT"]["z_c"] = cz["z_perp_c"]
-        c = dict(cell=nm, delta=d, K=k, z=cz["zc"], z_raw=full["z"], null_drag=12 * m["mean_G"],
+        c = dict(cell=nm, delta=d, K=k, z=cz["zc"], z_c_se=cz["zc_se"], z_raw=full["z"], null_drag=12 * m["mean_G"],
+                 null_sd_ann=12 * m["sd_mean_G"],
                  ann_gross=full["ann_gross"], ann_gross_adj=12 * (full["mean_G"] - m["mean_G"]), ann_net=full["ann_net"],
                  mdd_net=full["mdd_net"], worst_month_net=float(np.min(net_of(s))),
                  ep_per_month=float(np.mean(s["n_ep"])), fills_per_month=float(np.mean(s["n_fill"])),
@@ -871,16 +886,18 @@ def render_report(res):
     L.append("")
     L.append("主資料:HistData WTI 1 分鐘 %s → %s(%d 根、%d 個月、換約窗口 %d 個)。λ = 1(滿倉名目 = 資本)。" %
              (res["hd"]["first"], res["hd"]["last"], res["hd"]["bars"], res["hd"]["months"], res["hd"]["roll_windows"]))
-    L.append("z_c = (毛 G 月平均 − 無優勢世界平均) / 標準誤;「無優勢拖累」= 無優勢世界的年化毛 G(分鐘內延續等造成的逆選擇)。"
-             "年化淨是原始回測數字(已含這個拖累,保守)。")
+    L.append("z_c = (毛 G 月平均 − 無優勢世界平均) / 無優勢世界各次的標準差(整根隨機翻轉的隨機化檢定);"
+             "「無優勢拖累」= 無優勢世界的年化毛 G(分鐘內延續等造成的逆選擇);「無優勢 1σ」= 無優勢世界年化毛 G 的標準差。"
+             "年化淨是原始回測數字(已含拖累,保守)。z_c(SE) 是用資料自己標準誤的舊版置中 z,只供參考。")
     L.append("")
     L.append("**整體判定:%s**" % res["overall"])
     L.append("")
-    L.append("| 格子 | z_c | z 原始 | 無優勢拖累 | 年化毛 | 置中毛 | 年化淨 | 年化成本 | 淨回撤 | 每月輪數 | 前半(置中) | 後半(置中) | 2022+ z_c | CLUSDT z_c | 修剪(置中) | 順序B淨 | 加壓淨 | 判定 |")
-    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    L.append("| 格子 | z_c | z_c(SE) | z 原始 | 無優勢拖累 | 無優勢 1σ | 年化毛 | 置中毛 | 年化淨 | 年化成本 | 淨回撤 | 每月輪數 | 前半(置中) | 後半(置中) | 2022+ z_c | CLUSDT z_c | 修剪(置中) | 順序B淨 | 加壓淨 | 判定 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in res["cells"]:
-        L.append("| %s | %.2f | %.2f | %s | %s | %s | %s | %s | %s | %.1f | %s | %s | %.2f | %.2f | %s | %s | %s | %s |" % (
-            r["cell"], r["z"], r["z_raw"], _pct(r["null_drag"]), _pct(r["ann_gross"]), _pct(r["ann_gross_adj"]),
+        L.append("| %s | %.2f | %.2f | %.2f | %s | %s | %s | %s | %s | %s | %s | %.1f | %s | %s | %.2f | %.2f | %s | %s | %s | %s |" % (
+            r["cell"], r["z"], r["z_c_se"], r["z_raw"], _pct(r["null_drag"]), _pct(r["null_sd_ann"]),
+            _pct(r["ann_gross"]), _pct(r["ann_gross_adj"]),
             _pct(r["ann_net"]), _pct(r["cost_per_year"]), _pct(r["mdd_net"]), r["ep_per_month"],
             _pct(r["half1_G_adj"]), _pct(r["half2_G_adj"]), r["recent_z_c"], r["perps"]["CLUSDT"]["z_c"],
             _pct(r["trim_G_adj"]), _pct(r["orderB_net"]), _pct(r["stress_net"]), r["verdict"]))
@@ -1164,10 +1181,13 @@ def selftest():
           and abs(th["per_cell"]["A"]["zc_mean"]) < 1e-9, (th["mu"]["A"]["mean_G"], th["per_cell"]["A"]["zc_mean"]))
     check("門檻:z95 ≥ Bonferroni 下限、淨 ≤ 0 時邊緣誤報 0", th["z95"] >= Z_BONF and th["fpr_marginal"] == 0.0,
           (th["z80"], th["z95"], th["fpr_marginal"]))
-    cz = centered(dict(mean_G=0.5, se=0.25, h1=1, h2=1, recent=1, se_recent=1, trim=0, perp_mean_G=None, perp_se=None),
-                  dict(mean_G=-0.5, h1=0, h2=0, recent=0, trim=-1, perp_mean_G=0))
-    check("置中:z_c = (0.5 − (−0.5)) / 0.25 = 4;缺 CLUSDT → R2 不過", abs(cz["zc"] - 4) < 1e-12 and not cz["R2"]
-          and cz["R1"] and cz["R3"], cz)
+    cz = centered(dict(mean_G=0.5, se=0.5, h1=1, h2=1, recent=1, se_recent=1, trim=0, perp_mean_G=None, perp_se=None),
+                  dict(mean_G=-0.5, sd_mean_G=0.25, h1=0, h2=0, recent=0, sd_recent=1.0, trim=-1, perp_mean_G=0,
+                       sd_perp_mean_G=1.0))
+    check("置中:z_c = (0.5 − (−0.5)) / 無優勢標準差 0.25 = 4(不是資料標準誤 0.5 → 2);缺 CLUSDT → R2 不過",
+          abs(cz["zc"] - 4) < 1e-12 and abs(cz["zc_se"] - 2) < 1e-12 and not cz["R2"] and cz["R1"] and cz["R3"], cz)
+    check("置中:無優勢世界 z_c 標準差 ≈ 1(尺標用它自己的分佈)", abs(th["per_cell"]["A"]["zc_sd"] - 1) < 0.05,
+          th["per_cell"]["A"]["zc_sd"])
 
     rng = np.random.default_rng(5)
     t = np.arange(50, dtype=np.int64) * 60_000
