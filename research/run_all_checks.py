@@ -196,6 +196,10 @@ def main():
     steps.append(("Gate41 hypo_lab", rc == 0,
                   _sentinel(out, r"hypo_lab:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
 
+    rc, out, err, dt = _run(["grid_lab.py", "--selftest"])
+    steps.append(("Gate42 grid_lab", rc == 0,
+                  _sentinel(out, r"grid_lab:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
+
     rc, out, err, dt = _run(["verify_integrity.py"])
     steps.append(("Anchor verify_integrity", rc == 0,
                   _sentinel(out, r"(PASS|FAIL)") or ("rc=%d" % rc), dt))

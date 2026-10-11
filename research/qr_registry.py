@@ -19,6 +19,7 @@ RESEARCH_MODULES = (
     "equity_panel.py", "event_lab.py",
     "hourly_panel.py", "hourly_lab.py",
     "hypo_lab.py",
+    "grid_lab.py",
 )
 
 
