@@ -943,27 +943,69 @@ def render_report(res):
     L.append("")
     L.append("**整體判定:%s**" % res["overall"])
     L.append("")
-    L.append("| 格子 | 角色 | z_c | z_c(SE) | z 原始 | 無優勢拖累 | 無優勢 1σ | 年化毛 | 置中毛 | 年化淨 | 年化成本 | 淨回撤 | 每月輪數 | 前半(置中) | 後半(置中) | 2022+ z_c | CLUSDT z_c | 修剪(置中) | 順序B淨 | 加壓淨 | 判定 |")
-    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    L.append("| 格子 | 角色 | z_c | z_c(SE) | z 原始 | 無優勢拖累 | 無優勢 1σ | 年化毛 | 置中毛 | 年化淨 | 年化成本 | 淨回撤 | 最差月(淨) | 每月輪數 | 前半(置中) | 後半(置中) | 2022+ z_c | CLUSDT z_c | 修剪(置中) | 順序B淨 | 加壓淨 | 判定 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in res["cells"]:
-        L.append("| %s | %s | %.2f | %.2f | %.2f | %s | %s | %s | %s | %s | %s | %s | %.1f | %s | %s | %.2f | %.2f | %s | %s | %s | %s |" % (
+        L.append("| %s | %s | %.2f | %.2f | %.2f | %s | %s | %s | %s | %s | %s | %s | %s | %.1f | %s | %s | %.2f | %.2f | %s | %s | %s | %s |" % (
             r["cell"], r["role"], r["z"], r["z_c_se"], r["z_raw"], _pct(r["null_drag"]), _pct(r["null_sd_ann"]),
             _pct(r["ann_gross"]), _pct(r["ann_gross_adj"]),
-            _pct(r["ann_net"]), _pct(r["cost_per_year"]), _pct(r["mdd_net"]), r["ep_per_month"],
+            _pct(r["ann_net"]), _pct(r["cost_per_year"]), _pct(r["mdd_net"]), _pct(r["worst_month_net"]),
+            r["ep_per_month"],
             _pct(r["half1_G_adj"]), _pct(r["half2_G_adj"]), r["recent_z_c"], r["perps"]["CLUSDT"]["z_c"],
             _pct(r["trim_G_adj"]), _pct(r["orderB_net"]), _pct(r["stress_net"]), r["verdict"]))
     L.append("")
-    L.append("## 幣安永續(2026-04 → 2026-10,週資料,含實際資金費;只做比對)")
+    L.append("淨回撤與累積數字都是 λ = 1 的簡單加總;超過 100% 代表帳戶在實際操作中已經歸零(爆倉),不是可以撐過去的回撤。")
     L.append("")
-    L.append("| 格子 | CLUSDT z 原始 | z_c | 年化毛 | 年化淨 | 其中資金費 | 每週輪數 | BZUSDT z 原始 | BZ 年化淨 |")
-    L.append("|---|---|---|---|---|---|---|---|---|")
+    L.append("## 幣安永續(2026-04 → 2026-10,週資料,含實際資金費;照 CL 日曆每月重設;只做比對)")
+    L.append("")
+    L.append("| 格子 | CLUSDT z 原始 | z_c | 年化毛 | 年化淨 | 其中資金費 | 每週輪數 | BZUSDT z 原始 | BZ 年化毛 | BZ 年化淨 | BZ 資金費 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|")
     for r in res["cells"]:
         a, b = r["perps"]["CLUSDT"], r["perps"]["BZUSDT"]
-        L.append("| %s | %.2f | %.2f | %s | %s | %s | %.1f | %.2f | %s |" % (
+        L.append("| %s | %.2f | %.2f | %s | %s | %s | %.1f | %.2f | %s | %s | %s |" % (
             r["cell"], a["z"], a["z_c"], _pct(a["ann_gross"]), _pct(a["ann_net"]), _pct(a["ann_fund"]),
-            a["ep_per_week"], b["z"], _pct(b["ann_net"])))
+            a["ep_per_week"], b["z"], _pct(b["ann_gross"]), _pct(b["ann_net"]), _pct(b["ann_fund"])))
+    L.append("")
+    L += render_power_table()
+    L.append("## 註記(登記 §11-5)")
+    L.append("")
+    L.append("- L2:2010-11 的退回窗口可能漏一筆 0.65% 換約跳空;2014-07 ~ 2015-05 有 5 個窗口價差大但窗內沒有跳空。"
+             "殘留的換約位移對網格不利,方向保守(AR-45);AR-46 查窗口外殘差中位數 0.056%,沒有漏網的換約跳空。")
+    L.append("- L3:2010–2011 每日重開約偏 2 小時;2011–2018 美歐夏令錯開的那幾週,換算後晚 1 小時(AR-46 I-2);"
+             "2017、2023 缺口較多。K 線順序不變、null 同步存在,不影響 z_c。")
+    L.append("- 事後診斷(不是登記的閘):逐年見 `fpr_audit/g6_posthoc/by_year.md`;2020 除外與變異比佐證見 "
+             "`docs/AR-46_結果驗收_G6原油網格_2026-10-12.md`。")
     L.append("")
     return "\n".join(L)
+
+
+def render_power_table():
+    base = HERE / "fpr_audit" / "g6"
+    L = ["## 檢定力(AR-45;方向選擇世界:真實振幅 + 植入方向動態;半衰期 240 根約 4 小時、1,380 根約 1 天、"
+         "6,900 根約 5 天、13,800 根約 2 週)", ""]
+    try:
+        ss = json.loads((base / "ss_analyze.json").read_text(encoding="utf-8"))
+        fam = json.loads((base / "x_extra.json").read_text(encoding="utf-8")).get("ss_by_family", {})
+    except Exception:
+        return L + ["(找不到 `fpr_audit/g6/ss_analyze.json` / `x_extra.json`)", ""]
+    L.append("| 世界 | 次數 | VR(1天) | VR(5天) | 12 格家族 通過/邊緣/不成立 | 判定家族(δ2% K8/K16)通過/邊緣/不成立 |")
+    L.append("|---|---|---|---|---|---|")
+    for k, v in ss.items():
+        if k == "ssnull":
+            continue
+        vr = v.get("vr_mean", {})
+        a = v.get("verdicts", {})
+        f = fam.get(k, {}).get("live", {})
+        L.append("| %s | %d | %.3f | %.3f | %d / %d / %d | %s |" % (
+            k, v.get("n", 0), vr.get("1380", float("nan")), vr.get("6900", float("nan")),
+            a.get("通過", 0), a.get("邊緣", 0), a.get("不成立", 0),
+            ("%d / %d / %d" % (f.get("通過", 0), f.get("邊緣", 0), f.get("不成立", 0))) if f else "—"))
+    L.append("")
+    L.append("讀法:只有很強的均值回歸(5 天變異比約 0.6~0.9、半衰期 ≤ 數天)才抓得到;真實原油的變異比通常在 0.9~1.1,"
+             "這個量級幾乎沒有檢定力。所以「不成立」的意思是「沒有看到足以付掉成本的均值回歸」,不是「原油沒有均值回歸」。"
+             "動能世界(mom_*)全部不成立、粗格子 z_c 明顯為負。")
+    L.append("")
+    return L
 
 
 def run_qa():
@@ -1298,6 +1340,7 @@ def main(argv=None):
     ap.add_argument("--null-phases", default=",".join(str(p) for p in PHASES),
                     help="null 用的相位(逗號分隔;登記 = 四相位,其他值只供診斷)")
     ap.add_argument("--run", action="store_true")
+    ap.add_argument("--report", action="store_true", help="只用既有 results.json 重畫 report.md(不重算)")
     a = ap.parse_args(argv)
     if a.selftest:
         return selftest()
@@ -1307,6 +1350,11 @@ def main(argv=None):
         return run_qa()
     if a.null:
         return run_null(a.null, a.workers, tuple(float(x) for x in a.null_phases.split(",")))
+    if a.report:
+        res = json.loads((OUT_DIR / "results.json").read_text(encoding="utf-8"))
+        (OUT_DIR / "report.md").write_text(render_report(res), encoding="utf-8")
+        print(render_report(res))
+        return 0
     if a.run:
         return run_main()
     ap.print_help()
