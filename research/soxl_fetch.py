@@ -38,6 +38,9 @@ def main():
         d = yahoo(t, iv, **p)
         d.to_csv(os.path.join(OUT, f"yf_{t}_{iv}.csv"), index=False)
         print(f"yf {t} {iv}: {len(d)} {d.dt_ny.iloc[0]} -> {d.dt_ny.iloc[-1]}")
+    d = yahoo("SOXL", "1h", range="730d", includePrePost="true")
+    d.to_csv(os.path.join(OUT, "yf_SOXL_1h_ext.csv"), index=False)
+    print(f"yf SOXL 1h ext: {len(d)} {d.dt_ny.iloc[0]} -> {d.dt_ny.iloc[-1]}")
     for s in ("SOXLUSDT", "SOXSUSDT"):
         for iv in ("1h", "15m"):
             d = qr_data.fetch_klines(s, iv, 720, OUT)

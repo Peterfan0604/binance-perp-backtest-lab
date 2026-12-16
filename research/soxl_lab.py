@@ -370,6 +370,47 @@ def show(res, hold):
     print("\nSOXL 單純持有(價格):", {k: f"{v:+.0%}" for k, v in hold.items()})
 
 
+def clean_wicks(df, lim=0.05):
+    hm = ny(df.open_time, "ms").dt.strftime("%H:%M"); ext = ((hm < "09:30") | (hm >= "16:00")).to_numpy()
+    hi, lo = df[["open", "close"]].max(axis=1), df[["open", "close"]].min(axis=1)
+    b1, b2 = ext & (df.high > hi * (1 + lim)).to_numpy(), ext & (df.low < lo * (1 - lim)).to_numpy()
+    return df.assign(high=np.where(b1, hi, df.high), low=np.where(b2, lo, df.low)), int(b1.sum() + b2.sum())
+
+
+def lane_on_etf(spec, df):
+    cfg = dict(qr_data.CONFIG, max_hold_bars=spec["max_hold_bars"], dead_zone_calendar=spec.get("dead_zone_calendar"), fill_model="taker")
+    ls, ss = qr_core.signals_for_spec(spec, df)
+    out = qr_core.backtest(df, ls, ss, qr_data.atr(df, 14).values, qr_core.exit_params(spec), cfg, None, with_times=True)
+    pos = {int(t): i for i, t in enumerate(df.open_time)}; cpos = {int(t): i for i, t in enumerate(df.close_time)}
+    return trades([(ny(pd.Series([t["entry_time"]]), "ms").dt.date[0], pos[t["entry_time"]], 0, cpos[t["exit_time"]] - pos[t["entry_time"]], 0, t["side"],
+                    t["entry_time"] / 1000, t["exit_time"] / 1000, t["entry_px"], t["exit_px"],
+                    fund_est(t["entry_time"] / 1000, t["exit_time"] / 1000, t["side"]), t["reason"]) for t in out])
+
+
+def regime():
+    x = pd.read_csv(os.path.join(SRC, "yf_SOXL_1h_ext.csv"))
+    raw = pd.DataFrame(dict(open_time=x.ts * 1000, close_time=x.ts * 1000 + 3599999, **{c: x[c] for c in ("open", "high", "low", "close", "volume")}))
+    raw = raw[(ny(raw.open_time, "ms").dt.date < PERP_START).to_numpy()].drop_duplicates("open_time").reset_index(drop=True)
+    cl, nfix = clean_wicks(raw)
+    z = ny(raw.open_time, "ms")
+    print(f"K 棒 {len(raw)}  {z.iloc[0]} → {z.iloc[-1]}  每日中位 {z.dt.date.value_counts().median():.0f} 根  清理影線 {nfix}  SOXL {raw.close.iloc[0]:.1f} → {raw.close.iloc[-1]:.1f}")
+    with open(os.path.join("research_out", "stock_portfolio.json"), encoding="utf-8") as f:
+        lanes = {q["id"]: q for q in json.load(f)["portfolio"]}
+    res = {}
+    for k, lid in (("E1", "SUPERTREND_SOXLUSDT_1h"), ("E2", "EMA_CROSS_SOXLUSDT_1h")):
+        t = lane_on_etf(lanes[lid], cl); p = rot_p(t, cl.open.to_numpy()[:, None], cl.close.to_numpy()[:, None])
+        d = pd.to_datetime(t.day); half = d.dt.year.astype(str) + np.where(d.dt.month <= 6, "H1", "H2")
+        b, s = stats(t), stats(t, "stress")
+        res[k] = dict(base=b, stress=s, raw_wicks=stats(lane_on_etf(lanes[lid], raw)), long=stats(t[t.side > 0]), short=stats(t[t.side < 0]),
+                      null_p=p[0], null_median_pf=p[1], boot95=boot_lo(t), halves={h: stats(g) for h, g in t.groupby(half)}, holds_across_regimes=bool(b["pf"] > 1 and s["pf"] > 1))
+        q = res[k]
+        print(f"{k} 跨行情成立={q['holds_across_regimes']}  n={b['n']} PF={b['pf']:.2f} 壓力={s['pf']:.2f} 每筆={b['mean']:+.2%} 總和={b['total']:+.0%} 回撤={b['mdd']:.0%} p={p[0]:.2f} 95%=[{q['boot95'][0]:.2f},{q['boot95'][1]:.2f}]"
+              f"\n   多 n={q['long']['n']} PF={q['long']['pf']:.2f} | 空 n={q['short']['n']} PF={q['short']['pf']:.2f} | 不清理影線 PF={q['raw_wicks']['pf']:.2f}"
+              f"\n   各半年 " + "  ".join(f"{h}:{v['pf']:.2f}(n{v['n']})" for h, v in q["halves"].items()))
+    with open(os.path.join(OUT, "regime_check.json"), "w", encoding="utf-8") as f:
+        json.dump(res, f, ensure_ascii=False, indent=1, default=float)
+
+
 def selftest():
     ok = []
 
@@ -427,4 +468,4 @@ def selftest():
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
-    sys.exit(selftest() if "--selftest" in sys.argv else (run() if "--run" in sys.argv else print(__doc__)))
+    sys.exit(selftest() if "--selftest" in sys.argv else regime() if "--regime" in sys.argv else (run() if "--run" in sys.argv else print(__doc__)))
