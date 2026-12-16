@@ -20,6 +20,7 @@ RESEARCH_MODULES = (
     "hourly_panel.py", "hourly_lab.py",
     "hypo_lab.py",
     "grid_lab.py",
+    "soxl_lab.py", "soxl_lab2.py",
 )
 
 

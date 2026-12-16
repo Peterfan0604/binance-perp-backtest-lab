@@ -148,17 +148,21 @@ def seg(tr, a, b):
 
 
 def pack_seg(tr):
-    return dict(base=L.stats(tr), stress=L.stats(tr, "stress"), breakeven_rt=breakeven(tr),
-                long=L.stats(tr[tr.side > 0]), short=L.stats(tr[tr.side < 0]))
+    known = not (tr.side == 0).any()
+    top3 = tr.drop(tr.gross.nlargest(3).index)
+    return dict(base=L.stats(tr), stress=L.stats(tr, "stress"), breakeven_rt=breakeven(tr), stops_side_unknown=int((tr.side == 0).sum()),
+                long=L.stats(tr[tr.side > 0]) if known else None, short=L.stats(tr[tr.side < 0]) if known else None,
+                pf_by_rt_cost={f"{c:.2%}": L.pf(tr.gross - tr.fund - c) for c in (.0014, .0020, .0025, .0030)}, pf_drop_top3=L.stats(top3).get("pf"))
 
 
 def line(n, s):
     b = s["base"]
     if not b["n"]:
         return f"  {n}: n=0"
-    f = lambda q: f"{q['pf']:.2f}(n{q['n']})" if q["n"] else "-"
+    f = lambda q: "不拆" if q is None else f"{q['pf']:.2f}(n{q['n']})" if q["n"] else "-"
     return (f"  {n}: n={b['n']:4d} PF={b['pf']:.2f} 壓力PF={s['stress']['pf']:.2f} 勝率={b['win']:.0%} 每筆={b['mean']:+.3%} 總和={b['total']:+.0%} "
-            f"回撤={b['mdd']:.0%} 最差={b['worst']:+.1%} 去頂5%={b['pf_trim']:.2f} 兩平成本={s['breakeven_rt']:.2%} 多={f(s['long'])} 空={f(s['short'])}")
+            f"回撤={b['mdd']:.0%} 最差={b['worst']:+.1%} 去頂5%={b['pf_trim']:.2f} 兩平成本={s['breakeven_rt']:.2%} 多={f(s['long'])} 空={f(s['short'])} 去頂3筆={s['pf_drop_top3']:.2f}"
+            f"\n      來回成本→PF " + " ".join(f"{a}:{v:.2f}" for a, v in s["pf_by_rt_cost"].items()))
 
 
 def run():
@@ -168,6 +172,7 @@ def run():
     main = seg(t, *SEG_B1[0][1:]); bt = boot(main)
     hit = all(q["base"]["pf"] > 1 for q in S.values()) and S["主檢驗"]["stress"]["pf"] > 1
     ev = hit and bt["p_one_sided"] < .05 / N_TRIED and bt["pf95"][0] > 1
+    inseg = pd.concat([seg(t, a, b) for _, a, b in SEG_B1] + [pp], ignore_index=True)
     yr = lambda q: {int(y): (len(g), round(L.pf(L.net(g, "base")), 2)) for y, g in q.groupby(pd.to_datetime(q.day).dt.year)}
     nb = {}
     for k, lk in ((.75, 14), (1.25, 14), (1.5, 14), (1.0, 7), (1.0, 21), (1.0, 28)):
@@ -177,11 +182,11 @@ def run():
     for tk in REPL:
         x = pd.read_csv(os.path.join(SRC, f"yf_{tk}_1d.csv")); x.index = L.ny(x.ts, "s").dt.date
         q = b1_daily(x); rp[tk] = {n: {c: L.stats(seg(q, a, b), c)["pf"] for c in L.COST} for n, a, b in SEG_B1}
-    res["B1"] = dict(reached_target=bool(hit), statistical_evidence=bool(ev), main_boot=bt, segments=S, by_year=yr(t), neighbours=nb, replication=rp)
+    res["B1"] = dict(reached_target=bool(hit), statistical_evidence=bool(ev), main_boot=bt, segments=S, by_year=yr(inseg), neighbours=nb, replication=rp)
     print(f"== B1 觸帶突破  達標={hit} 統計證據={ev}  主檢驗 p={bt['p_one_sided']:.4f} PF95%=[{bt['pf95'][0]:.2f},{bt['pf95'][1]:.2f}]")
     for n, s in S.items():
         print(line(n, s))
-    print("  逐年:", " ".join(f"{y}:{v[1]}" for y, v in yr(t).items()))
+    print("  逐年:", " ".join(f"{y}:{v[1]}" for y, v in yr(inseg).items()))
     for n, v in nb.items():
         print(f"  鄰近 {n}: " + " ".join(f"{a}={b:.2f}" for a, b in v.items()))
     for n, v in rp.items():
@@ -286,7 +291,7 @@ def selftest():
     for _ in range(60):
         x = rng.normal(L.COST["base"], .03, 300); ps.append(boot(pd.DataFrame(dict(day=range(300), gross=x, fund=0.0)), reps=1000)["p_one_sided"])
     chk(f"拔靴 p:無優勢時 p<0.05 比例 {np.mean(np.array(ps) < .05):.0%}", np.mean(np.array(ps) < .05) <= .15)
-    print(f"{sum(ok)}/{len(ok)}")
+    print(f"soxl_lab2: {sum(ok)}/{len(ok)} 通過")
     return 0 if all(ok) else 1
 
 

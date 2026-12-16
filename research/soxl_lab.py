@@ -462,7 +462,7 @@ def selftest():
     S = synth(300); S["C"][:, 6] = S["O"][:, 6] * (1 + .01 * np.sign(S["O"][:, 6] / S["pc"] - 1))
     q = sim_intraday(S, "I1", z)
     chk("I1:植入尾盤動能時能測到", pf(net(q, "base")) > 5 and rot_p(q, S["O"], S["C"])[0] < .01)
-    print(f"{sum(ok)}/{len(ok)}")
+    print(f"soxl_lab: {sum(ok)}/{len(ok)} 通過")
     return 0 if all(ok) else 1
 
 
