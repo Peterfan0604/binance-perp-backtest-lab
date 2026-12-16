@@ -21,7 +21,7 @@ M = [
 ("撤不掉也收工", "if not left and all(", "if all("),
 ("掛單前不掃殘留", "    if not _sweep(ctx, api):\n        return  ", "    if False:\n        return  "),
 ("多出的部位不接手", "            else:                                                 # 有成交沒記到帳 → 當成進場接手\n", "            elif False:\n"),
-("查不到的單重複計入", 'max(0.0, round(q - d["own"][o["side"]]["qty"], 8))', "q"),
+("查不到的單重複計入", 'round(q - d["own"][o["side"]]["qty"], 8)', "round(q, 8)"),
 ("平倉送帳上數量而非實際", 'min(d["own"][s]["qty"], pos[s][0]) or d["own"][s]["qty"]', 'd["own"][s]["qty"]'),
 ("連線中斷當成確定被拒", 'return "rate-gate cooldown" in str(err) or pt_guards.classify_order_error(err) == "TRANSIENT"', "return True"),
 ("結果未知代碼當成被拒", "return code not in UNSURE_CODES", "return True"),
@@ -100,7 +100,7 @@ def one(k):
         res = "抓到:逾時"
     shutil.rmtree(d, ignore_errors=True)
     return name, res
-with cf.ThreadPoolExecutor(8) as ex:
+with cf.ThreadPoolExecutor(4) as ex:
     R = list(ex.map(one, range(len(M))))
 for n, r in R: print(f"{r[:70]:<72} {n}")
 print("存活", sum("★" in r or "PATTERN" in r for _, r in R), "/", len(R))
