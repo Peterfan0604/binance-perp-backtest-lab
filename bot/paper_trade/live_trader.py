@@ -36,6 +36,7 @@ import pt_guards
 import pt_userstream
 import pt_wsklines
 import pt_rategate
+import soxl_b1
 import listing_short
 CONFIG_INI = os.path.join(ROOT, "config.ini")
 LOG_DIR = os.path.join(ROOT, "logs")
@@ -957,8 +958,15 @@ def load_state(path):
 
 def save_state(path, st):
     os.makedirs(LOG_DIR, exist_ok=True)
-    json.dump(st, open(path + ".tmp", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-    os.replace(path + ".tmp", path)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=2)
+    for k in range(10):
+        try:
+            return os.replace(path + ".tmp", path)
+        except PermissionError:
+            if k == 9:
+                raise
+            time.sleep(0.2)
 
 
 def _md5_file(path):
@@ -1100,6 +1108,12 @@ def _startup_reconcile(bx, st, specs, guards, mode, emit, webhook):
         if _ls_view:
             _rsyms = _rsyms | {v["symbol"] for v in _ls_view.values()}
         algo_map = {sym: bx.open_algos(sym) for sym in _rsyms}
+        _b1_view = soxl_b1.reconcile_view(st) if _b1_active(guards, mode, st) else {}
+        if _b1_view:
+            if soxl_b1.SYM in algo_map:
+                _mine = soxl_b1.own_client_ids(st)
+                algo_map[soxl_b1.SYM] = [a for a in algo_map[soxl_b1.SYM] if a.get("clientAlgoId") not in _mine]
+            _ls_view = {**_ls_view, **_b1_view}
         rec = pt_guards.reconcile_positions({**st.get("pos", {}), **_ls_view} if _ls_view else st.get("pos", {}),
                                             live_rows, algo_map)
         emit({"type": "startup_reconcile", **rec})
@@ -1392,7 +1406,22 @@ def _bootstrap(specs, mode, webhook, key, secret, portfolio_path, acct_tag="", r
     err_throttle = pt_guards.ErrThrottle(_ets) if _ets > 0 else None
     slip_map = _load_paper_slip_table(guards, mode, emit)
 
-    _init_equity_baseline(bx, st, mode, emit, webhook)
+    _n = 0
+    while True:
+        try:
+            _init_equity_baseline(bx, st, mode, emit, webhook)
+            break
+        except Exception as _e:
+            _n += 1
+            _held = (st.get("b1") or {}).get("day")
+            if not _b1_active(guards, mode, st) or _n >= 12 and not _held:
+                raise
+            print(f"  [equity] 開機讀帳戶失敗(第 {_n} 次),10 秒後重試:{type(_e).__name__}: {str(_e)[:120]}")
+            if _n == 1:
+                _startup_clock_check(bx, guards, mode, emit, webhook)
+            elif _n == 12:
+                discord_push(webhook, "[SOXL B1] ⚠️ 重新啟動後一直讀不到帳戶,還有掛單或部位沒人管,持續重試中,請檢查網路")
+            time.sleep(10)
     _startup_clock_check(bx, guards, mode, emit, webhook)
     _rec = _startup_reconcile(bx, st, specs, guards, mode, emit, webhook)
     _adopt_legacy_algos(bx, st, guards, mode, emit, _rec, filt)
@@ -2528,7 +2557,7 @@ def _ls_active(guards, mode, st):
 
 def _ls_pos_view(st):
     try:
-        return listing_short.position_view(st)
+        return {**listing_short.position_view(st), **soxl_b1.position_view(st)}
     except Exception:
         return {}
 
@@ -2544,9 +2573,9 @@ def _ls_bot_day_add(ctx, pnl, day_key=None):
     return True, bd.get("key")
 
 
-def _ls_stats_event(ctx, kind, pnl=0.0, fund_usdt=0.0):
+def _ls_stats_event(ctx, kind, pnl=0.0, fund_usdt=0.0, tag=listing_short.LANE_TAG):
     s = ctx.st.setdefault("stats", {}).setdefault(
-        listing_short.LANE_TAG, {"closed": 0, "wins": 0, "losses": 0, "realized": 0.0, "funding": 0.0})
+        tag, {"closed": 0, "wins": 0, "losses": 0, "realized": 0.0, "funding": 0.0})
 
     def _dec(k):
         if int(s.get(k, 0) or 0) > 0:
@@ -2584,6 +2613,29 @@ def _ls_api():
         bot_day_add=_ls_bot_day_add, stats_event=_ls_stats_event)
 
 
+def _b1_active(guards, mode, st):
+    return soxl_b1.flag_on(guards, mode) or (mode == "real" and soxl_b1.needs_tick(st))
+
+
+def _b1_api():
+    api = _ls_api()
+    api.ENTRY_DEADLINE_S = ENTRY_DEADLINE_S
+    api.stats_event = lambda ctx, kind, pnl=0.0, fund=0.0: _ls_stats_event(ctx, kind, pnl, fund, tag=soxl_b1.LANE_TAG)
+    return api
+
+
+def _sleep_s(ctxs, interval_s):
+    s = interval_s
+    for ctx in ctxs:
+        try:
+            if _b1_active(ctx.guards, ctx.mode, ctx.st):
+                slow = bool(ctx.st.get("settle_pending") or (ctx.st.get("ls") or {}).get("algo_cleanup"))
+                s = min(s, soxl_b1.next_wake_s(ctx.st, ctx.guards, ctx.mode, _srv_now_ms(ctx.bx), interval_s, slow))
+        except Exception:
+            pass
+    return s
+
+
 def _write_heartbeat(ctx, diag):
     try:
         st = ctx.st
@@ -2609,6 +2661,7 @@ def _write_heartbeat(ctx, diag):
               "scoreboard": sb,
               "lanes": diag,
               **({"listing_short": ctx.ls_diag} if getattr(ctx, "ls_diag", None) is not None else {}),
+              **({"soxl_b1": ctx.b1_diag} if getattr(ctx, "b1_diag", None) is not None else {}),
               "fingerprint": ctx.fp}
         json.dump(hb, open(ctx.hb_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
     except Exception:
@@ -2642,6 +2695,12 @@ def _print_proof_of_life(ctx, diag):
         _lsd = getattr(ctx, "ls_diag", None)
         if _lsd is not None:
             line += f" | 新上市做空 {len(_lsd.get('open') or [])} 倉/觀察 {len(_lsd.get('watch') or [])}"
+        _b1d = getattr(ctx, "b1_diag", None)
+        if _b1d is not None:
+            _day = _b1d.get("day")
+            _held = [s for s, g in ((_day or {}).get("own") or {}).items() if g["qty"] > 0]
+            line += " | SOXL B1 " + ("持倉 " + "/".join(_held) if _held else
+                                     f"已掛單 {_day['U']}/{_day['L']}" if _day else f"待機(上次 {_b1d.get('last_day')} {_b1d.get('last_result')})")
         print(line, flush=True)
     except Exception:
         pass
@@ -2673,6 +2732,14 @@ def _tick(ctx):
                 print(f"[{listing_short.LANE_TAG}] err {type(e).__name__}: {e}")
     elif getattr(ctx, "ls_diag", None) is not None:
         ctx.ls_diag = None
+    if _b1_active(ctx.guards, ctx.mode, ctx.st):
+        try:
+            soxl_b1.tick(ctx, _b1_api())
+        except Exception as e:
+            if _emit_throttled(ctx, {"type": "error", "lane": soxl_b1.LANE_TAG, "err": f"{type(e).__name__}: {e}"}):
+                print(f"[{soxl_b1.LANE_TAG}] err {type(e).__name__}: {e}")
+    elif getattr(ctx, "b1_diag", None) is not None:
+        ctx.b1_diag = None
     _refresh_equity_paper(ctx, diag)
     _write_heartbeat(ctx, diag)
     save_state(ctx.state_path, ctx.st)
@@ -2718,7 +2785,7 @@ def run(specs, mode, webhook, key, secret, interval_s=60, portfolio_path=None, a
             try:
                 _tick(ctx)
             except Exception as e:
-                if not multi:
+                if not multi and not _b1_active(ctx.guards, ctx.mode, ctx.st):
                     raise
                 _atag = ctx.acct_tag or "main"
                 print(f"[{_atag}] tick err {type(e).__name__}: {e}")
@@ -2734,7 +2801,7 @@ def run(specs, mode, webhook, key, secret, interval_s=60, portfolio_path=None, a
             if getattr(ctx, "tick_err_pushed", False):
                 ctx.tick_err_pushed = False
                 discord_push(ctx.webhook, f"🟢 [{ctx.acct_tag or 'main'}] tick 已恢復")
-        time.sleep(interval_s)
+        time.sleep(_sleep_s(ctxs, interval_s))
 
 
 def _read_bot_command(cmd_path):
