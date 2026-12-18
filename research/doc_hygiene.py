@@ -11,9 +11,11 @@ STATE_KEYS_V2 = {'schema_version','schema_rules','project','coupled_executor','c
                  'runs','iterations','notes'}
 
 def check_devlog_budget(nbytes, n_iters):
-    if nbytes > DEVLOG_BYTE_BUDGET or n_iters > DEVLOG_ITER_BUDGET:
-        return ('WARN', 'active DEVLOG %dB/%d 趟 超出預算(%dB/%d 趟)→ 依 DEVLOG 維護紀律⑤ 刪最舊條目(留在 git)'
-                % (nbytes, n_iters, DEVLOG_BYTE_BUDGET, DEVLOG_ITER_BUDGET))
+    if n_iters > DEVLOG_ITER_BUDGET:
+        return ('WARN', 'DEVLOG %d 趟,超過 %d 趟 → 依維護紀律⑤ 刪最舊條目(留在 git)' % (n_iters, DEVLOG_ITER_BUDGET))
+    if nbytes > DEVLOG_BYTE_BUDGET:
+        return ('WARN', 'DEVLOG %dB,超過 %dB,但條目只有 %d 趟 → 不要再刪條目;多半是待改進池太長,清不清 done 項由使用者決定'
+                % (nbytes, DEVLOG_BYTE_BUDGET, n_iters))
     return ('OK', 'active %dB / %d 趟' % (nbytes, n_iters))
 
 def check_pool_singleton(n_canonical, n_legacy_pool):
@@ -104,6 +106,8 @@ def selftest():
     cases = [
         (check_devlog_budget(1000, 3)[0], 'OK'), (check_devlog_budget(90*1024, 3)[0], 'WARN'),
         (check_devlog_budget(1000, 16)[0], 'WARN'),
+        ('刪最舊條目' in check_devlog_budget(90*1024, 16)[1], True),
+        ('不要再刪條目' in check_devlog_budget(90*1024, 15)[1], True),
         (check_pool_singleton(1, 0)[0], 'OK'), (check_pool_singleton(0, 0)[0], 'WARN'),
         (check_pool_singleton(1, 2)[0], 'WARN'), (check_pool_singleton(2, 0)[0], 'WARN'),
         (check_state_keys(list(STATE_KEYS_V2))[0], 'OK'),
