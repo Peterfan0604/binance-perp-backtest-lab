@@ -12,7 +12,7 @@ STATE_KEYS_V2 = {'schema_version','schema_rules','project','coupled_executor','c
 
 def check_devlog_budget(nbytes, n_iters):
     if nbytes > DEVLOG_BYTE_BUDGET or n_iters > DEVLOG_ITER_BUDGET:
-        return ('WARN', 'active DEVLOG %dB/%d 趟 超出預算(%dB/%d 趟)→ 依紀律歸檔最舊一半'
+        return ('WARN', 'active DEVLOG %dB/%d 趟 超出預算(%dB/%d 趟)→ 依 DEVLOG 維護紀律⑤ 刪最舊條目(留在 git)'
                 % (nbytes, n_iters, DEVLOG_BYTE_BUDGET, DEVLOG_ITER_BUDGET))
     return ('OK', 'active %dB / %d 趟' % (nbytes, n_iters))
 
@@ -32,7 +32,7 @@ def check_state_keys(keys):
 def check_root_baks(names):
     off = sorted(n for n in names if re.search(r'\bbak\b|\.bak|iter\d+bak', n))
     if off:
-        return ('WARN', '根目錄殘留備份(應在 backups/):%s' % off[:5])
+        return ('WARN', '根目錄殘留備份(git 已取代;沒進版控的放 backups/):%s' % off[:5])
     return ('OK', '根目錄無散落備份')
 
 def classify(statuses):
@@ -59,8 +59,6 @@ def gather(root=ROOT):
     def alerts():
         s = open(os.path.join(root, 'DEVLOG.md'), encoding='utf-8').read()
         return ('OK','Standing Alerts 區存在') if '## Standing Alerts' in s else ('WARN','缺 Standing Alerts 區')
-    def archive():
-        return ('OK','歸檔存在') if [f for f in os.listdir(root) if f.startswith('DEVLOG_archive')] else ('WARN','無 DEVLOG_archive_*')
     def state():
         d = json.load(open(os.path.join(root, 'iteration_state.json'), encoding='utf-8'))
         if d.get('schema_version') != 2:
@@ -84,7 +82,7 @@ def gather(root=ROOT):
             return ('WARN', '缺 research_out/report_index.md(可 --write-index 生成)')
         return ('OK','索引含最新報告') if reps[-1] in open(ip, encoding='utf-8').read() else ('WARN','report_index.md 未含最新報告 %s(可 --write-index)' % reps[-1])
     for nm, fn in [('devlog_budget',devlog),('pool_singleton',pool),('standing_alerts',alerts),
-                   ('archive',archive),('state_schema',state),('run_in_progress',rip),
+                   ('state_schema',state),('run_in_progress',rip),
                    ('root_baks',baks),('report_index',index)]:
         add(nm, fn)
     return res
