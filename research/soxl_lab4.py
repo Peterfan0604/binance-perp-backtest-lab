@@ -87,9 +87,13 @@ def ci(v, reps=10000, seed=5):
     return dict(lo=float(np.quantile(g, .025)), hi=float(np.quantile(g, .975)), p_ge2=float((g >= 2).mean()), p_gt1=float((g > 1).mean()))
 
 
+def pools(f):
+    return [(s, np.flatnonzero(TREND["200"][q](f).fillna(False).to_numpy(bool)[:len(f) - MH])) for q, s in enumerate((1, -1))]
+
+
 def timing_null(f, key, tr, reps=3000, seed=7):
     px, day = f.px.to_numpy(float), f.index.to_numpy(); rng = np.random.default_rng(seed); real, v = L.pf(tr.net), []
-    legs_ = [(s, np.flatnonzero(TREND["200"][q](f).fillna(False).to_numpy(bool)[:len(f) - MH]), tr.hold[tr.side == s].to_numpy()) for q, s in enumerate((1, -1))]
+    legs_ = [(s, q, tr.hold[tr.side == s].to_numpy()) for s, q in pools(f)]
     for _ in range(reps):
         w = []
         for s, pool, h in legs_:
@@ -218,26 +222,38 @@ def pnl(f, lg, px=None):
     return np.concatenate(out)
 
 
-def noisy(f, close, reps=300, seed=1, sd_sig=.0022, sd_fill=.0020):
-    c0 = close.to_numpy(float); n = len(c0); s = pd.Series(c0); d = s.diff(); u, v = (q.ewm(alpha=.5, adjust=False).mean().shift(1).to_numpy() for q in (d.clip(lower=0), -d.clip(upper=0)))
+def seen(close):
+    c0 = close.to_numpy(float); s = pd.Series(c0); d = s.diff(); u, v = (q.ewm(alpha=.5, adjust=False).mean().shift(1).to_numpy() for q in (d.clip(lower=0), -d.clip(upper=0)))
     lr = np.log(s).diff(); a19, q19 = lr.rolling(19).sum().shift(1).to_numpy(), (lr ** 2).rolling(19).sum().shift(1).to_numpy(); s4, s199 = s.rolling(4).sum().shift(1).to_numpy(), s.rolling(199).sum().shift(1).to_numpy()
-    p1, p3, loc, rng, out = s.shift(1).to_numpy(), s.shift(3).to_numpy(), close.index.get_indexer(f.index), np.random.default_rng(seed), {"C": [], "R": []}
+    prior = (s.shift(1).to_numpy(), s.shift(3).to_numpy(), u, v, a19, q19, s4, s199)
+
+    def g(c, k=slice(None)):
+        p1, p3, u, v, a19, q19, s4, s199 = (z[k] for z in prior)
+        up, dn = .5 * np.clip(c - p1, 0, None) + .5 * u, .5 * np.clip(p1 - c, 0, None) + .5 * v; x = np.log(c / p1)
+        return pd.DataFrame(dict(c=c, rsi2=100 - 100 / (1 + up / np.maximum(dn, 1e-12)), sma5=(s4 + c) / 5, sma200=(s199 + c) / 200, z3=np.log(c / p3) / np.sqrt(3 * (q19 + x * x - (a19 + x) ** 2 / 20) / 19)), index=close.index if isinstance(k, slice) else None)
+    return g
+
+
+def noisy(f, close, reps=300, seed=1, sd_sig=.0022, sd_fill=.0020):
+    c0, look, loc, rng, out = close.to_numpy(float), seen(close), close.index.get_indexer(f.index), np.random.default_rng(seed), {"C": [], "R": []}
     for _ in range(reps):
-        c = c0 * (1 + rng.normal(0, sd_sig, n)); up, dn = .5 * np.clip(c - p1, 0, None) + .5 * u, .5 * np.clip(p1 - c, 0, None) + .5 * v; x = np.log(c / p1)
-        g = pd.DataFrame(dict(c=c, rsi2=100 - 100 / (1 + up / np.maximum(dn, 1e-12)), sma5=(s4 + c) / 5, sma200=(s199 + c) / 200, z3=np.log(c / p3) / np.sqrt(3 * (q19 + x * x - (a19 + x) ** 2 / 20) / 19)), index=close.index).iloc[loc]
-        px = f.px.to_numpy(float) * (1 + rng.normal(0, sd_fill, len(f)))
+        g = look(c0 * (1 + rng.normal(0, sd_sig, len(c0)))).iloc[loc]; px = f.px.to_numpy(float) * (1 + rng.normal(0, sd_fill, len(f)))
         for k, key in (("C", C), ("R", R)):
             out[k].append(L.pf(pnl(g, legs(g, key), px)))
     return {k: dict(median=float(np.median(v)), lo=float(np.quantile(v, .1)), hi=float(np.quantile(v, .9)), ge2=float(np.mean(np.array(v) >= 2))) for k, v in out.items()}
 
 
+def drop_best(net):
+    s = np.sort(net); return [L.pf(s[:-2]), L.pf(s[:-5])]
+
+
 def stress():
     fr = frames(); full = [G.rd("^SOX").close, G.rd("SOXX").close]; seg = ("1994–2010", "2010–2026"); res = {}
     for nm, key, osc, thr, near in (("C", C, "rsi", 5, (4, 5, 6)), ("R", R, "z", 1.25, (1.1, 1.25, 1.4))):
-        b = book(fr, key); x = b[b.i >= len(fr[0])]; y = x.day.dt.year; s = np.sort(x.net); w = lambda m: [L.pf(x.net[m]), int(m.sum())]; r = res[nm] = {}
+        b = book(fr, key); x = b[b.i >= len(fr[0])]; y = x.day.dt.year; w = lambda m: [L.pf(x.net[m]), int(m.sum())]; r = res[nm] = {}
         r["2010 年後分期"] = {f"{a}–{z}": w((y >= a) & (y <= z)) for a, z in ((2010, 2014), (2015, 2019), (2020, 2026), (2015, 2026), (2018, 2026))}
         r["2015 年後多 / 空"] = [w((y >= 2015) & (x.side == q)) for q in (1, -1)]
-        r["跌破 2 的額外來回成本"] = float(next((c for c in np.arange(0, .05, .0001) if L.pf(x.net - c) < 2), np.nan)); r["去掉最好 2 / 5 筆"] = [L.pf(s[:-2]), L.pf(s[:-5])]
+        r["跌破 2 的額外來回成本"] = float(next((c for c in np.arange(0, .05, .0001) if L.pf(x.net - c) < 2), np.nan)); r["去掉最好 2 / 5 筆"] = drop_best(x.net)
         r["門檻"] = {str(t): L.pf(variant(fr[1], full[1], osc, t, 200, 5)) for t in ((3, 4, 4.5, 5, 5.5, 6, 7, 8, 10) if osc == "rsi" else (1, 1.1, 1.2, 1.25, 1.3, 1.4, 1.5, 1.75))}
         r["出場均線"] = {str(e): L.pf(variant(fr[1], full[1], osc, thr, 200, e)) for e in (3, 4, 5, 6, 7, 8, 10)}
         r["緊鄰 27 格"] = {q: dict(median=float(np.median(v)), min=float(v.min()), max=float(v.max()), ge2=int((v >= 2).sum())) for q, f, c in zip(seg, fr, full) for v in [np.array([L.pf(variant(f, c, osc, t, m, e)) for t in near for m in (150, 200, 250) for e in (4, 5, 6)])]}
@@ -249,11 +265,19 @@ def stress():
     save("g9d_stress.json", res)
 
 
+def est_soxx(prev_x, prev_l, p):
+    return prev_x * (1 + (p / prev_l - 1) / 3)
+
+
+def real_fund(d, t, fund, s):
+    return [fund(d.t.iloc[i] / 1000, d.t.iloc[i + h] / 1000, s) for i, h in zip(t.row, t.hold)]
+
+
 def perp():
     k = pd.read_pickle(os.path.join(G.DIR, "perp_SOXLUSDT_1m.pkl")); y, x = G.rd("SOXL").close, G.rd("SOXX").close
     ft, fr = np.loadtxt(os.path.join(G.DIR, "funding_SOXLUSDT.csv"), delimiter=",", skiprows=1, unpack=True); fund = L.fund_real(ft, fr)
-    d = G.perp_days(k, {pd.Timestamp("2026-11-27")}); d = d[d.index.isin(y.index)]
-    est = x.shift(1).reindex(d.index) * (1 + (d.p / y.shift(1).reindex(d.index) - 1) / 3)
+    d = G.perp_days(k, {pd.Timestamp(q) for q in G.L2.half_days(pd.to_datetime(k.open_time.iloc[[0, -1]], unit="ms"))}); d = d[d.index.isin(y.index)]
+    est = est_soxx(x.shift(1).reindex(d.index), y.shift(1).reindex(d.index), d.p)
     rows = []
     for t in d.index:
         h = pd.concat([x[x.index < t], pd.Series([est[t]], index=[t])]).iloc[-600:]; u = more(G.feats(h, h, h, h, h * np.nan)).iloc[-1]; rows.append(u)
@@ -266,7 +290,7 @@ def perp():
             for s, e, z, mh in legs(f, key):
                 t = G.sim(f.assign(px=col), e, z, maxhold=mh, side=s)
                 if len(t):
-                    t["fund"] = [fund(d.t.iloc[i] / 1000, d.t.iloc[i + h] / 1000, s) for i, h in zip(t.row, t.hold)]; T.append(t)
+                    t["fund"] = real_fund(d, t, fund, s); T.append(t)
             t = pd.concat(T).sort_values("day").assign(net=lambda q: L.net(q, "base")); res[f"{nm} {lab}"] = dict(n=len(t), pf=L.pf(t.net), total=float(t.net.sum()), agree=agree)
             print(f"  {nm} @{lab}: n={len(t)} PF={L.pf(t.net):.2f} 合計 {t.net.sum():+.1%} 訊號與官方收盤一致 多 {agree[0]:.1%} / 空 {agree[1]:.1%}")
             if lab == "15:59":
@@ -289,15 +313,10 @@ def external():
 
 
 def levels(close):
-    p0 = close.iloc[-1]; g = p0 * (1 + np.arange(-.25, .2501, .0005)); h = close.iloc[-260:].to_numpy(); hit = {k: [] for k in ("C多", "R多", "C空", "R空")}
-    for p in g:
-        u = more(G.feats(*[pd.Series(np.r_[h, p])] * 4, pd.Series(np.nan, index=range(len(h) + 1)))).iloc[-1:]
-        for nm, key in (("C", C), ("R", R)):
-            for s, e, _, _ in legs(u, key):
-                if bool(e.iloc[0]):
-                    hit[nm + ("多" if s > 0 else "空")].append(p)
+    p0 = close.iloc[-1]; g = p0 * (1 + np.arange(-.25, .2501, .0005)); u = seen(pd.Series(np.r_[close.iloc[-260:], p0]))(g, -1)
+    hit = {nm + ("多" if s > 0 else "空"): g[e.to_numpy(bool)] for nm, key in (("C", C), ("R", R)) for s, e, _, _ in legs(u, key)}
     r = dict(last=float(p0), sma200=float(close.iloc[-200:].mean()), exit=float(close.iloc[-4:].mean()))
-    r.update({k: ((max(v) if "多" in k else min(v)) if v else None, (min(v) if "多" in k else max(v)) if v else None) for k, v in hit.items()})
+    r.update({k: ((float(v.max()), float(v.min())) if "多" in k else (float(v.min()), float(v.max()))) if len(v) else (None, None) for k, v in hit.items()})
     return r
 
 
@@ -313,17 +332,28 @@ def holding(close):
     return out
 
 
+def close_hour(day):
+    return 13 if day in G.L2.half_days([pd.Timestamp(day)]) else 16
+
+
+def next_close(now):
+    d = now.date()
+    while d.weekday() > 4 or (d == now.date() and now.hour >= close_hour(d)):
+        d = (pd.Timestamp(d) + pd.Timedelta(days=1)).date()
+    return d, close_hour(d)
+
+
 def signal():
     import time
 
     import soxl_fetch
     x = soxl_fetch.yahoo("SOXX", "1d", period1=int(time.time()) - 500 * 86400, period2=int(time.time())); day = L.ny(x.ts, "s").dt.date; now = pd.Timestamp.now(tz=L.NY)
     c = pd.Series(x.close.to_numpy(float), index=day)
-    if c.index[-1] == now.date() and now.hour < 16:
+    if c.index[-1] == now.date() and now.hour < close_hour(now.date()):
         print(f"今天盤中 SOXX {c.iloc[-1]:.2f}(還沒收盤,只當參考)"); c = c.iloc[:-1]
     r = levels(c); p = r["last"]; w = lambda v: f"{v:.2f}(SOXX {v / p - 1:+.1%}、SOXL 約 {3 * (v / p - 1):+.0%})"
     print(f"SOXX {c.index[-1]} 收盤 {p:.2f},SMA200 {r['sma200']:.2f} → 目前在{'上方,只可能做多' if p > r['sma200'] else '下方,只可能做空'}")
-    print("下一個收盤(紐約 15:59 判斷)的觸發價:")
+    d, h = next_close(now); print(f"下一個收盤的觸發價({d} 紐約 {h - 1}:59 判斷{',這天是半日市' if h == 13 else ''};遇休市順延):")
     for k, n in (("C多", "C 做多:收盤 ≤"), ("R多", "R 做多:收盤 ≤"), ("C空", "C 做空:收盤 ≥"), ("R空", "R 做空:收盤 ≥")):
         print(f"  {n} " + (w(r[k][0]) + f";有效範圍到 {r[k][1]:.2f}" if r[k][0] else "±25% 內不會觸發"))
     print(f"  已有部位的出場線:多單收盤 > {r['exit']:.2f}、空單收盤 < {r['exit']:.2f}(或滿 10 個交易日)")
@@ -352,6 +382,21 @@ def selftest():
     sd = np.std(lg[i - 20:i], ddof=1); r = w.iloc[i]
     chk("指標手算:SMA5 / 50 / 200、RSI2 遞迴、z3 / z5、10 日高、20 日低", np.allclose([r.sma5, r.sma50, r.sma200, r.rsi2, r.z3, r.z5, r.hh10, r.ll20],
         [a[i - 4:i + 1].mean(), a[i - 49:i + 1].mean(), a[i - 199:i + 1].mean(), 100 - 100 / (1 + u / v), np.log(a[i] / a[i - 3]) / (sd * 3 ** .5), np.log(a[i] / a[i - 5]) / (sd * 5 ** .5), a[i - 9:i + 1].max(), a[i - 19:i + 1].min()], rtol=1e-9))
+    spec = {"rsi5": ("rsi2<5", "rsi2>95"), "rsi10": ("rsi2<10", "rsi2>90"), "ibs10": ("ibs<.1", "ibs>.9"), "ibs20": ("ibs<.2", "ibs>.8"), "z3": ("z3<-1.25", "z3>1.25"), "z5": ("z5<-1.5", "z5>1.5"), "3d": ("run<=-3", "run>=3"),
+            "hl10": ("c<=ll10", "c>=hh10"), "hl20": ("c<=ll20", "c>=hh20"), "200": ("c>sma200", "c<sma200"), "200&50": ("c>sma200 and c<sma50", "c<sma200 and c>sma50"),
+            "sma5": ("c>sma5", "c<sma5"), "rsi50": ("rsi2>50", "rsi2<50"), "rsi70": ("rsi2>70", "rsi2<30"), "flip": ("r1>0", "r1<0")}; u = w.iloc[250:]
+    chk("家族三張表逐條對照文字定義(9 訊號、2 趨勢、8 出場,多空各一),而且每條都真的會發生", set(OSC) | set(TREND) | {k for k in EXIT if EXIT[k][0]} == set(spec) and all((t[q](u) == u.eval(spec[k][q])).all() and t[q](u).any() for T in (OSC, TREND, EXIT) for k, t in T.items() if k in spec for q in (0, 1))
+        and [EXIT[k][2] for k in ("sma5", "rsi50", "rsi70", "flip", "h1", "h3", "h5", "h10")] == [10, 10, 10, 10, 1, 3, 5, 10] and all(EXIT[k][0] is None and EXIT[k][1] is None for k in ("h1", "h3", "h5", "h10")))
+    chk("兩段資料不重疊、封存段止於 SOXL 上市前一天", G.SEALED == ("1994-05-04", "2010-03-10") and G.SEEN[0] == "2010-03-11")
+    z = pools(w); gap = (w.c - w.sma200).to_numpy(); chk("時機對照:多只抽 SMA200 上、空只抽下,且後面還有 10 天", all(len(i) > 100 and (np.sign(gap[i]) == s).all() and i.max() < len(w) - 10 for s, i in z) and [s for s, _ in z] == [1, -1])
+    v = np.sin(np.arange(60) * 1.7) * .05 + .004; x = v[np.random.default_rng(5).integers(0, 60, (10000, 60))]; d = np.array([L.pf(q) for q in x]); q = ci(v)
+    chk("95% 區間 = 重抽 PF 的 2.5 / 97.5 百分位;P(PF ≥ 2)", np.allclose([q["lo"], q["hi"]], np.percentile(d, [2.5, 97.5])) and abs(q["p_ge2"] - np.mean(d >= 2)) < 1e-12)
+    ft = L.fund_real(np.array([50., 150.]) * 1000, np.array([.001, .002])); d, t = pd.DataFrame(dict(t=[0, 100000, 200000])), pd.DataFrame(dict(row=[0, 1], hold=[2, 1]))
+    chk("永續推估:SOXL +3% → SOXX +1%;資金費率為正時多付、空收", abs(est_soxx(100., 50., 51.5) - 101) < 1e-12 and np.allclose(real_fund(d, t, ft, 1), [.003, .002]) and np.allclose(real_fund(d, t, ft, -1), [-.003, -.002]))
+    chk("去掉最好 2 / 5 筆", np.allclose(drop_best([.01, .02, .03, .04, .5, .6, -.1, -.2]), [.1 / .3, .01 / .3]))
+    now = lambda s: pd.Timestamp(s, tz=L.NY); day = lambda s: pd.Timestamp(s).date()
+    chk("半日市:12-24 與感恩節隔天 13:00 收;收盤後看下一個平日", [next_close(now(s)) for s in ("2026-12-24 12:30", "2026-12-22 16:00", "2026-11-25 17:00", "2026-11-27 13:00", "2026-07-02 09:00")]
+        == [(day("2026-12-24"), 13), (day("2026-12-23"), 16), (day("2026-11-26"), 16), (day("2026-11-30"), 16), (day("2026-07-02"), 16)] and close_hour(day("2026-11-27")) == 13)
     q = pd.DataFrame(dict(c=100., rsi2=[4.99, 5, 50, 95, 95.01] * 2, z3=[-1.26, -1.25, 0, 1.25, 1.26] * 2, sma200=[99.] * 5 + [101.] * 5)); m = [[z.tolist() for _, z, _, _ in legs(q.assign(sma5=100., sma50=100.), k)] for k in (C, R)]
     chk("進場門檻:多 < 5 / < −1.25 且在 SMA200 上、空 > 95 / > 1.25 且在下", all(k == [[True] + [False] * 9, [False] * 9 + [True]] for k in m))
     OSC["_"], TREND["_"], EXIT["_"] = (lambda f: f.e > 0, lambda f: f.e < 0), (lambda f: f.c > 0,) * 2, (lambda f: f.x > 0, lambda f: f.x < 0, MH)
@@ -392,7 +437,13 @@ def selftest():
     p = r["exit"]; chk("觸發價:剛好觸發、再差 0.1% 就不觸發;出場線等價於收盤穿越 SMA5", good and u(p * 1.0001).c > u(p * 1.0001).sma5 and u(p * .9999).c < u(p * .9999).sma5)
     k = b[(b.hold >= 2) & (b.i > 400)].iloc[0]; hd = holding(w.c.iloc[:k.i + 2]); hx = holding(w.c.iloc[:k.i + k.hold + 1])
     chk("虛擬部位:交易中間報持有、出場後不再報", hd.get("C", (0,))[0] == k.side and hd["C"][3] == 1 and (hx.get("C") is None or hx["C"][3] == 0))
-    full = w.c; chk("壓力檢驗的鄰近版在原參數等於原規則;執行誤差設 0 時等於原規則", all(abs(L.pf(variant(w, full, o, t, 200, 5)) - L.pf(book([w], key).net)) < 1e-9 for o, t, key in (("rsi", 5, C), ("z", 1.25, R)))
+    full = w.c; pf_ = lambda f, key: L.pf(book([f], key).net); m100, m7 = w.assign(sma200=full.rolling(100).mean()), w.assign(sma5=full.rolling(7).mean())
+    chk("鄰近版真的有換趨勢均線 / 出場均線 / 門檻", abs(L.pf(variant(w, full, "rsi", 5, 100, 5)) - pf_(m100, C)) < 1e-9 and abs(L.pf(variant(w, full, "z", 1.25, 200, 7)) - pf_(m7, R)) < 1e-9 and abs(L.pf(variant(w, full, "rsi", 10, 200, 5)) - pf_(w, ("rsi10", "200", "sma5"))) < 1e-9)
+    n = 600; fake = full.iloc[:n].to_numpy() * (1 + rng.normal(0, .01, n)); g = seen(full.iloc[:n])(fake); rows = [250, 333, 417, 500, 599]; direct = []
+    for i in rows:
+        h = full.iloc[:i + 1].copy(); h.iloc[-1] = fake[i]; direct.append(more(G.feats(h, h, h, h, h * np.nan)).iloc[-1][["c", "rsi2", "sma5", "sma200", "z3"]].astype(float).tolist())
+    chk("執行誤差:看到的收盤有誤差時,五個指標 = 用『昨天以前真收盤 + 今天有誤差的收盤』重算", np.allclose(g.iloc[rows].to_numpy(), direct, rtol=1e-8))
+    chk("壓力檢驗的鄰近版在原參數等於原規則;執行誤差設 0 時等於原規則", all(abs(L.pf(variant(w, full, o, t, 200, 5)) - L.pf(book([w], key).net)) < 1e-9 for o, t, key in (("rsi", 5, C), ("z", 1.25, R)))
         and all(abs(noisy(w, full, reps=1, sd_sig=0, sd_fill=0)[n]["median"] - L.pf(book([w], key).net)) < 1e-6 for n, key in (("C", C), ("R", R))))
     print(f"soxl_lab4: {sum(ok)}/{len(ok)} 通過")
     return 0 if all(ok) else 1
