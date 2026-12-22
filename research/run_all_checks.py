@@ -200,7 +200,7 @@ def main():
     steps.append(("Gate42 grid_lab", rc == 0,
                   _sentinel(out, r"grid_lab:\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
 
-    for gate, mod in (("Gate43", "soxl_lab"), ("Gate44", "soxl_lab2")):
+    for gate, mod in (("Gate43", "soxl_lab"), ("Gate44", "soxl_lab2"), ("Gate45", "soxl_lab3"), ("Gate46", "soxl_lab4")):
         rc, out, err, dt = _run([mod + ".py", "--selftest"])
         steps.append(("%s %s" % (gate, mod), rc == 0,
                       _sentinel(out, mod + r":\s*\d+/\d+\s*通過") or ("rc=%d" % rc), dt))
