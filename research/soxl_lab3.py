@@ -368,6 +368,10 @@ def selftest():
     chk("P1b:20% 以內與以外互斥且合起來 = P1(252 日高點暖身 60 日後)", not (b & c).any() and (a == (b | c)).iloc[60:].all() and b.any() and c.any())
     chk("P1b:252 日最高收盤手算", abs(w.dd.iloc[900] - (w.c.iloc[900] / w.c.iloc[649:901].max() - 1)) < 1e-12)
     v = by_day([pd.DataFrame(dict(day=[1, 2], gross=[.03, .01], fund=0.)), pd.DataFrame(dict(day=[2], gross=[.05], fund=0.))])
+    px500, gain, loss = w.c.to_numpy(), 0., 0.
+    for k in range(1, 501):
+        step = px500[k] - px500[k - 1]; gain, loss = (gain + max(step, 0)) / 2, (loss + max(-step, 0)) / 2
+    row = w.iloc[500]; chk("指標手算:SMA5、SMA200、RSI2 遞迴、RV20", np.allclose([row.sma5, row.sma200, row.rsi2, row.rv20], [px500[496:501].mean(), px500[301:501].mean(), 100 - 100 / (1 + gain / loss), np.std(np.diff(np.log(px500[480:501])), ddof=1) * 252 ** .5], rtol=1e-9))
     chk("R:z3 手算", abs(w.z3.iloc[500] - np.log(w.c.iloc[500] / w.c.iloc[497]) / (np.log(w.c.iloc[480:501]).diff().std() * 3 ** .5)) < 1e-12)
     q = sim_r(w); g = w.c / w.sma200 - 1
     chk("R:多單都在 SMA200 之上且急跌、空單都在之下且急漲", (q.side == 1).any() and (q.side == -1).any() and (np.sign(g.iloc[q.row].to_numpy()) == q.side).all() and (w.z3.iloc[q.row].to_numpy() * q.side < -1.25).all())
