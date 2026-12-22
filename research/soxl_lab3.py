@@ -30,6 +30,7 @@ def feats(o, h, l, c, vix):
     f["sma5"], f["sma200"] = f.c.rolling(5).mean(), f.c.rolling(200).mean()
     f["rv20"] = np.log(f.c).diff().rolling(20).std() * 252 ** .5
     f["dd"] = f.c / f.c.rolling(252, min_periods=60).max() - 1
+    f["z3"] = np.log(f.c / f.c.shift(3)) / (np.log(f.c).diff().rolling(20).std() * 3 ** .5)
     return f
 
 
@@ -37,9 +38,10 @@ def synth3(c, rate, lev=3):
     return (1 + lev * c.pct_change().fillna(0) - (((lev - 1) * rate + .0095) / 252 if lev > 1 else 0)).cumprod()
 
 
-def with_px(f, px, lo=None, op=None, lev=3):
+def with_px(f, px, lo=None, op=None, lev=3, hi=None):
     f = f.assign(px=px)
     f["px_lo"] = f.px.shift(1) * (1 + lev * (f.l / f.c.shift(1) - 1)) if lo is None else lo
+    f["px_hi"] = f.px.shift(1) * (1 + lev * (f.h / f.c.shift(1) - 1)) if hi is None else hi
     f["px_op"] = np.nan if op is None else op
     return f
 
@@ -57,8 +59,8 @@ def p2(f, rv=.35):
     return (f.c > f.sma200) & (f.rv20 < rv), (f.c < f.sma200) | (f.rv20 > rv + .05)
 
 
-def sim(f, enter, leave, maxhold=MAXHOLD, lag=0, stop=None):
-    px, lo, op = (f[k].to_numpy(float) for k in ("px", "px_lo", "px_op"))
+def sim(f, enter, leave, maxhold=MAXHOLD, lag=0, stop=None, side=1):
+    px, op, bad = (f[k].to_numpy(float) for k in ("px", "px_op", "px_lo" if side > 0 else "px_hi"))
     e, x = enter.fillna(False).to_numpy(bool), leave.fillna(False).to_numpy(bool)
     if lag:
         e, x = np.r_[[False] * lag, e[:-lag]], np.r_[[False] * lag, x[:-lag]]
@@ -69,15 +71,27 @@ def sim(f, enter, leave, maxhold=MAXHOLD, lag=0, stop=None):
             continue
         j, out, why = i + 1, None, "signal"
         while True:
-            if stop and lo[j] <= px[i] * (1 - stop):
-                out, why = np.nanmin([op[j], px[i] * (1 - stop)]), "stop"; break
+            if stop and side * (bad[j] / px[i] - 1) <= -stop:
+                lim = px[i] * (1 - side * stop); out, why = (np.nanmin if side > 0 else np.nanmax)([op[j], lim]), "stop"; break
             if x[j] or j - i >= maxhold or j == n - 1:
                 out, why = px[j], "signal" if x[j] else "maxhold" if j - i >= maxhold else "open"; break
             j += 1
         days = (pd.Timestamp(idx[j]) - pd.Timestamp(idx[i])).days
-        rows.append((idx[i], idx[j], i, j - i, 1, out / px[i] - 1, FUND_DAY * days, why, lo[i + 1:j + 1].min() / px[i] - 1))
+        rows.append((idx[i], idx[j], i, j - i, side, side * (out / px[i] - 1), FUND_DAY * days * (side > 0), why, (side * (bad[i + 1:j + 1] / px[i] - 1)).min()))
         i = j
     return pd.DataFrame(rows, columns=["day", "out", "row", "hold", "side", "gross", "fund", "why", "mae"])
+
+
+def rule_r(f, k=1.25, against=False):
+    up, dn = f.c > f.sma200, f.c < f.sma200
+    if against:
+        up, dn = dn, up
+    return [(1, up & (f.z3 < -k), f.c > f.sma5), (-1, dn & (f.z3 > k), f.c < f.sma5)]
+
+
+def sim_r(f, k=1.25, against=False, **kw):
+    t = [sim(f, e, x, side=s, **kw) for s, e, x in rule_r(f, k, against)]
+    return pd.concat([q for q in t if len(q)] or t[:1]).sort_values(["day", "side"], kind="stable").reset_index(drop=True)
 
 
 def null_pick(f, tr, ok, reps=5000, seed=3):
@@ -115,8 +129,8 @@ def index_frame(t, a, b, lev=3, vix_lag=False):
 def etf_frame(under, lev, a, b):
     x, y = cut(rd(under), "1900", b), rd(lev)
     f = feats(x.open, x.high, x.low, x.close, rd("^VIX").close.reindex(x.index).ffill())
-    f = f.join(y[["close", "low", "open"]].rename(columns=dict(close="yc", low="yl", open="yo")), how="inner")
-    return cut(with_px(f, f.yc, f.yl, f.yo), a, b)
+    f = f.join(y[["close", "low", "open", "high"]].rename(columns=dict(close="yc", low="yl", open="yo", high="yh")), how="inner")
+    return cut(with_px(f, f.yc, f.yl, f.yo, hi=f.yh), a, b)
 
 
 def block(f, tr):
@@ -227,6 +241,36 @@ def external():
         json.dump(res, h, ensure_ascii=False, indent=1, default=float)
 
 
+def run_r():
+    old, new, res = SEALED[1], SEEN[0], {}
+    fs, fr = index_frame("^SOX", *SEALED), etf_frame("SOXX", "SOXL", *SEEN)
+    P = lambda t, c="base": L.pf(L.net(t, c)) if len(t) else float("nan")
+    print("== R 在 SOX / SOXL(挑選用,不算證據)")
+    for n, f in (("1994-05 ~ 2010-03(合成)", fs), ("2010-03 ~ 2026-12(SOXL)", fr)):
+        t = sim_r(f); res[n] = block(f, t); print(line(n, res[n])); q = {s: t[t.side == s] for s in (1, -1)}
+        print(f"      多 {P(q[1]):.2f}(n{len(q[1])}) 空 {P(q[-1]):.2f}(n{len(q[-1])})  逐年:", " ".join(f"{y}:{v[1]}({v[0]})" for y, v in yearly(t).items()))
+    print("-- 變體:PF 1994–2010(n) / 2010–2026(n)")
+    for n, kw in ([(f"門檻 {k}", dict(k=k)) for k in (.75, 1., 1.5)] + [("逆勢(對照)", dict(against=True)), ("晚一天", dict(lag=1))] + [(f"停損 -{s:.0%}", dict(stop=s)) for s in (.15, .2, .25, .3)]):
+        a, b = sim_r(fs, **kw), sim_r(fr, **kw); res[n] = [L.stats(a), L.stats(b)]; print(f"  {n:12s} {P(a):.2f}({len(a)}) / {P(b):.2f}({len(b)})  壓力 {P(a, 'stress'):.2f} / {P(b, 'stress'):.2f}  最差 {L.net(a, 'base').min():+.0%} / {L.net(b, 'base').min():+.0%}")
+    ext = {}
+    for grp, names, lev in (("美股組", US, 3), ("海外組", INTL, 3), ("半導體個股(一倍)", CHIPS, 1)):
+        W, G, rows = [], [], []
+        for t in names:
+            f = index_frame(t, "1990-01-02", SEEN[1], lev=lev, vix_lag=grp == "海外組"); a, b = sim_r(f), sim_r(f, against=True); W.append(a); G.append(b); d = pd.to_datetime(a.day)
+            rows.append(dict(sym=t, n=len(a), pf=P(a), old=P(a[d <= old]), new=P(a[d >= new]), long=P(a[a.side > 0]), short=P(a[a.side < 0]), against_n=len(b), against=P(b)))
+        q = pd.DataFrame(rows); print(f"\n== {grp}(PF,基準成本)\n" + q.round(2).to_string(index=False)); s = {}
+        A, B = by_day(W), by_day(G)
+        for n, w in (("1. 1990 ~ 2010-03", A[A.index <= old]), ("2. 2010-03 ~ 2026", A[A.index >= new]), ("4a. 只做多", by_day([t[t.side > 0] for t in W])), ("4b. 只做空", by_day([t[t.side < 0] for t in W]))):
+            p, t = one_sided(w); s[n] = dict(days=len(w), mean=float(w.mean()), pf_by_day=L.pf(w), p=p, t=t); print(f"  {n}: 進場日 {len(w)} 平均 {w.mean():+.2%} 日層級 PF {L.pf(w):.2f} t={t:+.1f} 單尾 p={p:.4f}")
+        p, t = one_sided(A, B); print(f"  3. 順勢 {A.mean():+.2%} 對 逆勢 {B.mean():+.2%}(PF {L.pf(B):.2f}, {len(B)} 日):差異 t={t:+.1f} p={p:.4f};PF 中位數 {q.pf.median():.2f}(前 {q.old.median():.2f} / 後 {q.new.median():.2f})")
+        ext[grp] = dict(rows=rows, tests=s, diff_p=p, diff_t=t, pf_median=float(q.pf.median()))
+    u = ext["美股組"]; ok = [u["tests"][k]["p"] < .05 for k in ("1. 1990 ~ 2010-03", "2. 2010-03 ~ 2026")] + [u["diff_p"] < .05, all(u["tests"][k]["p"] < .05 for k in ("4a. 只做多", "4b. 只做空"))]
+    word = {4: "成立", 3: "部分成立"}.get(sum(ok), "不成立"); print(f"\n== 判定:R 外部佐證「{word}」(1~4 = {ok})")
+    pd.concat([sim_r(fs).assign(venue="sealed"), sim_r(fr).assign(venue="soxl")]).to_csv(os.path.join(OUT, "g9c_trades_R.csv"), index=False, lineterminator="\n")
+    with open(os.path.join(OUT, "g9c_results.json"), "w", encoding="utf-8", newline="\n") as h:
+        json.dump(dict(verdict=word, tests=[bool(x) for x in ok], sox=res, external=ext), h, ensure_ascii=False, indent=1, default=float)
+
+
 def perp_days(k, half):
     z = L.ny(k.open_time, "ms"); q = k.assign(day=pd.to_datetime(z.dt.date.astype(str)).to_numpy(), m=(z.dt.hour * 60 + z.dt.minute).to_numpy())
     rows = []
@@ -324,8 +368,14 @@ def selftest():
     chk("P1b:20% 以內與以外互斥且合起來 = P1(252 日高點暖身 60 日後)", not (b & c).any() and (a == (b | c)).iloc[60:].all() and b.any() and c.any())
     chk("P1b:252 日最高收盤手算", abs(w.dd.iloc[900] - (w.c.iloc[900] / w.c.iloc[649:901].max() - 1)) < 1e-12)
     v = by_day([pd.DataFrame(dict(day=[1, 2], gross=[.03, .01], fund=0.)), pd.DataFrame(dict(day=[2], gross=[.05], fund=0.))])
+    chk("R:z3 手算", abs(w.z3.iloc[500] - np.log(w.c.iloc[500] / w.c.iloc[497]) / (np.log(w.c.iloc[480:501]).diff().std() * 3 ** .5)) < 1e-12)
+    q = sim_r(w); g = w.c / w.sma200 - 1
+    chk("R:多單都在 SMA200 之上且急跌、空單都在之下且急漲", (q.side == 1).any() and (q.side == -1).any() and (np.sign(g.iloc[q.row].to_numpy()) == q.side).all() and (w.z3.iloc[q.row].to_numpy() * q.side < -1.25).all())
+    h = with_px(f, s(100, 90, 88, 95, 99), s(98, 88, 60, 87, 94), s(100, 91, 89, 130, 95), hi=s(101, 92, 91, 131, 100))
+    t, t2 = (sim(h, s(0, 1, 0, 0, 0) > 0, s(0, 0, 1, 0, 0) > 0, side=-1), sim(h, s(0, 1, 0, 0, 0) > 0, s(0, 0, 0, 0, 1) > 0, side=-1, stop=.3))
+    chk("空單:報酬反號、資金費 0;停損跳空以開盤價成交", abs(t.gross[0] - (1 - 88 / 90)) < 1e-12 and t.fund[0] == 0 and t2.why[0] == "stop" and abs(t2.gross[0] - (1 - 130 / 90)) < 1e-12)
     chk("外部:同日多檔先平均", len(v) == 2 and abs(v[2] - (.03 - L.COST["base"])) < 1e-12)
-    for n, rule, mh in (("P1", p1, MAXHOLD), ("P1b", p1b, MAXHOLD), ("P2", p2, 10 ** 9)):
+    for n, rule, mh in (("P1", p1, MAXHOLD), ("P1b", p1b, MAXHOLD), ("P2", p2, 10 ** 9), ("R多", lambda f: rule_r(f)[0][1:], MAXHOLD), ("R空", lambda f: rule_r(f)[1][1:], MAXHOLD)):
         full = sim(w, *rule(w), maxhold=mh); m = 1000
         raw = feats(*(w[k].iloc[:m] for k in ("o", "h", "l", "c", "vix"))); half = sim(with_px(raw, w.px.iloc[:m]), *rule(raw), maxhold=mh)
         past = full[full.row + full.hold < m - 1]
@@ -334,13 +384,14 @@ def selftest():
         for q in (h, l, c, v):
             q.iloc[1200:] *= 1.5
         g = feats(o, h, l, c, v); chk(f"{n}:竄改未來不改變過去訊號", all(a.iloc[:1200].equals(b.iloc[:1200]) for a, b in zip(rule(g), rule(w))))
-    g1, ps, pb = [], [], []
+    g1, ps, pb, gr = [], [], [], []
     for _ in range(60):
-        w = world(rng, 1500); t = sim(w, *p1(w)); g1.append(t.gross.mean()); ps.append(null_pick(w, t, w.vix > 20, reps=150)[0])
+        w = world(rng, 1500); t = sim_r(w); gr.append(t.gross.mean()); t = sim(w, *p1(w)); g1.append(t.gross.mean()); ps.append(null_pick(w, t, w.vix > 20, reps=150)[0])
         pb.append(L2.boot(t.assign(gross=t.gross + L.COST["base"], fund=0.), reps=500)["p_one_sided"])
     tt = np.mean(g1) / (np.std(g1) / 60 ** .5)
     chk(f"P1:無優勢世界每筆毛報酬 {np.mean(g1):+.3%}(t={tt:+.1f});時機對照 p<0.05 比例 {np.mean(np.array(ps) < .05):.0%}、拔靴 {np.mean(np.array(pb) < .05):.0%}",
         abs(tt) < 3 and np.mean(np.array(ps) < .05) <= .15 and np.mean(np.array(pb) < .05) <= .15)
+    tr = np.mean(gr) / (np.std(gr) / 60 ** .5); chk(f"R:無優勢世界每筆毛報酬 {np.mean(gr):+.3%}(t={tr:+.1f})", abs(tr) < 3)
     w = world(rng, 1500, rev=.01); t = sim(w, *p1(w))
     chk(f"P1:植入收低反彈時能測到(PF {L.pf(L.net(t, 'base')):.2f})", L.pf(L.net(t, "base")) > 1.5 and null_pick(w, t, w.vix > 20, reps=400)[0] < .01)
     z = pd.date_range("2026-06-01 13:30", "2026-06-01 20:05", freq="min", tz="UTC"); v = np.linspace(100, 90, len(z))
@@ -352,5 +403,5 @@ def selftest():
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
-    cmd = next((f for n, f in (("--fetch", fetch), ("--selftest", selftest), ("--run", run), ("--perp", perp), ("--external", external)) if n in sys.argv), None)
+    cmd = next((f for n, f in (("--fetch", fetch), ("--selftest", selftest), ("--run", run), ("--perp", perp), ("--external", external), ("--r", run_r)) if n in sys.argv), None)
     sys.exit(cmd() if cmd else print(__doc__))
