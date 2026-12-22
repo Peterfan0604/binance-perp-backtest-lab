@@ -22,6 +22,7 @@ RESEARCH_MODULES = (
     "grid_lab.py",
     "soxl_lab.py", "soxl_lab2.py",
     "soxl_lab3.py", "soxl_lab4.py",
+    "soxl_lab5.py",
 )
 
 
