@@ -289,6 +289,9 @@ def mar_boot(x, years, cut=1., reps=2000, block=60, seed=2):
     e = np.cumsum(z[i], 1); m = (np.maximum.accumulate(np.maximum(e, 0), 1) - e).max(1); a = e[:, -1] / years; return {k: [float(q) for q in np.percentile(v, [10, 50, 90])] for k, v in (("mar", a / m), ("ann", a), ("mdd", m))}
 
 
+BENCH = (("核心", lambda f, a, b: (a + RATIO * b) * scale(f.sd)), ("一直抱 SOXL", lambda f, a, b: scale(f.sd)), ("VIX > 20/25/30 就抱(平均)", lambda f, a, b: scale(f.sd) * np.mean([(f.vix > v) for v in VIX_TH], 0)), ("SMA200 上就抱", lambda f, a, b: scale(f.sd) * (f.c > f.sma200)))
+
+
 def robust():
     fr = frames(); fr[0] = fr[0][fr[0].index >= "1995-06-01"]; res = {}; ab = [averages(f) for f in fr]; mk = [market(f) for f in fr]
 
@@ -300,7 +303,7 @@ def robust():
     two("固定名目(不看波動)", lambda f, a, b: (a + RATIO * b) * .35 * (f.sd > 0)); two("波動目標 3%", lambda f, a, b: (a + RATIO * b) * np.nan_to_num(np.minimum(1, .03 / f.sd)))
     two("門檻 0%", base, band=0.); two("門檻 50%", base, band=.5); two("單邊成本 0.25%", base, cost=.0025); two("部位取 0.25 的倍數", lambda f, a, b: np.round((a + RATIO * b) * 4) / 4 * scale(f.sd))
     print("-- 對照組(同樣的波動縮放與調整門檻;對帳單 PF)"); res["對照組"] = {}
-    for n, fn in (("核心", base), ("一直抱 SOXL", lambda f, a, b: scale(f.sd)), ("VIX > 20/25/30 就抱(平均)", lambda f, a, b: scale(f.sd) * np.mean([(f.vix > v) for v in VIX_TH], 0)), ("SMA200 上就抱", lambda f, a, b: scale(f.sd) * (f.c > f.sma200))):
+    for n, fn in BENCH:
         q = [dict(rate(account(np.asarray(fn(f, a, b), float), r, d)[0]), pf=L.pf(realised(fn(f, a, b), r, d))) for f, (a, b), (r, d) in zip(fr, ab, mk)]; res["對照組"][n] = q; print(f"   {n:26s} " + " | ".join(f"S{v['sharpe']:+.2f} MAR{v['mar']:+.2f} 對帳單 PF{v['pf']:.2f}" for v in q))
     print("-- 集中度:拿掉最好的 10 天"); res["去掉最好 10 天"] = []
     for f, (a, b), (r, d) in zip(fr, ab, mk):
@@ -431,14 +434,30 @@ def signal_text(q, now, held=None):
     return out, dict(v, move=go, after=w, stop_price=s)
 
 
+SOURCES = (("SOXX", "SOXX"), ("^VIX", "%5EVIX"), ("SOXL", "SOXL"))
+
+
+def held_arg(argv):
+    if "--held" not in argv:
+        return None
+    try:
+        v = float(argv[argv.index("--held") + 1])
+    except (IndexError, ValueError):
+        raise SystemExit("--held 後面要接數字,例如 0.12(多 12%)或 -0.05(空 5%)")
+    if not abs(v) <= 3:
+        raise SystemExit(f"--held {v:g} = 權益的 {v:.0%},應該是打錯了(12% 要寫 0.12)")
+    return v
+
+
 def signal():
     import time
 
     import soxl_fetch
     q = {}
-    for t, u in (("SOXX", "SOXX"), ("^VIX", "%5EVIX"), ("SOXL", "SOXL")):
+    held = held_arg(sys.argv)
+    for t, u in SOURCES:
         x = soxl_fetch.yahoo(u, "1d", period1=int(time.time()) - 2200 * 86400, period2=int(time.time())); x.index = pd.to_datetime(L.ny(x.ts, "s").dt.date.astype(str)).to_numpy(); q[t] = x[~x.index.duplicated(keep="last")]
-    print("\n".join(signal_text(q, pd.Timestamp.now(tz=L.NY), float(sys.argv[sys.argv.index("--held") + 1]) if "--held" in sys.argv else None)[0]))
+    print("\n".join(signal_text(q, pd.Timestamp.now(tz=L.NY), held)[0]))
 
 
 def selftest(stop=False):
@@ -530,19 +549,29 @@ def selftest(stop=False):
     e, e2 = rng.normal(0, .02, 1300), rng.normal(0, .02, 1300)
     for t in range(1, 1300):
         e[t] += .3 * e[t - 1]; e2[t] -= .15 * e2[t - 1]
-    J = pd.bdate_range("2019-01-01", periods=1300); good = []
+    J = pd.bdate_range("2019-01-01", periods=1300); good, both = [], {}
     for r_, st in ((e, True), (e2, False)):
-        c = pd.Series(100 * np.exp(np.cumsum(r_)), index=J); z = pd.DataFrame(dict(high=c * (1 + .01 * rng.random(1300)), low=c * (1 - .01 * rng.random(1300)), close=c)); vx = pd.Series(18 + 14 * np.sin(np.arange(1300) / 7.), index=J); w3 = core(indicators(z.high, z.low, z.close, vx)); i = [t for t in range(900, 1299) if abs(w3[1][t]) > .02 and w3[2][t] > .02 and abs(w3[1][t - 1]) > .02 and J[t].strftime("%m-%d") not in ("07-03", "12-24")][3]; now = pd.Timestamp(J[i]).tz_localize(L.NY)
+        c = pd.Series(100 * np.exp(np.cumsum(r_)), index=J); z = pd.DataFrame(dict(high=c * (1 + .01 * rng.random(1300)), low=c * (1 - .01 * rng.random(1300)), close=c)); vx = pd.Series(18 + 14 * np.sin(np.arange(1300) / 7.), index=J); w3 = core(indicators(z.high, z.low, z.close, vx)); both[st] = z, w3; i = [t for t in range(900, 1299) if abs(w3[1][t]) > .02 and w3[2][t] > .02 and abs(w3[1][t - 1]) > .02 and J[t].strftime("%m-%d") not in ("07-03", "12-24")][3]; now = pd.Timestamp(J[i]).tz_localize(L.NY)
         v = [advice(z.iloc[:i + 1], vx, now + pd.Timedelta(hours=k)) for k in (15, 16)] + [advice(z.iloc[:i + 1], vx, now + pd.Timedelta(hours=34))]; good += [[q["live"] for q in v] == [True, False, False], all(q["stop"] == st for q in v), near([v[0]["target"], v[0]["prev"]], [w3[2 if st else 0][i], w3[2 if st else 0][i - 1]]), v[0]["prev_day"] == J[i - 1].date(), near([v[0][k] for k in ("a", "b", "vix", "c", "sd")], [q[i] for q in averages(indicators(z.high, z.low, z.close, vx))] + [vx.iloc[i], c.iloc[i], indicators(z.high, z.low, z.close, vx).sd.iloc[i]], 1e-9)]
     chk("今日建議:盤中 / 收盤判斷、自相關 ≥ 0.10 時目標只剩 B、前一日的目標、顯示的 A / B / VIX / 波動", all(good))
     try:
         advice(z.iloc[:600], vx, now); q = False
     except SystemExit:
         q = True
-    chk("今日建議:歷史不足 3 年時停下來,不當成「照常」", q); yl = pd.DataFrame(dict(close=50 + np.arange(1300) / 10.), index=J); good = []; at = lambda t, held=None: signal_text({"SOXX": z.iloc[:t + 1], "^VIX": vx.to_frame("close"), "SOXL": yl.iloc[:t + 1]}, pd.Timestamp(J[t]).tz_localize(L.NY) + pd.Timedelta(hours=17), held); pick = lambda ok_: next(t for t in range(900, 1290) if ok_(w3[0][t]) and abs(w3[0][t] - w3[0][t - 1]) > .02)
+    chk("今日建議:歷史不足 3 年時停下來,不當成「照常」", q); yl = pd.DataFrame(dict(close=50 + np.arange(1300) / 10.), index=J); good = []; at = lambda t, held=None, z=z, hour=17: signal_text({"SOXX": z.iloc[:t + 1], "^VIX": vx.to_frame("close"), "SOXL": yl.iloc[:t + 1]}, pd.Timestamp(J[t]).tz_localize(L.NY) + pd.Timedelta(hours=hour), held); pick = lambda ok_: next(t for t in range(900, 1290) if ok_(w3[0][t]) and abs(w3[0][t] - w3[0][t - 1]) > .02)
     for t, word in ((pick(lambda k: k > .13), "跌到"), (pick(lambda k: k < -.05), "漲到")):
         w0, px = w3[0][t], 50 + t / 10; o1, v1 = at(t); o2, v2 = at(t, 1.2 * w0); o3, v3 = at(t, .5 * w0); tx = lambda o: next(k for k in o if k.startswith("單日虧損上限")); good += [near(v1["stop_price"], px * (1 - .1 / w0), 1e-9), f"SOXL {word} {px * (1 - .1 / w0):.2f}" in tx(o1), not v2["move"] and near(v2["stop_price"], px * (1 - .1 / (1.2 * w0)), 1e-9), any("不用動" in k for k in o2), v3["move"] and near(v3["after"], w0) and any(f"調整到 {w0:+.1%}" in k for k in o3)]
     chk("--signal 的文字:停損價用 SOXL 收盤與實際部位(沒動 = 目前部位,有動 = 目標)、跌 / 漲方向、要不要調整", all(good))
+    t = pick(lambda k: .02 < k < .09); o1 = at(t)[0]; t2 = next(t for t in range(900, 1290) if abs(both[True][1][1][t]) > .02 and abs(both[True][1][2][t] - both[True][1][2][t - 1]) > .01 and J[t].strftime("%m-%d") not in ("07-03", "12-24")); o2, o3 = at(t2, z=both[True][0])[0], at(t2, z=both[True][0], hour=10)[0]; line = lambda o, k: next(q for q in o if q.startswith(k))
+    chk("--signal 的文字:小部位不用掛停損、停用 / 照常、公式提示、盤中多印上一個收盤的目標", "不用掛" in line(o1, "單日虧損上限") and "照常" in line(o1, "停用條款") and "停用,目標部位只剩 B" in line(o2, "停用條款") and any("÷ 實際部位" in q for q in o1) and not o2[0].startswith("上一個收盤") and o3[0].startswith("上一個收盤") and f"目標部位:{both[True][1][2][t2 - 1]:+.1%} 權益" in o3[0])
+
+    def stops(fn, *a_):
+        try:
+            fn(*a_); return False
+        except SystemExit:
+            return True
+    chk("--held:讀得到、沒給就是 None、把 12% 打成 12 或漏打數字會停下來;抓的是 SOXX / VIX / SOXL", held_arg(["x", "--signal", "--held", "-0.05"]) == -.05 and held_arg(["x", "--signal"]) is None and all(stops(held_arg, ["x", "--held"] + q) for q in (["12"], ["-7"], ["nan"], ["abc"], [])) and SOURCES == (("SOXX", "SOXX"), ("^VIX", "%5EVIX"), ("SOXL", "SOXL")))
+    q = {k: np.asarray(fn(f, a, b), float) for k, fn in BENCH}; chk("對照組都用同樣的波動縮放", near(q["核心"], core(f)[0]) and near(q["一直抱 SOXL"], scale(f.sd)) and near(q["VIX > 20/25/30 就抱(平均)"], scale(f.sd) * ((f.vix > 20).astype(int) + (f.vix > 25) + (f.vix > 30)).to_numpy() / 3) and near(q["SMA200 上就抱"], np.where(f.c > f.sma200, scale(f.sd), 0)))
     chk("停用條款的反應天數", (lambda n: n is not None and 10 < n < 760 and near(pd.Series(np.r_[rr[-756:], e]).rolling(756).corr(pd.Series(np.r_[rr[-756:], e]).shift(1)).iloc[756:756 + n].ge(.1).to_numpy(), [0] * (n - 1) + [1]))(react(rr[-756:], e)) and react(rr[-756:], e2) is None)
     J = pd.bdate_range("2019-01-01", periods=600); z = G.world(rng, 600).set_index(J); x = pd.DataFrame(dict(high=z.h, low=z.l, close=z.c)); y = z.px * 7; w0 = core(indicators(x.high, x.low, x.close, z.vix))[0]; i = max(t for t in range(400, 590) if min(abs(w0[t - 1]), abs(w0[t - 2])) > .03); last, mv = J[i:i + 4], (-.15, .12, -.18, .10); bar = []
     for q, m_ in zip(last, mv):
@@ -559,7 +588,8 @@ def selftest(stop=False):
     q = mar_boot(np.tile(np.r_[np.full(60, .01), np.full(60, -.01)], 40), 1, reps=300); chk("重抽樣:60 日一段,保留連續漲跌(拆成一天一天抽,回撤會小很多)", q["mdd"][1] > .45)
     q = pd.bdate_range("1979-06-01", "1995-06-30"); J = pd.DatetimeIndex(np.concatenate([q] + [pd.bdate_range(f"{t}-01-02", periods=45) for t in range(1996, 2027)])); D = {}; hit = pd.Series(1., index=J); hit["1987-10-13":"1987-10-16"] = .97; hit["1987-10-19"] = .8
     for i, k in enumerate(CHIPS + ("^GSPC", "^NDX", "^RUT", "^SOX", "SOXX", "SOXL")):
-        c = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, .012 + .001 * i, len(J)))), index=J) * hit.cumprod(); D[k] = pd.DataFrame(dict(high=c * 1.01, low=c * .985, close=c))
+        e = rng.normal(0, .012 + .001 * i, len(J)); e[1:] += .3 * e[:-1] * (k in CHIPS)
+        c = pd.Series(100 * np.exp(np.cumsum(e)), index=J) * hit.cumprod(); D[k] = pd.DataFrame(dict(high=c * 1.01, low=c * .985, close=c))
     D["^VIX"], D["^IRX"], VX = pd.DataFrame(dict(close=20 + 12 * np.sin(np.arange(len(J)) / 9.)), index=J)[J >= "1990-01-02"], pd.DataFrame(dict(close=5.), index=J), pd.Series(24 + 14 * np.sin(np.arange(len(J)) / 5.), index=J); VX["1987-10-12":"1987-10-23"] = 40.
 
     def report(fn, *a):
@@ -579,6 +609,10 @@ def selftest(stop=False):
     chk("--null:兩段都各自平移、合計 = 兩段接起來", near([[k["null_median"], k["null_max"]] for k in got.values()], np.c_[np.median(v, 0), np.max(v, 0)], 1e-9))
     got = report(crash)["g10_crash.json"]; ch = patched(D, lambda: basket("1980-01-01", "1995-05-31")); f = patched(D, lambda: triple(indicators(ch.high, ch.low, ch.close, VX.reindex(ch.index)), ch)); f = f[(f.index >= "1986-01-02") & (f.index <= "1989-12-29")]; x = pd.Series(account(core(f)[0], *market(f))[0], index=f.index); q = got["1987"]["9 檔半導體等權"]; z = [len(guarded(w, *m, *swing(k), limit=.04, halt=False)[1]) for w, m, k in zip(w2, m2, f2)]
     chk("--crash:1987 用 VXO、當天與兩週、放回歷史時觸發後會恢復", near([q["day"], q["weeks"]], [x["1987-10-19"], x["1987-10-12":"1987-10-23"].sum()], 1e-9) and abs(core(f)[2]).max() > .02 and [k["hits"] for k in got["單日虧損上限"]["4%"]] == z and max(z) > 1 and all(q["limit"][f"{h}/{k}"][0][:1] == ["1987-10-19"] and near(q["limit"][f"{h}/{k}"][1], guarded(*(v[(f.index >= "1987-09-01") & (f.index <= "1987-10-23")] for v in (core(f)[0],) + market(f) + swing(f)), slip=s, halt=h == "停下來")[0].min(), 1e-9) for h in ("停下來", "當天恢復") for k, s in (("1%", .01), ("10%", .1))) and len(q["limit"]["停下來/1%"][0]) == 1)
+    M_ = (f.index >= "1987-09-01") & (f.index <= "1987-10-23"); y = [pd.Series(guarded(*(v[M_] for v in (core(f)[0],) + market(f) + swing(f)), slip=.01, halt=h)[0], index=f.index[M_])["1987-10-12":].sum() for h in (True, False)]; f = patched(D, lambda: triple(indicators(ch.high, ch.low, ch.close, ch.close * 0 + 10), ch)); xa = account(core(f)[1], *market(f))[0]; r_ = np.log(ch.close).diff().fillna(0).to_numpy(); old = np.log(D["SOXX"].close[D["SOXX"].index <= G.SEEN[1]]).diff().dropna().to_numpy()[-756:]; z = []
+    for t in (1983, 1988):
+        i = int(np.searchsorted(f.index, pd.Timestamp(t, 1, 1))); n = react(old, r_[i:]); z.append(n is not None and got["反應"][t][0] == n and near(got["反應"][t][1], xa[i:i + n].sum(), 1e-9) and abs(xa[i:i + n].sum()) > .001)
+    chk("--crash:有上限的兩週合計從 10-12 起算、標普與那斯達克沒有放反、停用條款反應期間的損益", near([q["limit"]["停下來/1%"][2], q["limit"]["當天恢復/1%"][2]], y, 1e-9) and all(near(got["1987"][k]["day"], patched(D, lambda: case87(D[k], VX))["day"], 1e-12) for k in ("^GSPC", "^NDX")) and abs(got["1987"]["^GSPC"]["day"] - got["1987"]["^NDX"]["day"]) > 1e-6 and all(z))
     S0, S1 = [], []
     for _ in range(10):
         z = G.world(rng, 1500); q = indicators(z.h, z.l, z.c, z.vix); S0.append(rate(account(core(q)[0], z.px.pct_change().fillna(0).to_numpy(), np.zeros(1500), cost=0)[0])["sharpe"]); z = G.world(rng, 1500, rev=.01); q = indicators(z.h, z.l, z.c, z.vix); S1.append(rate(account(core(q)[0], z.px.pct_change().fillna(0).to_numpy(), np.zeros(1500))[0])["sharpe"])

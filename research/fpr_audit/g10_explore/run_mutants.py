@@ -96,6 +96,19 @@ M = [
  ("58 晚一天執行沒用到", "account(late(w), r, d)", "account(w, r, d)"),
  ("59 壓力成本沒加倍", 's, Hs = account(w, r, d, cost=L.COST["stress"] / 2)', 's, Hs = account(w, r, d)'),
  ("60 兩週只算到 10-20", 'weeks=float(s["1987-10-12":"1987-10-23"].sum())', 'weeks=float(s["1987-10-12":"1987-10-20"].sum())'),
+ ("S01 停用 / 照常文字寫反", "'停用,目標部位只剩 B' if v['stop'] else '照常'", "'照常' if v['stop'] else '停用,目標部位只剩 B'"),
+ ("S02 上一個收盤的目標印成今天的", "的目標部位:{v['prev']:+.1%} 權益", "的目標部位:{v['target']:+.1%} 權益"),
+ ("S03 停損公式提示少了除以部位", "(1 − {LIMIT:.0%} ÷ 實際部位)", "(1 − {LIMIT:.0%})"),
+ ("S04 小部位多單也叫人掛停損", 'if s else "部位太小', 'if s is not None or (w > 0 and not out.append("單日虧損上限:掛")) else "部位太小'),
+ ("S05 有上限的兩週從 10-19 才算", 'z = pd.Series(z, index=f.index[m])["1987-10-12":]', 'z = pd.Series(z, index=f.index[m])["1987-10-19":]'),
+ ("S06 有上限的兩週用最差日", "float(z.min()), float(z.sum())]", "float(z.min()), float(z.min())]"),
+ ("S07 停用時 B 也打對折", "~(np.asarray(ac, float) >= AC_MAX) + ratio * b)", "~(np.asarray(ac, float) >= AC_MAX) + ratio * b * (1 - .5 * (np.asarray(ac, float) >= AC_MAX)))"),
+ ("S08 標普與那斯達克放反", '("^GSPC", G.rd("^GSPC")), ("^NDX", G.rd("^NDX"))):', '("^GSPC", G.rd("^NDX")), ("^NDX", G.rd("^GSPC"))):'),
+ ("S09 反應期間的損益算錯段", "float(x[i:i + n].sum()) if n else None", "float(x[i + n:i + 2 * n].sum()) if n else None"),
+ ("S10 一直抱沒有波動縮放", '("一直抱 SOXL", lambda f, a, b: scale(f.sd))', '("一直抱 SOXL", lambda f, a, b: scale(f.sd) * 0 + .35)'),
+ ("S11 --held 沒讀到", 'if "--held" not in argv:', 'if "--holding" not in argv:'),
+ ("S12 SOXL 抓成 SOXX", '("SOXL", "SOXL"))\n\n\ndef held_arg', '("SOXL", "SOXX"))\n\n\ndef held_arg'),
+ ("61 --held 不檢查範圍", "if not abs(v) <= 3:", "if False:"),
 ]
 
 
