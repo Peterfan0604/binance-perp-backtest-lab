@@ -17,6 +17,9 @@ SEEN = ("2010-03-11", "2026-12-21")
 ERAS = [("1994–99", "1994", "1999"), ("2000–03", "2000", "2003"), ("2004–07", "2004", "2007"), ("2008–10", "2008", "2010")]
 LETF = {"TQQQ": "QQQ", "TECL": "XLK", "SPXL": "SPY", "TNA": "IWM", "FAS": "XLF"}
 IDX = ["^SOX", "^VIX", "^IRX", "^NDX", "^GSPC"]
+US = ["^NDX", "^GSPC", "^DJI", "^RUT", "XLK", "XLF", "XLE", "XLI", "XLY", "XLV", "XLB", "XLP", "XLU"]
+INTL = ["^N225", "^GDAXI", "^FTSE", "^FCHI", "^HSI", "^KS11", "^TWII", "^AXJO", "^GSPTSE", "^BVSP", "^BSESN", "^SSMI", "^AEX", "^MXX"]
+CHIPS = ["NVDA", "AMD", "INTC", "MU", "AMAT", "LRCX", "KLAC", "TXN", "ADI", "TSM", "ASML", "QCOM", "MCHP", "TER"]
 MAXHOLD, N_TEST = 10, 2
 
 
@@ -26,22 +29,28 @@ def feats(o, h, l, c, vix):
     f["rsi2"] = qr_data.rsi(f.c, 2)
     f["sma5"], f["sma200"] = f.c.rolling(5).mean(), f.c.rolling(200).mean()
     f["rv20"] = np.log(f.c).diff().rolling(20).std() * 252 ** .5
+    f["dd"] = f.c / f.c.rolling(252, min_periods=60).max() - 1
     return f
 
 
-def synth3(c, rate):
-    return (1 + 3 * c.pct_change().fillna(0) - (2 * rate + .0095) / 252).cumprod()
+def synth3(c, rate, lev=3):
+    return (1 + lev * c.pct_change().fillna(0) - (((lev - 1) * rate + .0095) / 252 if lev > 1 else 0)).cumprod()
 
 
-def with_px(f, px, lo=None, op=None):
+def with_px(f, px, lo=None, op=None, lev=3):
     f = f.assign(px=px)
-    f["px_lo"] = f.px.shift(1) * (1 + 3 * (f.l / f.c.shift(1) - 1)) if lo is None else lo
+    f["px_lo"] = f.px.shift(1) * (1 + lev * (f.l / f.c.shift(1) - 1)) if lo is None else lo
     f["px_op"] = np.nan if op is None else op
     return f
 
 
 def p1(f, ibs=.2, vix=20., leave=None):
     return (f.ibs < ibs) & (f.vix > vix), (f.rsi2 > 50) if leave is None else leave
+
+
+def p1b(f, dd=-.2, deep=False, **k):
+    e, x = p1(f, **k)
+    return e & ((f.dd <= dd) if deep else (f.dd > dd)), x
 
 
 def p2(f, rv=.35):
@@ -96,10 +105,11 @@ def cut(f, a, b):
     return f[(f.index >= a) & (f.index <= b)]
 
 
-def index_frame(t, a, b):
-    x = cut(rd(t), "1900", b); v, r = (rd(k).close.reindex(x.index).ffill() for k in ("^VIX", "^IRX"))
+def index_frame(t, a, b, lev=3, vix_lag=False):
+    x = cut(rd(t), "1900", b); v, r = rd("^VIX").close, rd("^IRX").close.reindex(x.index, method="ffill")
+    v = v.reindex(x.index - pd.Timedelta(days=1), method="ffill", limit=7).set_axis(x.index) if vix_lag else v.reindex(x.index).ffill()
     f = feats(x.open, x.high, x.low, x.close, v)
-    return cut(with_px(f, synth3(f.c, r.fillna(0) / 100)), a, b)
+    return cut(with_px(f, synth3(f.c, r.fillna(0) / 100, lev), lev=lev), a, b)
 
 
 def etf_frame(under, lev, a, b):
@@ -179,6 +189,44 @@ def run():
         json.dump(res, q, ensure_ascii=False, indent=1, default=float)
 
 
+def by_day(trs):
+    q = pd.concat([pd.DataFrame(dict(day=t.day, x=L.net(t, "base"))) for t in trs if len(t)])
+    return q.groupby("day").x.mean()
+
+
+def one_sided(a, b=None):
+    from scipy.stats import norm
+    m, v = (a.mean(), a.var() / len(a)) if b is None else (a.mean() - b.mean(), a.var() / len(a) + b.var() / len(b))
+    return float(norm.sf(m / v ** .5)), float(m / v ** .5)
+
+
+def external():
+    old, new, res = SEALED[1], SEEN[0], {}
+    pre = lambda t: t[pd.to_datetime(t.day) <= old]
+    post = lambda t: t[pd.to_datetime(t.day) >= new]
+    P = lambda t: L.pf(L.net(t, "base")) if len(t) else float("nan")
+    for grp, names, lev in (("美股組", US, 3), ("海外組", INTL, 3), ("半導體個股(一倍)", CHIPS, 1)):
+        near, deep, rows = [], [], []
+        for t in names:
+            f = index_frame(t, "1990-01-02", SEEN[1], lev=lev, vix_lag=grp == "海外組")
+            a, b, c = sim(f, *p1b(f)), sim(f, *p1b(f, deep=True)), sim(f, *p2(f), maxhold=10 ** 9)
+            near.append(a); deep.append(b)
+            rows.append(dict(sym=t, start=str(f.index[0].date()), near_n=len(a), near=P(a), near_old=P(pre(a)), near_new=P(post(a)), deep_n=len(b), deep=P(b), p2_n=len(c), p2_old=P(pre(c)), p2_new=P(post(c))))
+        q = pd.DataFrame(rows); print(f"\n== {grp}(PF,基準成本)\n" + q.round(2).to_string(index=False))
+        A, D = by_day(near), by_day(deep); s = {}
+        for n, w in (("1990 ~ 2010-03", A[A.index <= old]), ("2010-03 ~ 2026", A[A.index >= new]), ("全期", A)):
+            p, t = one_sided(w); s[n] = dict(days=len(w), mean=float(w.mean()), pf_by_day=L.pf(w), p=p, t=t)
+            print(f"  20% 以內 {n}: 進場日 {len(w)}  平均 {w.mean():+.2%}  日層級 PF {L.pf(w):.2f}  t={t:+.1f} 單尾 p={p:.4f}")
+        p, t = one_sided(A, D); wins = int((q.near > q.deep).sum())
+        print(f"  對照「跌超過 20%」: 進場日 {len(D)} 平均 {D.mean():+.2%} PF {L.pf(D):.2f};差異 t={t:+.1f} p={p:.4f};PF 較高 {wins}/{len(q)} 檔;P2 PF 中位數 {q.p2_old.median():.2f}(2010-03 前)/ {q.p2_new.median():.2f}(後)")
+        res[grp] = dict(rows=rows, near=s, diff_p=p, diff_t=t, deep_mean=float(D.mean()), near_higher=wins, p2_median=[float(q.p2_old.median()), float(q.p2_new.median())])
+    u = res["美股組"]; a, b, c = u["near"]["1990 ~ 2010-03"]["p"] < .05, u["diff_p"] < .05, u["near_higher"] >= 9
+    res["verdict"] = dict(P1b=bool(a and b and c), a=bool(a), b=bool(b), c=bool(c), P2=bool(min(u["p2_median"]) >= 2))
+    print(f"\n== 判定:P1b 外部佐證 {'成立' if a and b and c else '不成立'}(a={a} b={b} c={c});P2 外部佐證 {'成立' if res['verdict']['P2'] else '不成立'}")
+    with open(os.path.join(OUT, "g9b_external.json"), "w", encoding="utf-8", newline="\n") as h:
+        json.dump(res, h, ensure_ascii=False, indent=1, default=float)
+
+
 def perp_days(k, half):
     z = L.ny(k.open_time, "ms"); q = k.assign(day=pd.to_datetime(z.dt.date.astype(str)).to_numpy(), m=(z.dt.hour * 60 + z.dt.minute).to_numpy())
     rows = []
@@ -216,9 +264,12 @@ def fetch():
 
     import soxl_fetch
     os.makedirs(DIR, exist_ok=True)
-    for t in IDX + ["SOXX", "SOXL", "SMH"] + [x for p in LETF.items() for x in p]:
+    def daily(t):
         x = soxl_fetch.yahoo(t.replace("^", "%5E"), "1d", period1=-10 ** 9, period2=int(time.time()))
-        x.to_csv(os.path.join(DIR, "yf_%s_1d.csv" % t.replace("^", "_")), index=False); print(t, len(x), x.dt_ny.iloc[0].date(), x.dt_ny.iloc[-1].date())
+        x.to_csv(os.path.join(DIR, "yf_%s_1d.csv" % t.replace("^", "_")), index=False)
+        return f"{t} {len(x)} {x.dt_ny.iloc[0].date()} ~ {x.dt_ny.iloc[-1].date()}"
+    with ThreadPoolExecutor(4) as ex:
+        print("\n".join(ex.map(daily, dict.fromkeys(IDX + ["SOXX", "SOXL", "SMH"] + [x for p in LETF.items() for x in p] + US + INTL + CHIPS))))
     api, cdn = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision", "https://data.binance.vision/"
 
     def names(prefix):
@@ -269,8 +320,12 @@ def selftest():
     chk("出場當下又符合進場 = 新的一筆", len(t) == 2 and t.day[1] == t.out[0])
     t = sim(f, s(1, 0, 0, 0, 0) > 0, s(0, 1, 0, 0, 0) > 0, lag=1)
     chk("晚一天:隔日收盤進、隔日收盤出", abs(t.gross[0] - (88 / 90 - 1)) < 1e-12)
-    w = world(rng, 1500)
-    for n, rule, mh in (("P1", p1, MAXHOLD), ("P2", p2, 10 ** 9)):
+    w = world(rng, 1500); a, b, c = (q(w)[0] for q in (p1, p1b, lambda f: p1b(f, deep=True)))
+    chk("P1b:20% 以內與以外互斥且合起來 = P1(252 日高點暖身 60 日後)", not (b & c).any() and (a == (b | c)).iloc[60:].all() and b.any() and c.any())
+    chk("P1b:252 日最高收盤手算", abs(w.dd.iloc[900] - (w.c.iloc[900] / w.c.iloc[649:901].max() - 1)) < 1e-12)
+    v = by_day([pd.DataFrame(dict(day=[1, 2], gross=[.03, .01], fund=0.)), pd.DataFrame(dict(day=[2], gross=[.05], fund=0.))])
+    chk("外部:同日多檔先平均", len(v) == 2 and abs(v[2] - (.03 - L.COST["base"])) < 1e-12)
+    for n, rule, mh in (("P1", p1, MAXHOLD), ("P1b", p1b, MAXHOLD), ("P2", p2, 10 ** 9)):
         full = sim(w, *rule(w), maxhold=mh); m = 1000
         raw = feats(*(w[k].iloc[:m] for k in ("o", "h", "l", "c", "vix"))); half = sim(with_px(raw, w.px.iloc[:m]), *rule(raw), maxhold=mh)
         past = full[full.row + full.hold < m - 1]
@@ -297,5 +352,5 @@ def selftest():
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
-    cmd = next((f for n, f in (("--fetch", fetch), ("--selftest", selftest), ("--run", run), ("--perp", perp)) if n in sys.argv), None)
+    cmd = next((f for n, f in (("--fetch", fetch), ("--selftest", selftest), ("--run", run), ("--perp", perp), ("--external", external)) if n in sys.argv), None)
     sys.exit(cmd() if cmd else print(__doc__))
