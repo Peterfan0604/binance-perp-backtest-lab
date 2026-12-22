@@ -22,9 +22,9 @@ M = [
  ("08 p 值少算", ">= real).sum()", "> real).sum() * 0"),
  ("09 永續訊號改用官方收盤", "see[d.index] = M.est_soxx(x.close.shift(1).reindex(d.index), y.shift(1).reindex(d.index), d.p)", "see[d.index] = x.close.reindex(d.index)"),
  ("10 永續資金費反號", 'np.r_[0, cs[j[1:]] - cs[j[:-1]]]', '-np.r_[0, cs[j[1:]] - cs[j[:-1]]]'),
- ("11 停用方向寫反", "s = np.where(c >= AC_MAX, wb, w)", "s = np.where(c <= AC_MAX, wb, w)"),
+ ("11 停用方向寫反", "~(np.asarray(ac, float) >= AC_MAX)", "~(np.asarray(ac, float) <= AC_MAX)"),
  ("12 海外用當天 VIX", 'idx - pd.Timedelta(days=1), method="ffill"', 'idx, method="ffill"'),
- ("13 第二段價格沒用 SOXL", 'build("SOXX", "SOXL", *G.SEEN)]', 'build("SOXX", None, *G.SEEN)]'),
+ ("13 第二段價格沒用 SOXL", '*G.SEALED), build("SOXX", "SOXL", *G.SEEN)]', '*G.SEALED), build("SOXX", None, *G.SEEN)]'),
  ("14 t 值次方錯", "t=float(x.mean() / x.std() * len(x) ** .5)", "t=float(x.mean() / x.std() * len(x) ** .6)"),
  ("15 今天的目標就吃今天的報酬", "        x[t] = h * ret[t] - (max(h, 0) * FUND * days[t] if fund is None else h * fund[t]); h *= 1 + ret[t]\n        if moves", "        x[t] = w[t] * ret[t] - (max(h, 0) * FUND * days[t] if fund is None else h * fund[t]); h *= 1 + ret[t]\n        if moves"),
  ("16 空單也付資金費", "x[t] = h * ret[t] - (max(h, 0) * FUND * days[t] if fund is None", "x[t] = h * ret[t] - (abs(h) * FUND * days[t] if fund is None"),
@@ -44,7 +44,7 @@ M = [
  ("30 單日上限:滑價變有利", "x[t] -= limit + abs(h) * (slip + cost)", "x[t] -= limit - abs(h) * (slip + cost)"),
  ("31 單日上限:空單看最低", "h * (lo[t] if h > 0 else hi[t]) <= -limit", "h * lo[t] <= -limit"),
  ("32 停損價方向反", "px * (1 - limit / w)", "px * (1 + limit / w)"),
- ("33 停用時留下 A 而不是 B", "w, _, wb = core(f); a, b = averages(f)", "w, wb, _ = core(f); a, b = averages(f)"),
+ ("33 顯示停用但目標沒改", "s = stopped(a, b, f.sd, c); k = f.index[-1]", "s = core(f)[0]; k = f.index[-1]"),
  ("34 反應天數條件反", "i = np.flatnonzero(c >= thr)", "i = np.flatnonzero(c <= thr)"),
  ("35 永續用 16:00 成交", "d.before.pct_change().fillna(0)\n    return d", "d.after.pct_change().fillna(0)\n    return d"),
  ("36 對帳單:手續費不按比例", "u, fee, c = u * (1 - s), fee * (1 - s), c - k", "u, fee, c = u * (1 - s), fee, c - k"),
@@ -66,6 +66,36 @@ M = [
  ("52 指標暖身不足(從起點才開始讀)", 'x = G.cut(G.rd(under), "1900", b); f = indicators', 'x = G.cut(G.rd(under), a, b); f = indicators'),
  ("53 第一段算過頭(到 2026 年)", 'build("^SOX", None, *G.SEALED)', 'build("^SOX", None, G.SEALED[0], G.SEEN[1])'),
  ("54 1987 籃子:盤中低用收盤", "np.minimum(p * (1 + g(\"low\")), c).fillna(c)", "c"),
+ ("R01 停損價用 SOXX 的價格", 'px = float(q["SOXL"].close.iloc[-1])', 'px = float(q["SOXX"].close.iloc[-1])'),
+ ("R02 停損文字:漲 / 跌寫反", "'跌' if w > 0 else '漲'", "'漲' if w > 0 else '跌'"),
+ ("R03 用前一天的目標", 'w = v["target"] if go else held', 'w = v["prev"] if go else held'),
+ ("R04 歷史不足不擋", "    if not np.isfinite(c.iloc[-1]):", "    if False:"),
+ ("R05 A / B 顯示對調", "a=float(a[-1]), b=float(b[-1])", "a=float(b[-1]), b=float(a[-1])"),
+ ("R06 顯示前一天的 VIX", "vix=float(f.vix.iloc[-1])", "vix=float(f.vix.iloc[-2])"),
+ ("R07 1987 用 VIX", 'res["1987"][n] = case87(x, V)', 'res["1987"][n] = case87(x, vix)'),
+ ("R08 放回歷史時觸發後就停", "limit=lim, halt=False)", "limit=lim)"),
+ ("R09 籃子用中位數", ".clip(-.6, 1).mean(axis=1)", ".clip(-.6, 1).median(axis=1)"),
+ ("R10 上限看目標不看實際部位", "if h and h * (lo[t] if h > 0 else hi[t]) <= -limit", "if h and t and w[t - 1] * (lo[t] if h > 0 else hi[t]) <= -limit"),
+ ("R11 上限看昨天的高低", "h * (lo[t] if h > 0 else hi[t]) <= -limit", "h * (lo[t - 1] if h > 0 else hi[t - 1]) <= -limit"),
+ ("R12 觸發後部位沒歸零", "h = 0.; hit.append(t)", "h = w[t]; hit.append(t)"),
+ ("R13 剛好 16:00 的資金費算到隔天", 'np.searchsorted(ft, d.t, "right")', 'np.searchsorted(ft, d.t, "left")'),
+ ("R14 狀態機從永續上市才開始", "f = f[f.index >= G.SEEN[0]]\n    w, a, b = core(f)", "f = f[f.index >= d.index[0]]\n    w, a, b = core(f)"),
+ ("R15 永續的高低用昨天的", "f = indicators(x.high, x.low, x.close, align_vix(x.index, vix), see); f = f[f.index", "f = indicators(x.high.shift(1), x.low.shift(1), x.close, align_vix(x.index, vix), see); f = f[f.index"),
+ ("R16 VIX 門檻用 ≥", "(f.vix > v).to_numpy(bool)", "(f.vix >= v).to_numpy(bool)"),
+ ("R17 固定天數也套 SMA5 出場", "{k: (z(v[0]), z(v[1])) for k, v in q.items()}", "{k: (z(v[0] or M.EXIT['sma5'][0]), z(v[1] or M.EXIT['sma5'][1])) for k, v in q.items()}"),
+ ("R18 旋轉只平移第一段", "q = [approx(np.roll(w, rng.integers(60, len(w) - 60)), r, d) for w, r, d in P]", "q = [approx(np.roll(w, rng.integers(60, len(w) - 60)) if i == 0 else w, r, d) for i, (w, r, d) in enumerate(P)]"),
+ ("R19 停用條款停掉 B", "return (a * ~(np.asarray(ac, float) >= AC_MAX) + ratio * b) * scale(sd)", "return (a + ratio * b * ~(np.asarray(ac, float) >= AC_MAX)) * scale(sd)"),
+ ("R20 重抽樣一天一天抽", "reps=2000, block=60, seed=2", "reps=2000, block=1, seed=2"),
+ ("R21 第一段沒從 1995-06 起算", 'f = f[f.index >= "1995-06-01"] if n[:4] == "1995" else f; r, d = market(f)', 'r, d = market(f)'),
+ ("R22 晚一天其實沒晚", "return np.r_[0, np.asarray(w, float)[:-1]]", "return np.asarray(w, float)"),
+ ("R23 剛好等於上限時停損價 0 元", "limit / w >= 1", "limit / w > 1"),
+ ("R24 海外的 VIX 算了沒用", 'f["vix"] = align_vix(G.cut', 'unused = align_vix(G.cut'),
+ ("55 沒調整時停損價仍用目標", 'w = v["target"] if go else held', 'w = v["target"]'),
+ ("56 盤中賠最多:用今天的部位", "h = np.r_[0, H[:-1]]; lo, hi = swing(f)", "h = H; lo, hi = swing(f)"),
+ ("57 1987:停下來 / 恢復標反", '(("停下來", True), ("當天恢復", False))', '(("停下來", False), ("當天恢復", True))'),
+ ("58 晚一天執行沒用到", "account(late(w), r, d)", "account(w, r, d)"),
+ ("59 壓力成本沒加倍", 's, Hs = account(w, r, d, cost=L.COST["stress"] / 2)', 's, Hs = account(w, r, d)'),
+ ("60 兩週只算到 10-20", 'weeks=float(s["1987-10-12":"1987-10-23"].sum())', 'weeks=float(s["1987-10-12":"1987-10-20"].sum())'),
 ]
 
 
@@ -88,10 +118,10 @@ if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8"); ctypes.windll.kernel32.SetPriorityClass(wintypes.HANDLE(-1), 0x40)
     src = open("soxl_lab5.py", encoding="utf-8", newline="").read().replace("\r\n", "\n"); pick = sys.argv[1:]; hit = n = 0; miss = []; t0 = time.time()
     for nm, a, b in M:
-        if pick and nm[:2] not in pick:
+        if pick and nm.split()[0] not in pick:
             continue
         if a is not None and src.count(a) != 1:
-            print(f"放不進去(字串出現 {src.count(a)} 次)", nm, flush=True); miss.append(nm[:2]); n += 1; continue
+            print(f"放不進去(字串出現 {src.count(a)} 次)", nm, flush=True); miss.append(nm.split()[0]); n += 1; continue
         ns = {"__name__": "mutant", "__file__": os.path.join(ROOT, "soxl_lab5.py")}; o, why, done = io.StringIO(), "", threading.Event()
         try:
             exec(compile(src if a is None else src.replace(a, b), "soxl_lab5.py", "exec"), ns); threading.Thread(target=watch, args=(done,), daemon=True).start()
@@ -104,5 +134,5 @@ if __name__ == "__main__":
         done.set()
         if a is None:
             print("對照:", "**不該失敗** " + why if why else o.getvalue().strip().splitlines()[-1], flush=True); continue
-        n += 1; hit += bool(why); print("抓到  " if why else "**沒抓到**", nm, "|", why, flush=True); miss += [] if why else [nm[:2]]
+        n += 1; hit += bool(why); print("抓到  " if why else "**沒抓到**", nm, "|", why, flush=True); miss += [] if why else [nm.split()[0]]
     print(f"抓到 {hit} / {n};沒抓到:{miss or '無'};{time.time() - t0:.0f} 秒")
