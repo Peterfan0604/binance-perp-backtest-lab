@@ -7,7 +7,9 @@ EP = {"P_ORDER": ("POST", "/fapi/v1/order"), "G_ORDER": ("GET", "/fapi/v1/order"
       "G_ALGO": ("GET", "/fapi/v1/algoOrder"), "D_ALGO": ("DELETE", "/fapi/v1/algoOrder"), "G_OPENALGOS": ("GET", "/fapi/v1/openAlgoOrders"),
       "G_POS": ("GET", "/fapi/v2/positionRisk"), "G_ACCOUNT": ("GET", "/fapi/v2/account"), "G_PRICE": ("GET", "/fapi/v1/ticker/price"),
       "G_PREMIUM": ("GET", "/fapi/v1/premiumIndex"), "YAHOO": ("GET", "/v8/finance/chart/"), "P_LEVERAGE": ("POST", "/fapi/v1/leverage"),
-      "G_TRADES": ("GET", "/fapi/v1/userTrades"), "G_TIME": ("GET", "/fapi/v1/time")}
+      "G_TRADES": ("GET", "/fapi/v1/userTrades"), "G_TIME": ("GET", "/fapi/v1/time"),
+      "G_EXINFO": ("GET", "/fapi/v1/exchangeInfo"), "G_DUAL": ("GET", "/fapi/v1/positionSide/dual"), "P_MARGIN": ("POST", "/fapi/v1/marginType"),
+      "G_INCOME": ("GET", "/fapi/v1/income"), "G_FUNDINFO": ("GET", "/fapi/v1/fundingInfo")}
 
 
 def scramble(o):
@@ -23,6 +25,32 @@ def nulls(o):
         return [nulls(x) for x in o]
     if isinstance(o, dict):
         return {k: (None if isinstance(v, (str, int, float)) else nulls(v)) for k, v in o.items()}
+    return o
+
+
+NUMKEYS = ("positionAmt", "entryPrice", "totalMarginBalance", "totalWalletBalance", "price", "executedQty", "avgPrice", "markPrice", "quantity", "qty")
+
+
+def scale_nums(f):
+    def g(o):
+        if isinstance(o, list):
+            return [g(x) for x in o]
+        if isinstance(o, dict):
+            return {k: (str(float(v) * f) if k in NUMKEYS and isinstance(v, (str, int, float)) and str(v).strip() not in ("", "None") else g(v) if isinstance(v, (list, dict)) else v)
+                    for k, v in o.items()}
+        return o
+    return g
+
+
+def one_row(o):
+    return o[:1] if isinstance(o, list) else o
+
+
+def wrong_sym(o):
+    if isinstance(o, list):
+        return [wrong_sym(x) for x in o]
+    if isinstance(o, dict):
+        return {k: ("XXXUSDT" if k == "symbol" else v) for k, v in o.items()}
     return o
 
 
@@ -54,13 +82,18 @@ KINDS = {
     "scramble": lambda: ("edit", scramble),
     "nulls": lambda: ("edit", nulls),
     "delay20": lambda: ("delay", 20_000),
+    "zeros": lambda: ("edit", scale_nums(0.0)), "double": lambda: ("edit", scale_nums(2.0)), "half": lambda: ("edit", scale_nums(0.5)),
+    "onerow": lambda: ("edit", one_row), "wrongsym": lambda: ("edit", wrong_sym),
+    "m2015g": lambda: ("pre", Ex(-2015, "Invalid API-key, IP, or permissions for action, request ip: 1.2.3.4", 401)),
     "stale60": None, "stale600": None,
 }
 D1, D2 = date(2026, 12, 22), date(2026, 12, 23)
 T1, _ = F.T_of(D1)
 T2, _ = F.T_of(D2)
 WIN = {"W1": (T1 - 30_000, T1 + 3 * F.MIN), "W2": (T2 - 30_000, T2 + 3 * F.MIN), "W3": (T2 - 30_000, T2 + 30 * F.MIN), "W4": (T1 + 5 * F.MIN, T2 + 40 * F.MIN),
-       "W5": (T1 - 30_000, T1 + 30 * F.MIN), "W6": (T1 - 30_000, T2 + 40 * F.MIN)}
+       "W5": (T1 - 30_000, T1 + 30 * F.MIN), "W6": (T1 - 30_000, T2 + 40 * F.MIN),
+       "W7": (T1 + 360 * F.MIN, T1 + 372 * F.MIN), "W8": (T1 + 20 * F.MIN, T1 + 26 * F.MIN), "W9": (T2 - 4 * F.MIN, T2 + 150 * F.MIN),
+       "W0": (T1 - 17 * F.MIN, T1 + 30 * F.MIN)}
 AFTER = {"A1": (T1, 1), "A2c": (T2, 1), "A2": (T2, 2)}
 HIST = F.make_hist(D1)
 

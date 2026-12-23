@@ -60,6 +60,8 @@ class Resp(io.BytesIO):
         self.close()
 
 
+WEIGHT = {"/fapi/v2/positionRisk": 5, "/fapi/v2/account": 5, "/fapi/v1/userTrades": 5, "/fapi/v1/income": 30, "/fapi/v1/positionSide/dual": 30,
+          "/fapi/v1/premiumIndex": 2.5, ("POST", "/fapi/v1/order"): 0, ("POST", "/fapi/v1/algoOrder"): 0}
 CID_RE = re.compile(r"^[.A-Z:/a-z0-9_-]{1,36}$")
 
 
@@ -129,7 +131,10 @@ class FX:
         self.stop_cap = None
         self.margin_ok = True
         self.child_plan, self.pending = [], []
-        self.lag = {"pos": 0, "ord": 0, "algo": 0}
+        self.lag = {"pos": 0, "ord": 0, "algo": 0, "trades": 0}
+        self.us_sink = None
+        self.req_min, self.listen_keys = {}, 0
+        self.req_all, self.w_all, self.post10 = {}, {}, {}
         self.snap = []
         self.bad_params, self.weights, self.writes, self.yf_reqs, self.all_reqs, self.keep_all = [], {}, [], [], [], False
         self.empty_pos_when_flat = False
@@ -264,7 +269,16 @@ class FX:
                 p[0], p[1] = 0.0, 0.0
             self._trade(oid, o["side"], o["positionSide"], q)
         o.update(executedQty=q, avgPrice=self.px if q else 0.0, status="FILLED" if abs(q - o["origQty"]) < 1e-9 else (final or "EXPIRED"))
+        self._us(oid, o["side"], o["positionSide"], q, o["status"], "STOP_MARKET" if str(o["clientOrderId"]).startswith("x") else "MARKET", o["clientOrderId"])
         self._mark()
+
+    def _us(self, oid, side, ps, q, status, otype, cid):
+        if not self.us_sink:
+            return
+        self.us_sink({"e": "ORDER_TRADE_UPDATE", "E": self.now, "o": {"s": S, "c": cid, "S": side, "o": otype, "x": "TRADE" if q else "EXPIRED", "X": status, "ps": ps,
+                                                                    "i": oid, "z": str(q), "ap": str(self.px), "rp": "0"}})
+        self.us_sink({"e": "ACCOUNT_UPDATE", "E": self.now, "a": {"m": "ORDER", "P": [{"s": S, "ps": k, "pa": str(v[0] * (1 if k == "LONG" else -1)), "ep": str(v[1])}
+                                                                               for k, v in self.pos.items()]}})
 
     def _trade(self, oid, side, ps, q):
         fee = 0.0005 * q * self.px
@@ -315,6 +329,12 @@ class FX:
             hd = {k.lower(): v for k, v in req.header_items()}
             self.yf_reqs.append((self.now, url, hd, timeout))
         self.advance(self.yf_rtt if yahoo else self.rtt)
+        if not yahoo:
+            k = self.now // MIN
+            self.req_all[k] = self.req_all.get(k, 0) + 1
+            self.w_all[k] = self.w_all.get(k, 0) + WEIGHT.get((m, u.path), WEIGHT.get(u.path, 1)) * (4 if u.path == "/fapi/v1/premiumIndex" and "symbol" not in p else 1)
+            if m == "POST" and u.path in ("/fapi/v1/order", "/fapi/v1/algoOrder"):
+                self.post10[self.now // 10_000] = self.post10.get(self.now // 10_000, 0) + 1
         self.point(f"<{m} {u.path}")
         act = self.hook(self, m, u.path, p) if self.hook else None
         if act and act[0] == "delay":
@@ -376,8 +396,15 @@ class FX:
             self.writes.append((self.now, m, path, k))
         if self.keep_all:
             self.all_reqs.append((self.now, m, path, k))
+        self.req_min[self.now // MIN] = self.req_min.get(self.now // MIN, 0) + 1
         signed = path not in ("/fapi/v1/time", "/fapi/v1/exchangeInfo", "/fapi/v1/klines", "/fapi/v1/premiumIndex", "/fapi/v1/fundingRate",
-                              "/fapi/v1/ticker/price", "/fapi/v1/fundingInfo")
+                              "/fapi/v1/ticker/price", "/fapi/v1/fundingInfo", "/fapi/v1/listenKey")
+        if path == "/fapi/v1/listenKey":
+            self.w(1)
+            if m == "POST":
+                self.listen_keys += 1
+                return {"listenKey": f"fakekey{self.listen_keys}"}
+            return {}
         if signed:
             assert p.get("signature") and p.get("timestamp"), (path, p)
             if abs(int(p["timestamp"]) - self.now) > 5000:
@@ -429,7 +456,9 @@ class FX:
             self.w(5)
             if int(p["endTime"]) - int(p["startTime"]) > 7 * DAY_MS:
                 return E(-4166, "Search window is restricted to recent 90 days only / 7 days")
-            return [r for r in self.trades if int(p["startTime"]) <= r["time"] <= int(p["endTime"])][:int(p["limit"])]
+            tl = self.lag.get("trades", 0)
+            tl = tl(self) if callable(tl) else (tl or 0)
+            return [r for r in self.trades if int(p["startTime"]) <= r["time"] <= int(p["endTime"]) and r["time"] <= self.now - tl][:int(p["limit"])]
         if path == "/fapi/v1/openAlgoOrders":
             self.w(1 if p.get("symbol") else 40)
             return [self.algo_row(a) for a in self.view("algo").values() if a["st"] == "NEW"]

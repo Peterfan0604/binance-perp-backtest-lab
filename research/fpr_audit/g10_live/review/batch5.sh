@@ -1,6 +1,6 @@
 #!/bin/bash
-cd "$(dirname "$0")" && source ./env.sh
-OUT="$REVIEW_TMP/../logs/b5"; mkdir -p "$OUT"
+cd "$(dirname "$0")" && source "${ENVF:-./env.sh}"
+OUT="$REVIEW_TMP/../${LOGS:-logs}/b5"; mkdir -p "$OUT"
 seg() { sc="$1"; lo="$2"; hi=$((lo + 79))
   TMO=170 py t10_crash.py $sc $lo $hi > "$OUT/crash_${sc}_$lo.log" 2>&1
   echo "crash $sc $lo rc=$? $(tail -1 "$OUT/crash_${sc}_$lo.log" | cut -c1-150) $(date +%H:%M:%S)" >> "$OUT/_progress.txt"; }

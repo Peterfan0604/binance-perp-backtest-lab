@@ -1,6 +1,6 @@
 #!/bin/bash
-cd "$(dirname "$0")" && source ./env.sh
-OUT="$REVIEW_TMP/../logs/b2"; mkdir -p "$OUT"
+cd "$(dirname "$0")" && source "${ENVF:-./env.sh}"
+OUT="$REVIEW_TMP/../${LOGS:-logs}/b2"; mkdir -p "$OUT"
 run() { name="$1"; shift; TMO="${TMO:-150}" py "$@" > "$OUT/$name.log" 2>&1; echo "$name rc=$? $(date +%H:%M:%S)" >> "$OUT/_progress.txt"; }
 run yf_fetch t12_live.py fetch
 run yf_look t12_live.py look
