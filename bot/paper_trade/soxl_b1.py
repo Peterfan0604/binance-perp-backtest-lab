@@ -60,7 +60,7 @@ SKIP_WORDS = {"touched": "機器人掛單前已經碰到邊界", "touched_at_arm
 
 
 def flag_on(guards, mode):
-    return mode == "real" and bool((guards or {}).get("soxl_b1"))
+    return mode == "real" and bool((guards or {}).get("soxl_b1")) and not (guards or {}).get("soxl_avg")
 
 
 def needs_tick(st):

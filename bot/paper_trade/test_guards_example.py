@@ -40,7 +40,7 @@ chk("E7 保護類旗標預設開啟", sorted(k for k in _MUST_ON if not cfg[k]),
 chk("E8 行動類與實驗類旗標預設關閉",
     sorted(k for k in ["kill_switch_flatten", "reconcile_cancel_orphan_algos",
                        "extra_lanes", "weekend_crypto_lanes", "userstream",
-                       "listing_short", "listing_short_paper", "soxl_b1"] if cfg[k]),
+                       "listing_short", "listing_short_paper", "soxl_b1", "soxl_avg", "soxl_avg_dry"] if cfg[k]),
     [])
 chk("E8b kline_source 預設 rest(切 ws 前須跑 parity)", cfg["kline_source"], "rest")
 
