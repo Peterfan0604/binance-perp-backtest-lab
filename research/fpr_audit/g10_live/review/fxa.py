@@ -150,6 +150,7 @@ class FX:
         self.both_max = 0.0
         self.fine = False
         self.no_trigger = False
+        self.over_stop = None
         self.b1 = None
         self.m1 = {}
         self._mark()
@@ -177,6 +178,21 @@ class FX:
                 b[1], b[2], b[3] = max(b[1], self.px), min(b[2], self.px), self.px
             for a in live:
                 if a["st"] == "NEW" and not self.no_trigger and (self.px >= a["trig"] if a["side"] == "BUY" else self.px <= a["trig"]):
+                    have = self.pos[a["ps"]][0]
+                    if self.over_stop and a["qty"] > have + 1e-9:
+                        if self.over_stop == "reject_algo":
+                            a.update(st="REJECTED", oid=""); self._mark()
+                            continue
+                        if self.over_stop == "reject_child":
+                            self.nid += 1
+                            self.orders[self.nid] = {"orderId": self.nid, "clientOrderId": f"x{self.nid}", "symbol": S, "side": a["side"], "positionSide": a["ps"],
+                                                     "origQty": a["qty"], "status": "EXPIRED", "executedQty": 0.0, "avgPrice": 0.0, "time": self.now}
+                            a.update(st="FINISHED", oid=str(self.nid)); self._mark()
+                            continue
+                        if self.over_stop == "filled" and have > 0:
+                            oid = self._child(a["side"], a["ps"], have, None)
+                            a.update(st="FINISHED", oid=str(oid)); self._mark()
+                            continue
                     oid = self._child(a["side"], a["ps"], a["qty"], None)
                     a.update(st="FINISHED", oid=str(oid)); self._mark()
             for p in list(self.pending):
