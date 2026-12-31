@@ -1,6 +1,6 @@
 # binance-perp-backtest-lab
 
-Backtesting lab and live executor for systematic strategies on Binance USDⓈ-M perpetual futures. **Code only** — research write-ups, datasets, results and all credentials are intentionally not included.
+Backtesting lab and live executor for systematic strategies on Binance USDⓈ-M perpetual futures. **Code only** — research write-ups, datasets, results, code comments and all credentials are intentionally not included.
 
 幣安 USDⓈ-M 永續合約的策略回測框架與實盤執行程式。**只有程式碼**:研究文件、資料、回測結果與任何金鑰都不在這個 repo 裡。
 
@@ -26,7 +26,7 @@ python research/run_all_checks.py          # 研究端全部檢查(需要自行�
 python bot/paper_trade/test_soxl_avg.py    # 實盤模組的離線測試(不連網、不下單)
 ```
 
-部分測試需要未公開的資料檔,缺檔時會失敗或略過。實盤模式需要自己的 API 金鑰設定檔,範本見 `bot/paper_trade/guards.json.example`。
+程式碼裡的註解與說明文字已全部移除,設定範本與資料檔也沒有附上;部分測試與檢查需要這些未公開的檔案,缺檔時會失敗或略過。實盤模式需要自己的 API 金鑰與風控設定檔。
 
 ## 聲明 / Disclaimer
 
